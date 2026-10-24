@@ -270,6 +270,10 @@
   font-variant-numeric: tabular-nums;
 }
 
+.order-detail__countdown--expired {
+  color: var(--color-error);
+}
+
 .order-detail__actions {
   display: flex;
   flex-wrap: wrap;
