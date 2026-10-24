@@ -543,3 +543,63 @@ def cancel(user: User, order_id: int) -> Order:
     product_service.invalidate_detail_cache(order.product)
     events.emit(events.PRODUCT_STATUS_CHANGED, order.product, "trading")
     return order
+
+
+# ---- 超时关闭（线程与测试共用入口）----
+
+
+def close_expired(now: datetime | None = None) -> int:
+    """关闭全部超时未支付订单，返回关闭单数（超时线程与测试共用）。
+
+    超时判定：``created_at + PAY_TIMEOUT_MINUTES <= now``（now 缺省当前
+    东八区时间，测试注入虚拟时钟，不 sleep 真实时间）。**每单独立事务**
+    （线程可安全中断：单单失败回滚并跳过，不影响其余单）；订单条件更新
+    ``WHERE status='pending_payment'`` 抢处置权——抢不到（恰被买家取消等
+    竞态）跳过不报错（审查重点 4）。
+    """
+    now = now or cst_now()
+    timeout = current_app.config["PAY_TIMEOUT_MINUTES"]
+    cutoff = now - timedelta(minutes=timeout)
+    # 系统批处理上下文（无线程请求作用域 g，同 vector worker 先例）：跨校
+    # 全量扫描是超时关闭语义本身；写入仍走条件更新 + 独立事务。
+    expired_ids = list(
+        db.session.execute(
+            db.select(Order.id).where(
+                Order.status == "pending_payment", Order.created_at <= cutoff
+            )
+        ).scalars()
+    )
+    closed = 0
+    for order_id in expired_ids:
+        try:
+            if _close_single(order_id):
+                closed += 1
+        except Exception:  # noqa: BLE001 - 单单失败跳过，线程循环继续
+            db.session.rollback()
+            logger.exception("关闭超时订单失败 order_id=%s（已跳过）", order_id)
+    return closed
+
+
+def _close_single(order_id: int) -> bool:
+    """关闭单个超时订单（独立事务：订单关闭 + 商品回架 + 流水）。
+
+    返回是否实际关闭（竞态落败 / 商品联动失败回滚均算未关闭）。
+    """
+    order = db.session.get(Order, order_id)
+    if order is None or order.status != "pending_payment":
+        return False
+    result = db.session.execute(
+        sa_update(Order)
+        .where(Order.id == order_id, Order.status == "pending_payment")
+        .values(status="closed")
+    )
+    if result.rowcount == 0:  # 与 cancel 并发竞态：订单已被处置，跳过
+        db.session.rollback()
+        return False
+    db.session.refresh(order)  # 条件更新绕过会话对象，回读 closed 保持一致
+    _write_log(order, "pending_payment", "closed", order.buyer_id, "支付超时自动关闭")
+    _restore_product_on_sale(order.product_id)
+    db.session.commit()
+    product_service.invalidate_detail_cache(order.product)
+    events.emit(events.PRODUCT_STATUS_CHANGED, order.product, "trading")
+    return True
