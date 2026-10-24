@@ -56,6 +56,9 @@ export const OrderPayPage = lazy(() =>
 export const OrderReviewPage = lazy(() =>
   import('../pages/order/OrderReviewPage').then((m) => ({ default: m.OrderReviewPage })),
 )
+export const UserProfilePage = lazy(() =>
+  import('../pages/user/UserProfilePage').then((m) => ({ default: m.UserProfilePage })),
+)
 export const NotFoundPage = lazy(() =>
   import('../pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })),
 )

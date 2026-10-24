@@ -20,6 +20,7 @@ import {
   MyProductsPage,
   ProductPublishPage,
   ProfilePage,
+  UserProfilePage,
   RegisterPage,
   SearchPage,
 } from './lazyPages'
@@ -75,6 +76,11 @@ export const router = createBrowserRouter([
           { path: 'certification', element: <CertificationPage /> },
           { path: 'profile', element: <ProfilePage /> },
         ],
+      },
+      {
+        // 用户主页（b3）：verified 学生与管理员均可查看（非本校 404/9002 防探测）
+        element: <RequireVerified />,
+        children: [{ path: 'users/:id', element: <UserProfilePage /> }],
       },
       { path: '*', element: <NotFoundPage /> },
     ],

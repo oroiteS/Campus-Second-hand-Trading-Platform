@@ -356,6 +356,11 @@
   overflow-wrap: break-word;
 }
 
+.user-profile__heading {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-lg);
+}
+
 .user-profile__sub {
   margin: var(--space-1) 0 0;
   color: var(--color-text-secondary);
