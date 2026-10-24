@@ -18,6 +18,7 @@ import {
   validateUploadFile,
 } from '../../utils/validators'
 import { ApiError, handleCertificationRequired, handleTokenInvalid } from '../http'
+import { paginate } from './paginate'
 import { readFileAsDataUrl, svgDataUrl } from './imageData'
 
 /**
@@ -444,18 +445,7 @@ export function mockListUserReviews(id: number, page = 1, pageSize = 20): Promis
   })
 }
 
-/** 评价列表分页切片（复用契约 PaginatedData 容器；items 元素为 ReviewItem） */
+/** 评价列表分页切片：复用 mock/paginate.ts 单文件唯一实现（遗留 #5 口径） */
 function paginateReviews(items: ReviewItem[], page: number, pageSize: number): Paginated<ReviewItem> {
-  const total = items.length
-  const pages = Math.ceil(total / pageSize)
-  const safePageSize = Math.min(Math.max(1, pageSize), 100)
-  const safePage = Math.min(Math.max(1, page), Math.max(pages, 1))
-  const start = (safePage - 1) * safePageSize
-  return {
-    items: items.slice(start, start + safePageSize),
-    page: safePage,
-    page_size: safePageSize,
-    total,
-    pages,
-  }
+  return paginate(items, page, pageSize)
 }
