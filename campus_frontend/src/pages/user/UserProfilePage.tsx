@@ -9,7 +9,7 @@ import { useQueryList } from '../../hooks/useQueryList'
 import { useAuthPhase } from '../../stores/authStore'
 import type { Paginated, ReviewItem } from '../../types'
 import { formatDateTime } from '../../utils/format'
-import './order.css'
+import '../order/order.css'
 
 const PAGE_SIZE = 20
 
