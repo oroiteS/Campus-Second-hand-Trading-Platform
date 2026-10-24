@@ -369,7 +369,7 @@ class TestPayFlow:
         client.get(f"{ORDERS_URL}/{order['id']}/pay-status", headers=make_auth_header(buyer["id"]))
         res = client.post(url, headers=make_auth_header(buyer["id"]))
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
-        assert "已支付" in res.get_json()["message"]
+        assert res.get_json()["message"] == "订单当前状态为已支付，不允许重复发起支付"
 
     def test_pay_status_strict_precondition_9003(
         self, client, db_create_all, school_fixtures, user_factory, category_fixtures,

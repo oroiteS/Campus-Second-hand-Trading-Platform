@@ -430,7 +430,7 @@ def pay_intent(user: User, order_id: int, payload: dict | None) -> dict:
         raise _fields_error(fields)
     if order.status != "pending_payment":
         raise _status_conflict(
-            f"订单当前状态为{STATUS_LABELS[order.status]}，不允许发起支付"
+            f"订单当前状态为{STATUS_LABELS[order.status]}，不允许重复发起支付"
         )
     payment = order.payment
     if payment is None:
