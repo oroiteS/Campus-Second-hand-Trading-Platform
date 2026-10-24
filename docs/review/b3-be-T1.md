@@ -302,3 +302,167 @@ _复审 agent：zai-coding-cn/glm-5.3 · 被审 HEAD 3b5199b1（含修复提交�
 - **建议 5 项**：S-1（pay-intent message「重复」二字，order_service.py:433 ↔ openapi.yaml:2837）、S-2（评价不落流水空占位，test_review_service.py:63-65）、S-3（`_invalidate_list_cache` 用 KEYS，review_service.py:113-126）、S-4（pay-intent 并发撞 uk 兜底 500，order_service.py:435-444）——四项均为 R1 既有、修复提交依规未触碰，维持；**S-5（新）**：TestPayStatusInterleavedAdvance 未请求 `fake_redis` 夹具，B 路径 `invalidate_detail_cache` 可能触达真实本机 Redis（降级容忍不致失败，建议补夹具参数对齐 conftest 隔离惯例）。
 - **上轮 B-1 确认消除**：条件更新防线 + 回退幂等 + 交错用例 red-green 全部验证通过；`synchronize_session=False` 处理经独立实证正确且无副作用。
 - **未达零阻断**：B-2 为修复新增回退分支的缺陷（其形态源自 R1 示例代码，修复 agent 忠实执行了 R1 指定方向，非实现走样）；**b3be 端循环未清零**，需第 3 轮修复（修复面收敛在 `order_service.py:503-506` 单点 + 1 条用例变体，风险低）。其余 22 条清单项全部通过：分层、契约 10 接口逐字段、隔离三件套、锁时序、状态机全边、超时竞态、信誉分、画像接线、快照语义、4001 边界、577 测试、迁移对称、配置纪律、契约零私改均独立重验无误；报告外 2 条判断经实证均成立（附 `_close_single` 第四处 auto 同步备案补全）。
+
+---
+
+# b3be · 后端交易模块 · T1 复审（R3 · 换审）
+
+_复审 agent：zai-coding-cn/glm-5.3 · 被审 HEAD f9b7f0a9 · 换审全量重跑_
+
+---
+
+## 一、动态验证记录（含 red-green 复演）
+
+| # | 验证 | 命令（`.worktree/b3be/campus_backend`，沙箱参数 `TMPDIR=/tmp UV_CACHE_DIR=/tmp/uvcache-b3be-r3`） | 结果 |
+| --- | --- | --- | --- |
+| 1 | C1 lint | `uv run ruff check .` | `All checks passed!` |
+| 2 | C2 全量测试 | `uv run pytest -q --basetemp=/tmp/wc-b3be-r3` | **578 passed**（248.90s，0 跳过）＝ R2 基线 577 + 新增 1（cancel 赢家变体），与预期一致 |
+| 3 | **red 复演** | `git checkout 3b5199b1 -- src/services/order_service.py` 后 `uv run pytest -q tests/test_order_service.py::TestPayStatusInterleavedAdvance::test_interleaved_cancel_winner_returns_9003 --basetemp=/tmp/wc-b3be-r3-red` | **恰在 B-2 阻断点失败**：`with pytest.raises(ApiError)` → `Failed: DID NOT RAISE ApiError`（test_order_service.py:965）——还原至 3b5199b1 后回退分支对 cancelled 订单不抛 9003 而错报 paid，B-2 现象复现，新用例有判别力 |
+| 4 | green 复演 | `git checkout HEAD -- src/services/order_service.py` 后整模块 `uv run pytest -q tests/test_order_service.py --basetemp=/tmp/wc-b3be-r3-green` | 44 passed（R2 时 43 + 新增 1）；复演前后 `git status --porcelain` 均空 |
+| 5 | **报告外发现① 实证（autouse 桩化链）** | `uv run python`（模拟 monkeypatch `redis_client.get_redis` 模块属性 → 调 `product_service.invalidate_detail_cache`，Probe 桩记录调用） | 桩 `delete` 被调用 `[ ['product:detail:1:99'] ]`——monkeypatch 模块属性对 product_service 的运行时属性访问（`product_service.py:21` 导入模块 + `:300/:311/:322` 属性调用）**生效，不触真实 Redis**；结合 conftest.py:192 `@pytest.fixture(autouse=True)`（fake_redis），全部用例无条件被桩化 |
+| 6 | C4 路由 | `create_app(TestConfig)` 遍历 url_map + `bind('').match` | 34 条 /api 路径（含 docs/health/openapi 工具路径）；`/api/users/me → users.get_me`（不被 `<int:user_id>` 吞）、`/api/users/5 → users.user_profile`、`/api/orders/3/pay-status → orders.pay_status`；`/review` GET 请求 405 恰证 POST-only 路由与方法约束在场 |
+| 7 | C8/A1 范围与分层 | `git show f9b7f0a9 --name-only`；`git diff main..HEAD --stat -- docs/api/ pyproject/ uv.lock`（空）；分层五组 grep | f9b7f0a9 仅触碰 order_service.py + test_order_service.py；契约与依赖零改动；分层干净（见 A1/D4 节） |
+| 8 | 只读自律 | `git status --porcelain`（red-green 前后 + 最终 3 次核对） | 全程空输出；最终 HEAD=f9b7f0a9，工作区干净 |
+
+---
+
+## 二、B-2 消除确认与 B-1 主体零改动核验
+
+### B-2 消除确认（逐行细读 f9b7f0a9 中 order_service.py 的 +17/−7）
+
+修复后回退分支（`order_service.py:505-513`）：
+
+```python
+if result.rowcount == 0:
+    db.session.rollback()
+    db.session.refresh(order)
+    # 赢家未必是另一 pay-status：并发 cancel / 超时 ``_close_single``
+    # 同样会抢走 pending——复核刷新后终态，非 paid 转串行同款 9003
+    # （B-2：不得对 cancelled/closed 订单错报 paid）。
+    if order.status != "paid":
+        raise _status_conflict("订单当前状态不允许查询支付")
+    return _pay_status_payload(order, order.payment)
+```
+
+- **复核终态语义正确** ✅：rollback + refresh 后按刷新终态分叉——`!= "paid"`（cancelled / closed / completed 一切非 paid 终态）→ 复用 `_status_conflict`（`:124-125`）抛 9003，message「订单当前状态不允许查询支付」与串行非 pending 分支（`:490`）**逐字相同**，且与契约 `openapi.yaml:2936`（pay-status 409 invalid_status example）逐字一致；仅终态 paid 才幂等直返 `_pay_status_payload`。R2 指出的「违反 PayStatusData.paid_at 非空（L4400 required）+ 409 语义」两个错报面均封死：非 paid 不再有 200 响应体，直返路径 status 恒 paid。
+- **泛化判断无漏网** ✅：复核写的是 `!= "paid"` 而非特判 cancelled——closed（超时 `_close_single` 赢家）与 completed 走同一 raise，不存在枚举漏配面。
+- **直返路径行为不变** ✅：paid 赢家直返仍不写流水、不 emit、不改支付记录（交错推进用例五组断言随 578 绿）。
+- **red-green 钉死** ✅（动态验证 #3/#4）：还原 3b5199b1 后新用例恰在 `pytest.raises` 处 `DID NOT RAISE`——判别力直指 B-2 缺陷本身。
+
+### B-1 主体路径零改动核验（git diff 3b5199b1..f9b7f0a9 逐行过目）
+
+order_service.py 的 diff 全部 17 行变更（+12/−5 + 上下文）**仅 3 处**，全部落在 pay_status 的文档与回退分支：
+
+1. docstring 并发防线段更新（`:473-477`，描述回退新行为）；
+2. 条件更新前注释更新（`:492-495`）；
+3. 回退分支 rollback+refresh 之后插入 5 行（4 注释 + 1 判断 2 语句，`:508-512`）。
+
+**主体路径一行未动** ✅：
+- 条件更新 `sa_update(Order).where(Order.id==, Order.status=="pending_payment").values(status="paid", paid_at=now)`（`:499-503`）——与 3b5199b1 逐字一致；
+- `execution_options(synchronize_session=False)`（`:503`）未动；
+- rowcount>0 单事务段（`:514-518`：payment 置 paid/paid_at → `order.paid_at` → `_transition` 写流水 → 单次 `commit()`）未动；
+- commit 后 emit 段（`:519-521`：`invalidate_detail_cache` → `events.emit(ORDER_PAID)`）未动；
+- 前置校验段（`:481-490`：admin 9003 → `_own_order_or_404(buyer_only=True)` → 无支付记录 9003 不补建 → paid 幂等直返 → 非 pending 串行 9003）未动（test_pay_status_strict_precondition_9003 / test_pay_endpoints_buyer_only_404 / test_pay_status_after_cancel_9003 随 578 绿互证）。
+
+**结论：B-2 已消除，B-1 修复主体零改动，两代修复正确叠加。**
+
+---
+
+## 三、第 2 轮修复引入新问题排查（+114/−7 全部过目）
+
+### 3.1 新用例断言钉死核验（test_order_service.py:910-999，+95 行全部过目）
+
+`test_interleaved_cancel_winner_returns_9003` 五组断言全部到位且与任务要求逐项对应：
+
+- **A 收 9003 且 message 逐字** ✅（`:965-970`）：`pytest.raises(ApiError)` + `(code, message) == (9003, "订单当前状态不允许查询支付")` 二元组断言；
+- **流水总边恰 `[(None,pending_payment),(pending_payment,cancelled)]`** ✅（`:984-993`）：按 id 排序全量取边、列表全等断言（非 count 局部断言，无 paid 边混入可能）；
+- **ORDER_PAID 0 次** ✅（`:996`）：`emitted.count(events.ORDER_PAID) == 0`——B 走 cancel，emit 桩记录含 `PRODUCT_STATUS_CHANGED`，断言仅数 ORDER_PAID，语义精确；
+- **订单终态 cancelled** ✅（`:973-975`）：`request_a.expire_all()` 强制失效后重读（避开会话缓存假绿）；
+- **支付记录仍 pending 恰 1 条** ✅（`:978-981`）：`len==1` + `status=="pending"` + `paid_at is None` 三断言（排除走 refunded 退款分叉的可能）。
+
+造数复用 `_seed_pending_order`（`:761-826`，与变体一共用，含首条流水与 pending 支付记录）；交错机制与变体一同款（双独立 sessionmaker 会话 + monkeypatch `order_service.db`/`events` 换轨）；finally 关会话 dispose 引擎（`:997-999`）。无恒真断言。
+
+### 3.2 S-5 落点核验
+
+- **两个交错用例均显式请求 `fake_redis` 夹具** ✅：变体一签名（`:828-830`）与变体二签名（`:910-912`）均为 `(self, app, monkeypatch, tmp_path, fake_redis)`；类 docstring 补注说明（`:748-751`）。
+- **monkeypatch/夹具隔离性** ✅：`monkeypatch.setattr`（`:946-957/:962-964`）随 monkeypatch 夹具自动还原；文件库 `tmp_path` 每用例独立目录（`b1_race.sqlite3` / `b2_race.sqlite3` 不冲突）；未动全局 conftest；578 全量无污染（全绿互证）。
+- **重要修正：S-5 的风险前提经实证不成立，本轮撤销**（详见 3.3-①）。
+
+### 3.3 修复 agent 报告外发现 2 条的独立评估
+
+**① 「conftest.py fake_redis 疑似 autouse=True，R2 对 S-5 表述过于悲观」——属实（已实证），S-5 撤销**
+
+证据链三点闭环：
+- conftest.py:192-193：`@pytest.fixture(autouse=True)` 装饰 `fake_redis`——pytest 标准语义下对**全部用例无条件生效**，不依赖显式请求；其 docstring「全用例隔离真实 Redis」正是 autouse 声明；
+- conftest.py:200：`monkeypatch.setattr(redis_client, "get_redis", lambda db_offset=3: stub)` 改的是 `src.common.redis_client` **模块属性**；
+- product_service.py:21 `from src.common import redis_client`（导入模块对象）+ `:300/:311/:322` 运行时属性访问 `redis_client.get_redis(...)`——monkeypatch 必然命中（动态验证 #5：Probe 桩 `delete` 收到 `['product:detail:1:99']`，未触真实 Redis）。
+
+结论：R2 S-5 称「B 推进路径的 invalidate_detail_cache 会尝试真实 Redis 连接」**判断有误**——无论用例是否显式请求 `fake_redis`，`get_redis` 均已被 autouse 桩化，真实 Redis 从不可达。f9b7f0a9 补显式参数的实际效果是**依赖声明 + 文档化惯例**（契合 conftest 意图、顺带取得 stub 引用），无害且方向正确，但非隔离必需。**S-5 自本轮撤销**（前提证伪；R2 表述过于悲观成立）。
+
+**② 「closed 赢家与 cancel 共用同一复核分支、未单写 closed 变体用例」——评估：可接受，不构成测试缺失**
+
+- 路径同构：closed 赢家（`_close_single` 先抢到条件更新，`order_service.py:626-630`）后，pay_status 败方与 cancel 赢家场景走**完全相同**的代码（`:505-512` rollback → refresh → `!= "paid"` → 同一 message 的 9003）——差异仅在终态枚举值，而复核是泛化判断，不存在「实现特判 cancelled 漏 closed」的错配面；
+- cancel 变体的判别力覆盖该分支全部可观测行为（red-green + code/message 逐字 + 库态 + 流水全等 + 零 emit），再写 closed 变体是同一分支的重复枚举（边际收益趋零）；
+- `_close_single` 自身（胜者侧）语义与覆盖完备：条件更新抢处置权（`:626-630`）、竞态落败 rollback+return False（`:631-633`，test_race_with_cancel_skips_silently）、重复关闭防御（test_repeat_close_no_double_processing）、paid/completed 不关（test_paid_and_completed_not_closed）、closed 流水边 `(pending_payment, closed)`（test_after_window_closes_and_restocks:57）——`_close_single` 产生 closed 的路径已被钉死；
+- 串行面同理：pay_status 串行非 pending 分支（`:489-490`）同为泛化统一 message，cancelled 有直接用例（test_pay_status_after_cancel_9003:438-453）钉住该行，closed 无串行直接用例（test_order_service.py grep "closed" 零命中，closed 覆盖在 test_order_timeout_sweeper.py）——同样不构成「能导致错误」的缺失。
+
+按分级定义（测试缺失须「能导致错误」才计阻断），此项**不计阻断、不计新建议**，登记为备案说明。
+
+### 3.4 其余 +行排查
+
+docstring/注释改动（类 docstring `:744-751`、函数 docstring `:913-919`）与实现一致，无文档漂移；无其他 src 改动。**未发现修复引入的新问题。**
+
+---
+
+## 四、全量清单逐条回执（23 条，全部独立重验）
+
+### A. 任务级清单
+
+**A1 分层反模式 — ✅ 通过**：`src/routes/` grep `from src.app` 零命中；`src/services/` grep `jsonify|make_response|Response` 仅 docstring 文字命中（services/__init__.py:3、system_service.py:4），无代码违规；`SQLAlchemy(` 仅 model.py:14；model.py 无 `from src`/`import src` 反向依赖；`os.getenv` 仅 config.py 与 model.py:38（`DB_TABLE_PREFIX` 装配期豁免，docstring :24-34 声明）；`.env` 不入 git。
+
+**A2 契约一致性 — ✅ 通过（S-1 维持）**：10 新接口在场（C4 独立 match 核验）；pay-status 409 message「订单当前状态不允许查询支付」契约 L2936 ↔ 实现 `order_service.py:490/:512` 逐字一致——**B-2 修复使回退分支与串行分支、契约三方对齐**；PayStatusData required 4 字段 + status enum `[paid]`（L4395-4407）修复后恒满足（非 paid 一律 9003，不再有 200+null paid_at 响应）；`qr_content` 固定文案逐字（`order_service.py:59` ↔ 契约 L2810/L4389）；create 校验链顺序落地（`:277-293` admin→404/9002→3001 三 message→自家 9003 + `_orderable_product_or_error:178-196`）；9003 管理员 message（`:119-121`）；b2 14 接口无回归（test_system.py 契约版本钉死 + 路径集合 + url_map 双向对齐测试随 578 全绿，C4 互证）。微差一处维持 S-1：`order_service.py:433`「…不允许发起支付」vs 契约 L2837「…不允许**重复**发起支付」（f9b7f0a9 依规未触碰）。
+
+**A3 隔离与安全 — ✅ 通过**：非本校/不存在一律 404/9002 防探测（商品 `:187-188`、订单 `order_not_found:114-116`）；pay-status buyer_only（`:483` `_own_order_or_404(buyer_only=True)`，test_pay_endpoints_buyer_only_404:455-474 随 578 绿）；锁/评价/缓存键按全局唯一主键维度无跨校串显面；查询与四处 `sa_update` 全参数化；管理员前置 service 入口统一 9003（`:277/:482` 等各入口本轮过目）；`verified_required` 装饰器落位 orders/users 路由。
+
+**A4 测试质量 — ✅ 通过（S-2 维持，S-5 撤销）**：578 例全绿；新用例五组断言钉死（见第三节 3.1）；交错两用例 red-green 双向判别力实证（B-1 变体 R2 已证、B-2 变体本轮 #3）；无恒真断言（`expire_all` 重读、列表全等断言均为强断言）。遗留空点 S-2（test_review_service.py 空占位注释）未动，维持；S-5 撤销（3.3-①）。
+
+### B. 任务卡「审查重点」9 条
+
+**B1 pay-status 四查 — ✅ 四查全过（B-1 消除、B-2 消除）**：幂等 ✅——串行复访直返（`:487-488`）+ 并发条件更新防线（`:499-504`）+ 回退复核终态（`:505-513`：paid 直返 / 非 paid 9003），交错推进用例（pay 赢家）与取消赢家用例双变体 red-green 钉死，**含取消赢家语义**（并发 cancel 赢家下败方收 9003 而非错报 paid，库态零污染）；严格前置 ✅（`:485-486` 无支付记录 9003 不补建，test:374-392 断言 `Payment.count()==0`）；单事务 ✅（`:499-518` Core UPDATE + payment + order + 流水一个 `commit`）；买家限定 ✅（`:483`）。
+
+**B2 锁正确性 — ✅ 通过**：抢锁失败 3001「商品已被锁定，请稍后重试」（`:295-298`）与 DB 条件更新失败 3001（`:302` `_lock_product_row_or_conflict`）双防线；锁获取故障降级放行有注释依据（`:141-159` DB 兜底权威）；commit（`:318`）在 try body、释放（`:327`）在 finally，异常不悬挂；IntegrityError uk_order_no 重试一次（`:319-323`）。
+
+**B3 状态机完备 — ✅ 通过**：`_LEGAL_TRANSITIONS`（`:73-77`）＝ `[*]→pending_payment`、`pending→{paid,cancelled,closed}`、`paid→{completed,cancelled}`，非法边统一 9003；cancel 分叉（pending 无支付变更 `:567-568` / paid 置 refunded `:573-574`）；商品联动条件更新（创建 `:302`、取消 `:576`、超时 `:636`、完成 sold+sold_at）。
+
+**B4 超时竞态 — ✅ 通过**：`_close_single` 条件更新 `WHERE status='pending_payment'` rowcount=0 → rollback + return False 静默跳过（`:631-633`）；refresh 回读 + 硬编码 from_status 规避 auto 同步（`:634-635`）；`close_expired` 每单独立事务、单单失败跳过（`:608-614`）；sweeper `_loop` 先 sleep 后单轮 try/except 仅日志、daemon 命名线程（order_timeout_sweeper.py:29-46 本轮全文过目）；启动开关 app.py:48 TESTING 跳过。test_order_timeout_sweeper.py 五用例（超窗关闭/重复关闭/cancel 竞态/paid 不关/sweep_once）随 578 绿。
+
+**B5 信誉分 — ✅ 通过**：`_recalc_credit_score`（review_service.py:201-216）flush 后同事务 `SELECT...FOR UPDATE` 锁卖家行 → `_compute_stats` 全量聚合 → Decimal ROUND_HALF_UP 两位回写；commit（`:190`）先于 stats HASH 重写与列表失效（`:195-196`）；评价库 `REVIEW_DB_OFFSET` 全键一致（`:108/:125/:225/:250/:270`）。
+
+**B6 trading 买方可见无环 — ✅ 通过**：product_service grep `order_service` 仅注释命中（`:228-229`），零代码引用；trading 判定直查 Order 模型；依赖链单向（order_service→product_service、review_service→order_service、user_service→review_service，无反向）。
+
+**B7 画像接线 — ✅ 通过**：emit 仅 pay-status 实际推进 commit 后（`order_service.py:518→520`），回退 9003 路径与幂等直返路径均不 emit（cancel 赢家用例 `emitted.count(ORDER_PAID)==0` 钉死）；`ACTION_WEIGHTS["purchase"]=0.55`（behavior_service.py:49）+ `record_purchase`（`:293-300`，source="order"）。
+
+**B8 快照语义 — ✅ 通过**：`Order.to_summary_dict`（model.py:646+）订单语境实时关联快照（deleted → null、sold/trading 可见），随 578 绿的三态用例钉住。
+
+**B9 4001 边界 — ✅ 通过**：`ORDER_REVIEW_WINDOW_EXPIRED = (4001, 409, "评价期已过，订单完成后 30 天内可评价")`（errors.py:44）三元组逐字；窗口经 `app.config["REVIEW_WINDOW_DAYS"]` 注入 + 29/31/0 三例参数化，不 sleep 真实时间。
+
+### C. DoD 与验收核验
+
+**C1 ruff — ✅**：All checks passed（动态验证 #1）。**C2 pytest — ✅**：578 passed / 0 skip = 577 + 1（动态验证 #2）。**C3 迁移可逆与前缀 — ✅**：`c81e7c2d9f40` upgrade 4 表（orders/order_status_logs/payments/reviews）表名全经 `prefix()`、FK 约束名 import `src.model` 常量单一来源（:49-122）；downgrade 按依赖逆序 DROP（reviews→payments→order_status_logs→orders，:129-132）；索引随表删并按 b1 教训注释不先删。**C4 url_map — ✅**：10 新接口在场、`/users/me` 不被 `<int:user_id>` 吞、orders 各子路径 match 正确（动态验证 #6）。**C5 隔离三件套 — ✅**：下单锁在 `SYSTEM_DB_OFFSET`（order_service.py:148,165，redis_client.py:15）、评价键在 `REVIEW_DB_OFFSET`（review_service.py 5 处）、商品缓存走 `PRODUCT_DB_OFFSET`（product_service.py:300-322）；`list_orders` 本人过滤；`test_redis_db_offsets_pinned` 随 578 绿。**C6 存量微改最小化 — ✅**：R2 已核 `git diff main..HEAD -- src/` 16 文件逐一归属任务卡交付物；本轮增量 f9b7f0a9 仅 2 文件（order_service.py/test_order_service.py 均为交付物与 B-2 修复面），无新增越界面。**C7 配置纪律 — ✅**：四配置仅 `config.py:198-204` 环境读取（`_env_bool/_env_float/_env_int`），服务层一律经 `app.config`（order_service.py:174/:596、review_service.py:159、order_timeout_sweeper.py:34）；`.env.example:74-83` 四行带注释同步。**C8 范围与契约纪律 — ✅**：`docs/api/`、`pyproject.toml`、`uv.lock` 相对 main 零改动；f9b7f0a9 仅触碰 2 文件；**S-1/S-4 对应 pay_intent 函数体零触碰**（diff hunk 全在 pay_status，`grep -c "pay_intent"` = 0）、test_review_service.py / _invalidate_list_cache / model.py / 迁移 / review_service / user_service / order_timeout_sweeper / product_service 全部未触碰（`git diff 3b5199b1..f9b7f0a9 --name-only` 仅 2 文件实证）。
+
+### D. 主 agent 委托专项
+
+**D1 AC-10 暂缓项维持评估 — 结论维持：①足以守住（本轮再补强）；②真线程并行用例仍留 int3，不补**
+- ① 双保险两道防线各自钉死且不依赖并发时序（FakeRedis nx 同构 + DB 条件更新原子性）；「双独立会话交错」确定性用例族本轮从 1 条扩至 2 条（pay 赢家 + cancel 赢家），后者 red-green 复演判别力直指 B-2——该用例风格已两次证明足以捕获并发缺陷（R2 抓 B-2、本轮钉 B-2 修复）。
+- ② 全局 conftest 并行改造代价（578 用例夹具波及 + SQLite 库级写锁 ≠ MySQL 行锁）仍大于收益；int3 真机「两账号同时下单/双端同时支付」冒烟是权威验证点，清单已在。维持暂缓。
+
+**D2 桩与真实依赖一致性 — ✅ 通过**：`FakeRedis.set(key, value, nx=, ex=)`（conftest.py:121-128）`nx=True` 键存在返回 None / 写入返回 True，与 redis-py `SET NX EX` 同构，`_acquire_product_lock` 以 `is True` 判定（order_service.py:147-152）两侧一致；`ex` 不做时钟回收 docstring 明示；hset(mapping)/hgetall/keys(fnmatch) 与 review_service 调用形态一致；delete（:134-140）覆盖锁释放与缓存失效两形态。**本轮补强实证**：autouse fake_redis 经模块属性 monkeypatch 对 product_service 等 `from src.common import redis_client` + 属性访问形态的全部消费方生效（动态验证 #5）——桩隔离无死角。sweeper 与 vector_retry_worker 逐点对齐（本轮全文过目：sweep_once 自建 app context / daemon 命名线程 `order-timeout-sweeper` / `_loop` 先 sleep 后单轮 try-except 仅日志 / app.py:48 条件启动 TESTING 跳过 / 单轮可独立调用），唯一差异间隔配置化系决策点 8 要求。
+
+---
+
+## 五、结论
+
+- **阻断 0 项。** 上轮 B-2 已消除：回退分支 rollback+refresh 后复核终态（`order_service.py:508-512`），非 paid 一律复用 `_status_conflict` 转串行同款 9003（message 与契约 L2936 逐字），仅终态 paid 幂等直返——red 复演（还原 3b5199b1 → `DID NOT RAISE` 恰在阻断点）+ green 复演（44 passed）双向钉死；B-1 修复主体（sa_update 条件更新 / synchronize_session=False / 单事务 / commit 后 emit）经 `git diff 3b5199b1..f9b7f0a9` 逐行核验**一行未动**。
+- **本轮未发现修复引入的新阻断或新建议**：新用例五组断言全部钉死（9003+message 逐字 / 终态 cancelled / 支付恰 1 条 pending / 流水总边恰 2 / ORDER_PAID 零发射）；两交错用例均显式请求 `fake_redis`、monkeypatch 隔离性无污染（578 全绿互证）。报告外发现 2 条评估：① **S-5 前提经实证证伪并撤销**——fake_redis 实为 autouse（conftest.py:192）且 monkeypatch 模块属性对 product_service 生效（Probe 实证），任何用例均不可能触达真实 Redis，R2「可能触达真实 Redis」表述过于悲观成立，显式参数定性为文档化惯例；② closed 赢家共用复核分支未单写变体——**可接受**（泛化 `!= "paid"` 判断无枚举漏配面，cancel 变体已钉住分支全部行为，`_close_single` 胜者路径有五用例完备覆盖），不计阻断不计建议，登记备案。
+- **建议 4 项（均为 R1/R2 既有，第 2 轮修复依规未触碰，维持）**：S-1（pay-intent message「重复」二字，`order_service.py:433` ↔ `openapi.yaml:2837`）、S-2（评价不落流水空占位，`test_review_service.py`）、S-3（`_invalidate_list_cache` 用 KEYS，`review_service.py:122-133`）、S-4（pay-intent 并发撞 uk 兜底 500，`order_service.py:435-444`）。
+- **零阻断达成，b3be 端循环清零**：23 条清单全部独立重验通过（578 passed / ruff 干净 / 契约零私改 / 范围零越界 / 工作区干净）；B-1 → B-2 两代缺陷均消除且互不回退，遗留 4 条建议均为措辞/优化/备案级，不构成合流障碍，建议随批合流（S-1/S-2 可择机顺手修，S-3/S-4 留观察项）。red-green 复演全程遵守只读纪律，复演后 `git status` 干净、HEAD=f9b7f0a9。
