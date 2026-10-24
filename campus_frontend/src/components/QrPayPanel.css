@@ -1,0 +1,94 @@
+/* 模拟支付面板（订单支付页） */
+
+.qr-pay {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 26rem;
+  margin: 0 auto;
+  padding: var(--space-5);
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+}
+
+.qr-pay__amount {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-base);
+}
+
+.qr-pay__amount strong {
+  margin-inline-start: var(--space-2);
+  color: var(--color-price);
+  font-size: var(--text-2xl);
+  font-weight: 700;
+}
+
+.qr-pay__channel {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+}
+
+.qr-pay__qr {
+  padding: var(--space-3);
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.qr-pay__qr-note {
+  margin: 0;
+  color: var(--color-text-disabled);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+.qr-pay__countdown {
+  margin: var(--space-1) 0 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.qr-pay__countdown--expired {
+  color: var(--color-error);
+}
+
+.qr-pay__success {
+  margin: var(--space-2) 0 0;
+  color: var(--color-success);
+  font-size: var(--text-lg);
+  font-weight: 700;
+}
+
+.qr-pay__exhausted {
+  margin: 0 0 var(--space-2);
+  color: var(--color-error);
+  font-size: var(--text-sm);
+}
+
+.qr-pay__actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.qr-pay__attempts {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+
+.qr-pay__button {
+  min-width: 12rem;
+  min-height: var(--touch-target);
+}
+
+.qr-pay__notice {
+  margin-top: var(--space-3);
+}

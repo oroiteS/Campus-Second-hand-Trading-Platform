@@ -281,6 +281,10 @@
   margin-top: var(--space-3);
 }
 
+.order-detail__actions--center {
+  justify-content: center;
+}
+
 .order-detail__actions .ant-btn {
   min-height: var(--touch-target);
 }
