@@ -28,6 +28,7 @@ b2be2 追加三桩（全手写、不引新包；b3/b4 可复用，接口形态�
 """
 
 import base64
+import fnmatch
 import hashlib
 import io
 import math
@@ -92,11 +93,21 @@ class FakeRedis:
 
     ``fail = True`` 后所有方法抛 ``ConnectionError``，用于降级演练
     （黑名单 fail-open、限流放行）。不引入任何新包。
+
+    b3be 纯增量三件（任务卡 §前置 5 + 评价键表所需最小语义）：
+    - ``set(key, value, nx=, ex=)``：下单锁 ``SET NX EX 10s`` 锁语义——
+      ``nx=True`` 仅键不存在时写入（命中返回 None，成功 True）；``ex`` 为
+      TTL 秒数，内存桩不做时钟回收，锁测试以显式 ``delete`` 模拟释放；
+    - ``hset`` / ``hgetall``：评价统计 ``review:user:{id}:stats`` HASH
+      （值一律存字符串，与真实 redis-py ``decode_responses=True`` 同构）；
+    - ``keys(pattern)``：评价列表分页 ``review:user:{id}:page:*`` 失效用
+      （fnmatch 语义，仅扫描 string 键空间）。
     """
 
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
         self.lists: dict[str, list[str]] = {}
+        self.hashes: dict[str, dict[str, str]] = {}
         self.fail = False
 
     def _maybe_fail(self) -> None:
@@ -106,6 +117,15 @@ class FakeRedis:
     def get(self, key: str) -> str | None:
         self._maybe_fail()
         return self.store.get(key)
+
+    def set(
+        self, key: str, value: str, nx: bool = False, ex: int | None = None
+    ) -> bool | None:
+        self._maybe_fail()
+        if nx and key in self.store:
+            return None
+        self.store[key] = str(value)
+        return True
 
     def setex(self, key: str, seconds: int, value: str) -> None:
         self._maybe_fail()
@@ -132,6 +152,23 @@ class FakeRedis:
     def expire(self, key: str, seconds: int) -> bool:
         self._maybe_fail()
         return key in self.store
+
+    # ---- 哈希操作（b3be 评价统计缓存）----
+
+    def hset(self, key: str, mapping: dict | None = None) -> int:
+        self._maybe_fail()
+        bucket = self.hashes.setdefault(key, {})
+        for field, value in (mapping or {}).items():
+            bucket[str(field)] = str(value)
+        return len(mapping or {})
+
+    def hgetall(self, key: str) -> dict:
+        self._maybe_fail()
+        return dict(self.hashes.get(key, {}))
+
+    def keys(self, pattern: str) -> list[str]:
+        self._maybe_fail()
+        return [k for k in self.store if fnmatch.fnmatchcase(k, pattern)]
 
     # ---- 列表操作（b2be2 向量重试队列 queue:vector:retry）----
 

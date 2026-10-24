@@ -106,9 +106,9 @@ class TestOpenApiEndpoints:
         assert res.status_code == 200
         doc = res.get_json()
         assert doc["openapi"] == "3.0.3"
-        # 契约已冻结为 0.3.0（b2 商品域并入；0.2.0 钉死断言随契约更新，
-        # 见 docs/api/CHANGELOG.md 0.3.0 条目）
-        assert doc["info"]["version"] == "0.3.0"
+        # 契约已冻结为 0.4.0（b3 交易域并入；钉死断言随契约更新，
+        # 见 docs/api/CHANGELOG.md 0.4.0 条目）
+        assert doc["info"]["version"] == "0.4.0"
         assert set(doc["paths"]) == {
             "/health",
             "/openapi.json",
@@ -124,7 +124,7 @@ class TestOpenApiEndpoints:
             "/certification/applications/mine",
             "/schools",
             "/images/{id}",
-            # b2 商品域（契约 0.3.0 新增；钉死断言随契约更新）
+            # b2 商品域（契约 0.3.0 新增）
             "/products",
             "/products/mine",
             "/products/search",
@@ -135,8 +135,61 @@ class TestOpenApiEndpoints:
             "/categories",
             "/uploads",
             "/recommendations/home",
+            # b3 交易域（契约 0.4.0 新增：orders 8 + users 主页 2）
+            "/orders",
+            "/orders/{id}",
+            "/orders/{id}/pay-intent",
+            "/orders/{id}/pay-status",
+            "/orders/{id}/complete",
+            "/orders/{id}/cancel",
+            "/orders/{id}/review",
+            "/users/{id}",
+            "/users/{id}/reviews",
         }
         assert res.content_type.startswith("application/json")
+
+    def test_url_map_matches_contract(self, app):
+        """url_map 与契约 0.4.0 路径逐条对齐：契约每条路径有实现规则，
+        实现也无多出的业务路由（swagger 静态资源规则除外）。
+
+        归一口径：werkzeug ``<converter:name>`` 与契约 ``{name}`` 都映射为
+        匿名占位符 ``{}``（实现侧变量名 product_id/order_id 与契约 id 不逐字）。
+        """
+        import re
+
+        import yaml
+
+        from src.config import Config
+
+        with open(Config.OPENAPI_YAML_PATH, encoding="utf-8") as f:
+            contract_paths = {
+                re.sub(r"\{[^}]+\}", "{}", path) for path in yaml.safe_load(f)["paths"]
+            }
+
+        _CONVERTER = re.compile(r"<(?:int|string|path):[^>]+>")
+
+        def normalize(rule: str) -> str:
+            rule = rule.removeprefix("/api")
+            rule = _CONVERTER.sub("{}", rule)
+            return rule.rstrip("/") or "/"
+
+        actual: set[str] = set()
+        for rule in app.url_map.iter_rules():
+            if not rule.rule.startswith("/api"):
+                continue
+            normalized = normalize(rule.rule)
+            # swagger-ui 静态资源规则（/docs/{}）不属契约路径；/docs 页面本身保留
+            if rule.endpoint.startswith("swagger_ui") and normalized != "/docs":
+                continue
+            actual.add(normalized)
+
+        assert actual == contract_paths
+
+    def test_users_me_not_swallowed_by_int_converter(self, client, db_create_all):
+        """/users/me 不被 /users/<int:id> 吞（契约路由登记注意）。"""
+        res = client.get("/api/users/me")
+        # 未登录 → 401 envelope（而非被 <int:id> 命中后 404）
+        assert (res.status_code, res.get_json()["code"]) == (401, 1001)
 
     def test_docs_page_serves_html(self, client):
         res = client.get("/api/docs")
