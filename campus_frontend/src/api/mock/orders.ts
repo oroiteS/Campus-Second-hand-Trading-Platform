@@ -459,7 +459,6 @@ function validateReviewInput(body: ReviewCreateInput): void {
 export function mockCreateOrder(body: OrderCreateInput): Promise<OrderDetail> {
   return delay(500).then(() => {
     const user = requireTrader('下单')
-    validateOrderInput(body)
     const product = findProduct(body.product_id)
     if (!product || product.status === 'deleted' || user.school?.id !== SCHOOL_ID) {
       throw new ApiError(9002, '商品不存在', null)
@@ -476,6 +475,9 @@ export function mockCreateOrder(body: OrderCreateInput): Promise<OrderDetail> {
     if (product.sellerId === user.id) {
       throw new ApiError(9003, '不能购买自己发布的商品', null)
     }
+    // 字段校验在状态检查之后（对齐后端 order_service.create 校验链顺序，
+    // b2 收藏先例：自家商品 + 非法字段 → 9003 而非 9001）
+    validateOrderInput(body)
     const now = dayjs()
     const order: MockOrder = {
       id: nextOrderId(),
