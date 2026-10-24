@@ -51,6 +51,24 @@ def _env_int(key: str, default: int) -> int:
         return default
 
 
+def _env_float(key: str, default: float) -> float:
+    """浮点型环境变量（容错哲学同 _env_int：笔误回退默认值不致停机）。
+
+    b3 的 ``PAY_TIMEOUT_MINUTES`` 联调演练要调小数（0.05 = 3 秒），
+    整数解析会把 0.05 截成 0（下单即超时），故单独提供浮点解析。
+    """
+    raw = os.getenv(key)
+    if raw is None:
+        return default
+    value = _strip_inline_comment(raw)
+    if value == "":
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        return default
+
+
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
 
@@ -174,6 +192,16 @@ class Config:
     )
     # 向量重试补偿线程开关（默认开）：1/true 开，0/false 关
     VECTOR_RETRY_WORKER = _env_bool("VECTOR_RETRY_WORKER", True)
+
+    # ---- b3be 订单与评价 ----
+    # 支付超时扫描 daemon 线程开关（默认开；对齐 VECTOR_RETRY_WORKER 先例）
+    ORDER_TIMEOUT_SWEEPER = _env_bool("ORDER_TIMEOUT_SWEEPER", True)
+    # 支付超时分钟数（下单 + N 分钟未支付可被关闭；联调演练可调 0.05=3 秒）
+    PAY_TIMEOUT_MINUTES = _env_float("PAY_TIMEOUT_MINUTES", 30.0)
+    # 扫描线程轮询间隔（秒）
+    ORDER_SWEEP_INTERVAL_SECONDS = _env_int("ORDER_SWEEP_INTERVAL_SECONDS", 60)
+    # 评价窗口（订单完成后 N 天内可评价，超窗 4001）
+    REVIEW_WINDOW_DAYS = _env_int("REVIEW_WINDOW_DAYS", 30)
 
     # ---- 上传 ----
     UPLOAD_DIR = str(_UPLOAD_PATH if _UPLOAD_PATH.is_absolute() else BASE_DIR / _UPLOAD_PATH)

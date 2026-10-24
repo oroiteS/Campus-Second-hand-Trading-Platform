@@ -15,6 +15,8 @@ from flask import current_app
 SYSTEM_DB_OFFSET = 3
 # 商品库相对 REDIS_DB_BASE 的偏移
 PRODUCT_DB_OFFSET = 2
+# 评价库相对 REDIS_DB_BASE 的偏移（b3：评价列表/统计缓存）
+REVIEW_DB_OFFSET = 1
 # 一组 4 库的合法偏移域
 _DB_OFFSET_RANGE = range(0, 4)
 
