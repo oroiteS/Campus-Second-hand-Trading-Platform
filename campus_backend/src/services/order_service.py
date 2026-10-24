@@ -398,6 +398,14 @@ def get_detail(user: User, order_id: int) -> dict:
     return detail_payload(order)
 
 
+def get_buyer_order(user: User, order_id: int) -> Order:
+    """公开入口：取买家本人的订单（非买家/不存在一律 404/9002）。
+
+    review_service 跨 service 复用（遗留 #8 教训：不引用对方私有名）。
+    """
+    return _own_order_or_404(user, order_id, buyer_only=True)
+
+
 # ---- 支付 / 完成 / 取消 ----
 
 

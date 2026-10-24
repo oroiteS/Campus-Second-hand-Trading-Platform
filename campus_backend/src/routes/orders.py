@@ -12,7 +12,7 @@ from src.common import responses
 from src.common.auth import verified_required
 from src.common.errors import ApiError, ErrorCode
 from src.common.pagination import parse_pagination
-from src.services import order_service
+from src.services import order_service, review_service
 
 bp = Blueprint("orders", __name__)
 
@@ -95,3 +95,12 @@ def cancel_order(order_id: int):
     """POST /api/orders/{id}/cancel —— 取消（pending 直接 / paid 协商退款）。"""
     order = order_service.cancel(g.current_user, order_id)
     return responses.success(order_service.detail_payload(order))
+
+
+@bp.post("/<int:order_id>/review")
+@verified_required
+def review_order(order_id: int):
+    """POST /api/orders/{id}/review —— 买家评卖家（信誉分同步重算）。"""
+    return responses.success(
+        review_service.create(g.current_user, order_id, _json_payload())
+    )

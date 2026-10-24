@@ -92,6 +92,16 @@ def cst_now() -> datetime:
 CST = _CST
 
 
+def as_cst(value: datetime) -> datetime:
+    """把库内读出的时间归一到东八区 aware：naive 视为东八区墙钟时间
+    （MySQL DATETIME / SQLite 均不存时区，写入侧恒 ``_cst_now``），aware
+    原样返回。b3 起窗口/比较计算统一先经本函数，禁 naive/aware 直接比较。
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=_CST)
+    return value
+
+
 def _iso8(value: datetime | None) -> str | None:
     """datetime → 契约 ISO 8601 字符串（+08:00）。
 
@@ -100,10 +110,7 @@ def _iso8(value: datetime | None) -> str | None:
     """
     if value is None:
         return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=_CST)
-    # 契约示例为秒级精度，序列化统一去掉微秒
-    return value.astimezone(_CST).replace(microsecond=0).isoformat()
+    return as_cst(value).astimezone(_CST).replace(microsecond=0).isoformat()
 
 
 def iso8(value: datetime | None) -> str | None:
