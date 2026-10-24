@@ -7,7 +7,7 @@ import './UserLayout.css'
 /**
  * 前台布局：语义 landmark（header / main / footer）+ skip link。
  * 主内容锚点 <main id="main-content">，供跳过导航与 hash 定位。
- * 导航按四态收敛：登录后可见商品浏览入口；学生独占发布/我的商品/收藏。
+ * 导航按四态收敛：登录后可见商品浏览入口；学生独占发布/我的商品/我的订单/收藏。
  */
 export function UserLayout() {
   const phase = useAuthPhase()
@@ -54,6 +54,11 @@ export function UserLayout() {
               {isStudent && (
                 <li>
                   <NavLink to="/my/products">我的商品</NavLink>
+                </li>
+              )}
+              {isStudent && (
+                <li>
+                  <NavLink to="/orders">我的订单</NavLink>
                 </li>
               )}
               {isStudent && (
