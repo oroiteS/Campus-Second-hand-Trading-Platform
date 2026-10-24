@@ -470,6 +470,10 @@ def pay_status(user: User, order_id: int) -> dict:
     - **查询即推进**：pending_payment → 同一事务（支付记录 paid + 订单
       paid + 状态流水）→ commit 后失效商品详情缓存并 emit ORDER_PAID
       （购买画像在支付时点触发，决策点 12）；
+    - **并发防线**（B-1，对齐 ``_close_single`` 先例）：推进以条件更新
+      ``WHERE status='pending_payment'`` 抢推进权；抢不到（并发轮询已被
+      对方推进）rowcount=0 → 回滚回读后幂等直返（不写流水、不 emit、
+      不改支付记录）；
     - **幂等**：已 paid 直返（不重复推进、不重复 emit）；
     - cancelled / closed / completed → 9003。
     """
@@ -484,6 +488,22 @@ def pay_status(user: User, order_id: int) -> dict:
     if order.status != "pending_payment":
         raise _status_conflict("订单当前状态不允许查询支付")
     now = cst_now()
+    # 条件更新抢推进权（唯一权威防线）：并发双轮询各持 pending 快照时，
+    # 后到者 rowcount=0 → 回滚回读幂等直返——不再产生重复
+    # (pending_payment, paid) 流水与重复 ORDER_PAID 发射。
+    # synchronize_session=False：不同步会话对象，让 order 保持 pending
+    # 快照交由 _transition 照常推进（默认 auto 会预同步为 paid 而误判
+    # 非法边）。
+    result = db.session.execute(
+        sa_update(Order)
+        .where(Order.id == order.id, Order.status == "pending_payment")
+        .values(status="paid", paid_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        db.session.rollback()
+        db.session.refresh(order)
+        return _pay_status_payload(order, order.payment)
     payment.status = "paid"
     payment.paid_at = now
     order.paid_at = now

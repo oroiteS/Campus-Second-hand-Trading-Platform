@@ -730,3 +730,171 @@ class TestOrderListAndDetail:
             f"{ORDERS_URL}/{order['id']}", headers=make_auth_header(buyer["id"])
         ).get_json()["data"]
         assert detail["product"] is None
+
+
+class TestPayStatusInterleavedAdvance:
+    """B-1（T1 阻断）交错等价用例：双独立会话模拟并发轮询不重复推进。
+
+    全局 conftest 为单连接内存库，表达不了并发窗口（审查 D1），故本类
+    自带文件型 SQLite + 两个独立 Session（夹具仅本模块，不动全局）。
+    交错时序与审查实证脚本同款：请求 A 加载 pending 快照 → 请求 B 完整
+    推进并提交 → 请求 A 持旧快照续行——修复前 A 仍推进成功（第二条
+    (pending_payment, paid) 流水 + 第二次 ORDER_PAID，审查动态验证 #5）；
+    修复后 A 在订单条件更新处 rowcount=0 → 回滚回读幂等直返。
+    """
+
+    @staticmethod
+    def _seed_pending_order(session) -> tuple[int, int]:
+        """造一笔待支付订单（pending 支付 + 创建流水），返回 (order_id, buyer_id)。"""
+        from decimal import Decimal
+
+        from src.model import Campus, Category, School
+
+        school = School(name="竞态大学", multi_campus=False, status="enabled")
+        campus = Campus(school=school, name="主校区", status="enabled")
+        category = Category(name="竞态分类", sort_order=1, status="enabled")
+        seller = User(
+            username="race_seller",
+            student_no="2026race0001",
+            password_hash="x" * 60,
+            email="race_seller@example.edu.cn",
+            nickname="卖家甲",
+            display_name="卖家甲",
+            school=school,
+            campus=campus,
+            auth_status="approved",
+        )
+        buyer = User(
+            username="race_buyer",
+            student_no="2026race0002",
+            password_hash="x" * 60,
+            email="race_buyer@example.edu.cn",
+            nickname="买家乙",
+            display_name="买家乙",
+            school=school,
+            campus=campus,
+            auth_status="approved",
+        )
+        session.add_all([school, campus, category, seller, buyer])
+        session.flush()  # 先落 school/campus/用户主键，供商品与订单的裸 FK 列取值
+        product = Product(
+            seller=seller,
+            school_id=school.id,
+            campus_id=campus.id,
+            category=category,
+            title="竞态交错商品",
+            description="B-1 交错等价用例造数",
+            price=Decimal("66.00"),
+            condition="excellent",
+            status="trading",
+        )
+        order = Order(
+            order_no="ORD20260101235959000001",
+            product=product,
+            seller=seller,
+            buyer=buyer,
+            school_id=school.id,
+            amount=Decimal("66.00"),
+            status="pending_payment",
+        )
+        session.add_all([product, order])
+        session.flush()
+        session.add(
+            OrderStatusLog(
+                order_id=order.id,
+                from_status=None,
+                to_status="pending_payment",
+                operator=buyer,
+                note="创建订单，锁定商品",
+            )
+        )
+        session.add(
+            Payment(
+                order_id=order.id,
+                channel="wechat",
+                status="pending",
+                transaction_no="PAY20260101235959000001",
+            )
+        )
+        session.commit()
+        return order.id, buyer.id
+
+    def test_interleaved_sessions_advance_exactly_once(self, app, monkeypatch, tmp_path):
+        """交错时序下恰一次推进：一条 (pending_payment, paid) 流水 + 一次 ORDER_PAID。"""
+        from types import SimpleNamespace
+
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from src.services import events
+
+        emitted: list[str] = []
+
+        def _record_emit(name, *args) -> None:
+            emitted.append(name)
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'b1_race.sqlite3'}")
+        db.metadata.create_all(engine)
+        request_a = sessionmaker(bind=engine)()
+        request_b = sessionmaker(bind=engine)()
+        try:
+            with app.app_context():
+                order_id, buyer_id = self._seed_pending_order(request_a)
+                # 请求 A：先加载 pending 快照（并发轮询的先到请求）
+                order_a = request_a.get(Order, order_id)
+                assert order_a.status == "pending_payment"
+                assert order_a.payment.status == "pending"
+                user_a = request_a.get(User, buyer_id)
+
+                # 请求 B：另一独立会话完整推进并提交（真实 service 代码）
+                monkeypatch.setattr(
+                    order_service, "db", SimpleNamespace(session=request_b)
+                )
+                monkeypatch.setattr(
+                    order_service,
+                    "events",
+                    SimpleNamespace(emit=_record_emit, ORDER_PAID=events.ORDER_PAID),
+                )
+                payload_b = order_service.pay_status(
+                    request_b.get(User, buyer_id), order_id
+                )
+                assert payload_b["status"] == "paid"
+
+                # 请求 A：持旧快照续行——修复前在此重复推进（B-1 阻断点）
+                monkeypatch.setattr(
+                    order_service, "db", SimpleNamespace(session=request_a)
+                )
+                payload_a = order_service.pay_status(user_a, order_id)
+
+                # 1) 两请求响应均为 paid，且指向同一笔支付（载荷全等）
+                assert payload_a["status"] == "paid"
+                assert payload_a == payload_b
+
+                # 2) 订单终态 paid、paid_at 落库
+                request_a.expire_all()
+                final = request_a.get(Order, order_id)
+                assert final.status == "paid"
+                assert final.paid_at is not None
+
+                # 3) 支付记录恰 1 条且 paid
+                payments = request_a.query(Payment).all()
+                assert len(payments) == 1
+                assert payments[0].status == "paid"
+                assert payments[0].paid_at is not None
+
+                # 4) (pending_payment, paid) 流水恰 1 条（总流水恰 2 条）
+                edges = [
+                    (log.from_status, log.to_status)
+                    for log in request_a.query(OrderStatusLog).order_by(
+                        OrderStatusLog.id
+                    )
+                ]
+                assert edges.count(("pending_payment", "paid")) == 1
+                assert edges == [(None, "pending_payment"), ("pending_payment", "paid")]
+
+                # 5) ORDER_PAID 恰发射 1 次（A 的幂等直返路径不 emit）
+                assert emitted.count(events.ORDER_PAID) == 1
+        finally:
+            request_a.close()
+            request_b.close()
+            engine.dispose()
