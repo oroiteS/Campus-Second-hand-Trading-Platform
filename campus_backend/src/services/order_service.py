@@ -471,9 +471,10 @@ def pay_status(user: User, order_id: int) -> dict:
       paid + 状态流水）→ commit 后失效商品详情缓存并 emit ORDER_PAID
       （购买画像在支付时点触发，决策点 12）；
     - **并发防线**（B-1，对齐 ``_close_single`` 先例）：推进以条件更新
-      ``WHERE status='pending_payment'`` 抢推进权；抢不到（并发轮询已被
-      对方推进）rowcount=0 → 回滚回读后幂等直返（不写流水、不 emit、
-      不改支付记录）；
+      ``WHERE status='pending_payment'`` 抢推进权；抢不到（rowcount=0，
+      赢家可能是另一 pay-status，也可能是并发 cancel / 超时关单）→
+      回滚回读复核终态：paid 幂等直返（不写流水、不 emit、不改支付
+      记录），非 paid 转串行同款 9003（B-2）；
     - **幂等**：已 paid 直返（不重复推进、不重复 emit）；
     - cancelled / closed / completed → 9003。
     """
@@ -489,8 +490,9 @@ def pay_status(user: User, order_id: int) -> dict:
         raise _status_conflict("订单当前状态不允许查询支付")
     now = cst_now()
     # 条件更新抢推进权（唯一权威防线）：并发双轮询各持 pending 快照时，
-    # 后到者 rowcount=0 → 回滚回读幂等直返——不再产生重复
-    # (pending_payment, paid) 流水与重复 ORDER_PAID 发射。
+    # 后到者 rowcount=0 → 回滚回读复核终态（paid 幂等直返 / 非 paid
+    # 9003）——不再产生重复 (pending_payment, paid) 流水与重复
+    # ORDER_PAID 发射。
     # synchronize_session=False：不同步会话对象，让 order 保持 pending
     # 快照交由 _transition 照常推进（默认 auto 会预同步为 paid 而误判
     # 非法边）。
@@ -503,6 +505,11 @@ def pay_status(user: User, order_id: int) -> dict:
     if result.rowcount == 0:
         db.session.rollback()
         db.session.refresh(order)
+        # 赢家未必是另一 pay-status：并发 cancel / 超时 ``_close_single``
+        # 同样会抢走 pending——复核刷新后终态，非 paid 转串行同款 9003
+        # （B-2：不得对 cancelled/closed 订单错报 paid）。
+        if order.status != "paid":
+            raise _status_conflict("订单当前状态不允许查询支付")
         return _pay_status_payload(order, order.payment)
     payment.status = "paid"
     payment.paid_at = now

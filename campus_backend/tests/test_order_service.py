@@ -740,7 +740,13 @@ class TestPayStatusInterleavedAdvance:
     交错时序与审查实证脚本同款：请求 A 加载 pending 快照 → 请求 B 完整
     推进并提交 → 请求 A 持旧快照续行——修复前 A 仍推进成功（第二条
     (pending_payment, paid) 流水 + 第二次 ORDER_PAID，审查动态验证 #5）；
-    修复后 A 在订单条件更新处 rowcount=0 → 回滚回读幂等直返。
+    修复后 A 在订单条件更新处 rowcount=0 → 回滚回读复核终态：paid 幂等
+    直返；变体二（B-2）B 改走真实 cancel，A 须转串行同款 9003，不得对
+    cancelled 订单错报 paid。
+
+    （夹具显式请求 ``fake_redis``：B 推进/取消路径的
+    ``product_service.invalidate_detail_cache`` 触达 Redis，与 conftest
+    「全用例隔离真实 Redis」惯例对齐，S-5。）
     """
 
     @staticmethod
@@ -819,7 +825,9 @@ class TestPayStatusInterleavedAdvance:
         session.commit()
         return order.id, buyer.id
 
-    def test_interleaved_sessions_advance_exactly_once(self, app, monkeypatch, tmp_path):
+    def test_interleaved_sessions_advance_exactly_once(
+        self, app, monkeypatch, tmp_path, fake_redis
+    ):
         """交错时序下恰一次推进：一条 (pending_payment, paid) 流水 + 一次 ORDER_PAID。"""
         from types import SimpleNamespace
 
@@ -894,6 +902,98 @@ class TestPayStatusInterleavedAdvance:
 
                 # 5) ORDER_PAID 恰发射 1 次（A 的幂等直返路径不 emit）
                 assert emitted.count(events.ORDER_PAID) == 1
+        finally:
+            request_a.close()
+            request_b.close()
+            engine.dispose()
+
+    def test_interleaved_cancel_winner_returns_9003(
+        self, app, monkeypatch, tmp_path, fake_redis
+    ):
+        """B-2：并发赢家是 cancel 时，A 的回退分支复核终态转 9003。
+
+        时序同款交错：A 加载 pending 快照 → B 调真实 cancel 完整提交
+        （pending→cancelled）→ A 持旧快照续行 pay_status——条件更新
+        rowcount=0，回滚回读后终态非 paid，须转串行同款 9003；修复前
+        该分支无条件直返，对 cancelled 订单错报 status=paid（且
+        paid_at=null 违反契约非空定义）。
+        """
+        from types import SimpleNamespace
+
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from src.services import events
+
+        emitted: list[str] = []
+
+        def _record_emit(name, *args) -> None:
+            emitted.append(name)
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'b2_race.sqlite3'}")
+        db.metadata.create_all(engine)
+        request_a = sessionmaker(bind=engine)()
+        request_b = sessionmaker(bind=engine)()
+        try:
+            with app.app_context():
+                order_id, buyer_id = self._seed_pending_order(request_a)
+                # 请求 A：先加载 pending 快照（并发轮询的先到请求）
+                order_a = request_a.get(Order, order_id)
+                assert order_a.status == "pending_payment"
+                user_a = request_a.get(User, buyer_id)
+
+                # 请求 B：另一独立会话真实取消并提交（pending→cancelled）
+                monkeypatch.setattr(
+                    order_service, "db", SimpleNamespace(session=request_b)
+                )
+                monkeypatch.setattr(
+                    order_service,
+                    "events",
+                    SimpleNamespace(
+                        emit=_record_emit,
+                        ORDER_PAID=events.ORDER_PAID,
+                        PRODUCT_STATUS_CHANGED=events.PRODUCT_STATUS_CHANGED,
+                    ),
+                )
+                order_service.cancel(request_b.get(User, buyer_id), order_id)
+
+                # 请求 A：持旧快照续行——rowcount=0 回退分支复核终态转
+                # 9003（B-2 阻断点），不得对 cancelled 订单错报 paid。
+                monkeypatch.setattr(
+                    order_service, "db", SimpleNamespace(session=request_a)
+                )
+                with pytest.raises(ApiError) as exc_info:
+                    order_service.pay_status(user_a, order_id)
+                assert (exc_info.value.error.code, exc_info.value.message) == (
+                    9003,
+                    "订单当前状态不允许查询支付",
+                )
+
+                # 1) 订单终态 cancelled（库态无污染）
+                request_a.expire_all()
+                final = request_a.get(Order, order_id)
+                assert final.status == "cancelled"
+
+                # 2) 支付记录仍恰 1 条且 pending（未被推进，也未走退款分叉）
+                payments = request_a.query(Payment).all()
+                assert len(payments) == 1
+                assert payments[0].status == "pending"
+                assert payments[0].paid_at is None
+
+                # 3) 流水总边恰 2 条：创建 + 取消，无 paid 边
+                edges = [
+                    (log.from_status, log.to_status)
+                    for log in request_a.query(OrderStatusLog).order_by(
+                        OrderStatusLog.id
+                    )
+                ]
+                assert edges == [
+                    (None, "pending_payment"),
+                    ("pending_payment", "cancelled"),
+                ]
+
+                # 4) ORDER_PAID 零发射（仅 cancel 侧 PRODUCT_STATUS_CHANGED）
+                assert emitted.count(events.ORDER_PAID) == 0
         finally:
             request_a.close()
             request_b.close()
