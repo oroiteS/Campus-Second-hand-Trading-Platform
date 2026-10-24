@@ -18,6 +18,22 @@ _记录 `docs/api/` 下全部契约变更（[openapi.yaml](openapi.yaml) · [web
 
 ---
 
+## [0.4.0] - 2026-10-24 · 批次 3 · both
+
+- 操作人：b3api（契约增量任务 agent，分支 `feat/api/b3-order-domain`，worktree `.worktree/b3api`；规格：[03-交易域](../plan/03-交易域.md)「契约增量全案」节）
+- 变更摘要：
+  - 新增 `openapi.yaml` 交易域接口 10 个（`paths:`）：orders 8——`POST /orders`（下单即锁商品：Redis 锁 + DB 条件更新双保险，校验链对齐 b2 收藏先例）、`GET /orders`（bought/sold 视角 + 状态筛选分页）、`GET /orders/{id}`（详情 + 状态时间线 + 商品快照，快照不走商品可见性矩阵）、`POST /orders/{id}/pay-intent`（模拟支付，`qr_content` 固定文案，channel 缺省 wechat）、`GET /orders/{id}/pay-status`（严格前置不自动补建 + 查询即推进，恒返回 paid，前端轮询 1 秒 × 最多 10 次）、`POST /orders/{id}/complete`（确认完成，商品转 sold）、`POST /orders/{id}/cancel`（待支付直接取消 / 已支付协商取消支付记录置 refunded，商品回架）、`POST /orders/{id}/review`（买家评卖家，一单一评，30 天窗口）；users 主页 2——`GET /users/{id}`（同校主页资料 + 信誉分 + 评价统计 + 在售商品数）、`GET /users/{id}/reviews`（收到的评价分页，缓存 TTL 300s）。
+  - 新增业务错误码并写入 `info.description` 错误码表：40xx 段一码——4001 评价期已过（409，订单完成后超过 30 天提交评价）；90xx 表 9003 行补「交易域状态冲突主要复用本码」。
+  - 新增 `components/schemas` 12 个：请求体 `OrderCreateInput` / `PayIntentInput` / `ReviewCreateInput`；数据体 `OrderSummary` / `OrderDetail` / `PayIntentData` / `PayStatusData` / `ReviewItem` / `ReviewStats` / `OrderStatusLogItem` / `PaymentChannel` / `UserPublicProfile`（用户主页资料体；规格原名 `UserProfile` 与批次 1 个人完整资料 schema 重名，为不破坏既有 5 处引用改落此名，已上报主 agent 裁定）；`OrderStatus` / `PaymentStatus` 沿用 0.1.0 既有枚举（值域与规格完全一致，未重写）。
+  - 新增 `tags`：`orders`（订单创建、支付、确认、取消与评价）。
+  - 修订：错误码表 40xx 行由「批次 3 定义」具体化并同步分段说明（四段 → 五段）；`UserSummary.credit_score` 改为投产说明（b3 起随评价投产；无评价时为 null）；`GET /products/{id}` 可见性括注兑现（`trading` 仅买卖双方（以订单为准）与管理员、`sold` 仍不可见）；`GET /favorites/mine` 补条目可见性备案（`trading` 条目买卖双方可点入详情、`sold` 条目置灰不可点）；标签规划行标注批次 3 已建立交易域部分。
+- 影响说明：
+  - 双端共同：本版本即 b3 双端开发基线，契约冻结为 0.4.0（记入看板「契约冻结版本」列）；任一端发现契约缺陷 → 停手上报契约修订任务，不得私改。
+  - 前端：重新生成 `src/api/types.ts`，新增 orders 契约同构 mock 模块 + users 主页 mock 扩展；`qrcode.react` 渲染固定文案二维码，pay-intent → pay-status 按 1 秒 × 最多 10 次轮询。
+  - 后端：按新段实现交易域 10 接口（字段校验双端同源独立复验、下单并发双保险、pay-status 严格前置查询即推进单事务、评价同事务全量重算信誉分、用户主页同校可见性与防探测）；存量微改——`GET /products/{id}` trading 买方可见、收藏列表条目可见性、`GET /users/{id}` 路由在 `/users/me` 之后以 int converter 登记。
+
+---
+
 ## [0.3.0] - 2026-10-21 · 批次 2 · both
 
 - 操作人：b2api（契约增量任务 agent，worktree `.worktree/b2api`；规格：[02-商品域](../plan/02-商品域.md)「契约增量全案」节）
