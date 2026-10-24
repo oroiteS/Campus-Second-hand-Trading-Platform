@@ -476,9 +476,9 @@ export interface paths {
          * @description 需登录且已通过校园认证（verified）。返回商品详情完整形态（含
          *     `is_favorited` / `view_count` / 图集数组）。
          *
-         *     - 可见性：本校 `on_sale` 对全员；`trading` 仅买卖双方（本批无
-         *       订单，恒不满足）与管理员；`off_sale` 仅卖家与管理员；
-         *       `sold` / `deleted` 无人可见；非本校 / 越权 / 不存在一律
+         *     - 可见性：本校 `on_sale` 对全员；`trading` 仅买卖双方（以订单
+         *       为准）与管理员，`sold` 仍不可见；`off_sale` 仅卖家与管理员；
+         *       `deleted` 无人可见；非本校 / 越权 / 不存在一律
          *       `404 / 9002`（防探测，不区分三种情况）。
          *     - 服务端顺带记录点击行为（写行为流水 + 画像更新；异步允许失败，
          *       不影响本响应延迟——实现细节见 b2be2 任务卡）。
@@ -593,6 +593,8 @@ export interface paths {
          *     列表，按收藏时间（`favorited_at`）倒序；条目为商品概要 + 收藏
          *     时间，**含 `off_sale` / `sold` / `trading` 商品**（前端按
          *     status 置灰并提供取消入口）；`deleted` 商品条目不返回。
+         *     `trading` 条目自 0.4.0 起买卖双方可点入详情；`sold` 条目客户端
+         *     置灰不可点（遗留 C-W-2 缓解备案）。
          */
         get: operations["listMyFavorites"];
         put?: never;
@@ -678,6 +680,283 @@ export interface paths {
          *       `degraded: true`；Redis 不可用 → 不缓存直算，**不算 degraded**。
          */
         get: operations["getHomeRecommendations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 订单列表（我买到的 / 我卖出的）
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。当前用户作为买家或卖家的订单分页列表，按
+         *     `created_at` 倒序；只看自己为买家 / 卖家的订单，本校天然满足
+         *     （订单冗余 `school_id` 且买卖双方必同校）。
+         */
+        get: operations["listOrders"];
+        put?: never;
+        /**
+         * 创建订单（下单即锁商品）
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`，message 说明管理员无交易能力）。对在售商品下单：
+         *     成功即锁定商品（`on_sale → trading`）并创建待支付订单。
+         *
+         *     - 校验链（顺序对齐 b2 收藏先例）：管理员 `9003` → 商品存在且
+         *       本校否则 `404 / 9002` → 非 `on_sale` 则 `409 / 3001`（message
+         *       区分已被锁定 / 已售 / 已下架）→ 自家商品 `409 / 9003` →
+         *       字段 `422 / 9001`。
+         *     - 并发双保险（NFR-10）：Redis 锁 `lock:product:{id}`（系统库，
+         *       SET NX EX 10s，抢锁失败 → `3001`「商品已被锁定」）+ DB 条件
+         *       更新 `UPDATE products SET status='trading' WHERE id=:id AND
+         *       status='on_sale'`（影响行数 0 → `3001`；**DB 为权威**）。
+         *       订单创建、商品锁定、首条状态流水（`null → pending_payment`）
+         *       同一事务；commit 后释放锁并 emit `product.status_changed`。
+         *     - `order_no` 生成规则：`ORD + yyyyMMddHHMMSS + 6 位随机大写
+         *       十六进制`，唯一键 `uk_order_no` 冲突重试一次。
+         *     - 成功返回 `OrderDetail`：`status = pending_payment`、`amount`
+         *       取商品 `price` 快照、`pay_deadline = created_at + 30 分钟`。
+         */
+        post: operations["createOrder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 订单详情与状态时间线
+         * @description 需登录且已通过校园认证（verified，学生）。仅**买卖双方**可见；
+         *     非买卖双方 / 不存在一律 `404 / 9002`（防探测，不区分两种情况）；
+         *     管理员无交易能力（`409 / 9003`）。
+         *
+         *     - 返回 `OrderDetail`：含 `timeline` 状态时间线、`payment` 支付
+         *       记录（未发起支付为 null）与 `product` 商品快照。
+         *     - 快照口径：`product` 为实时关联查询，**不走商品可见性矩阵**
+         *       ——`sold` 商品在订单语境可见；`deleted` 商品返回
+         *       `product: null`。
+         */
+        get: operations["getOrderDetail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders/{id}/pay-intent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 发起模拟支付
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。仅**买家本人**可发起（卖家 / 第三人
+         *     `404 / 9002`，防探测）。
+         *
+         *     - 仅 `pending_payment` 订单可调用（否则 `409 / 9003`）；创建
+         *       （或复用）`pending` 支付记录并返回二维码内容。
+         *     - `qr_content` 为**固定文案常量**（AC-11「扫码内容为固定文本」，
+         *       前后端示例逐字一致），前端以 qrcode.react 渲染为二维码展示，
+         *       不具备真实支付能力。
+         *     - 请求体可省略（`channel` 缺省 `wechat`）。
+         */
+        post: operations["createPayIntent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders/{id}/pay-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 查询支付状态（模拟支付恒成功）
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。仅**买家本人**可查询（卖家 / 第三人
+         *     `404 / 9002`，防探测）。模拟支付：**恒返回支付成功**，本接口
+         *     不存在「支付失败」结果。
+         *
+         *     - **严格前置**：须已通过 `pay-intent` 创建支付记录；未发起支付
+         *       直接查询 → `409 / 9003`（**不自动补建**支付记录）。
+         *     - **查询即推进**：订单仍 `pending_payment` 时，本次查询在同一
+         *       事务内置支付记录 `paid`、订单转 `paid`、写状态流水并失效商品
+         *       详情缓存；已 `paid` 幂等返回；`cancelled` / `closed` →
+         *       `409 / 9003`。
+         *     - 前端轮询节奏：1 秒 × 最多 10 次（AC-11）；返回 `paid` 即停止
+         *       轮询并展示支付结果。
+         */
+        get: operations["getPayStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders/{id}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 确认交易完成
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。仅**买家本人**可确认（卖家 / 第三人
+         *     `404 / 9002`，防探测）。
+         *
+         *     - 仅 `paid` 订单可调用（否则 `409 / 9003`）；同一事务内订单转
+         *       `completed`、商品转 `sold`（`sold_at` 落库）并写状态流水；
+         *       commit 后失效商品详情缓存并 emit `product.status_changed`
+         *       （购买画像已在支付成功时点触发）。
+         */
+        post: operations["completeOrder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 取消订单（按状态分叉）
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。仅**买家本人**可取消（卖家 / 第三人
+         *     `404 / 9002`，防探测）。
+         *
+         *     - `pending_payment` → 直接取消：订单转 `cancelled`、商品回
+         *       `on_sale`。
+         *     - `paid` → 协商取消：订单转 `cancelled`、**支付记录置
+         *       `refunded`**、商品回 `on_sale`（购买画像不回滚，已知取舍）。
+         *     - 其余状态（`completed` / `cancelled` / `closed`）→
+         *       `409 / 9003`。
+         *     - 商品回滚、状态流水、缓存失效同一事务；commit 后 emit
+         *       `product.status_changed`（向量 metadata 同步回 `on_sale`，
+         *       复用 b2 订阅方）。
+         */
+        post: operations["cancelOrder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders/{id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 提交订单评价（买家评卖家）
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。仅**买家本人**可评价（卖家 / 第三人
+         *     `404 / 9002`，防探测）。
+         *
+         *     - 仅 `completed` 订单可评（否则 `409 / 9003`）；一单一评不可
+         *       修改（`uk_order` 兜底，重复 → `409 / 9003`）；完成后 30 天内
+         *       可评（`REVIEW_WINDOW_DAYS`，联调可调；超窗 → `409 / 4001`）。
+         *     - 写评价、**重算卖家信誉分**（全部评价 `AVG(rating)` 两位小数
+         *       回写 `users.credit_score`）、重写 Redis 评价库
+         *       `review:user:{seller_id}:stats` 并失效该用户评价列表缓存，
+         *       同一事务。
+         */
+        post: operations["reviewOrder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/users/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 同校用户主页
+         * @description 需登录且已通过校园认证（verified；学生或管理员均可查看）。返回
+         *     目标用户的主页资料（`UserPublicProfile`，他人可见形态，与本人
+         *     完整资料 `UserProfile` 相区分）：展示名、昵称、头像、信誉分、
+         *     评价统计与在售商品数，不含用户名 / 学号 / 邮箱等私密字段。
+         *
+         *     - 可见性：目标用户与查看者同校；管理员跨校可见；本人查看自己
+         *       允许；非本校 / 不存在一律 `404 / 9002`（防探测，不区分两种
+         *       情况）。
+         *     - `credit_score` 无评价时为 null（前端展示「暂无」）；
+         *       `on_sale_count` 为该用户 `on_sale` 商品数。
+         *     - 路由登记：`/api/users/me` 先注册，本路由以 int converter
+         *       匹配 id（不吞 `me`）。
+         */
+        get: operations["getUserProfile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/users/{id}/reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 收到的评价（分页）
+         * @description 需登录且已通过校园认证（verified；学生或管理员均可查看）。目标
+         *     用户收到的评价分页列表，按 `created_at` 倒序；可见性同
+         *     `GET /users/{id}`（非本校 / 不存在一律 `404 / 9002`，防探测）。
+         *     命中评价列表缓存 `review:user:{id}:page:{n}`（TTL 300s），评价
+         *     提交时失效。
+         */
+        get: operations["listUserReviews"];
         put?: never;
         post?: never;
         delete?: never;
@@ -829,7 +1108,7 @@ export interface components {
             avatar?: components["schemas"]["ImageRef"] | null;
             /**
              * @description 信誉分：该用户收到的全部评价评分的算术平均，两位小数；
-             *     无评价为 null（批次 3 起有评价后非空），前端展示「暂无」
+             *     b3 起随评价投产；无评价时为 null（前端展示「暂无」）
              *     （FR-ORD-09）。
              * @example 4.67
              */
@@ -1071,6 +1350,218 @@ export interface components {
             old_password: string;
             /** @description 新密码（8–64 位，须同时包含字母与数字）。 */
             new_password: string;
+        };
+        /**
+         * @description 支付渠道：wechat 微信 / alipay 支付宝（模拟支付仅作渠道选择展示）。
+         * @enum {string}
+         */
+        PaymentChannel: "wechat" | "alipay";
+        /** @description 创建订单请求体（下单即锁商品）。 */
+        OrderCreateInput: {
+            /**
+             * Format: int64
+             * @description 商品 id；须存在、本校、on_sale 且非本人发布（服务端按校验链复验）。
+             */
+            product_id: number;
+            /** @description 线下面交地点（0–50 字符，自由文本），可空。 */
+            deal_place?: string;
+            /** @description 买家备注（0–200 字符），可空。 */
+            buyer_remark?: string;
+        };
+        /**
+         * @description 订单概要：订单列表条目与订单详情公共形态；`product` 为订单语境
+         *     商品快照（实时关联查询，不走商品可见性矩阵，sold 可见）。
+         */
+        OrderSummary: {
+            /** Format: int64 */
+            id: number;
+            /**
+             * @description 订单号（ORD + yyyyMMddHHMMSS + 6 位随机大写十六进制）。
+             * @example ORD20261025103000A1B2C3
+             */
+            order_no: string;
+            status: components["schemas"]["OrderStatus"];
+            /**
+             * @description 订单金额（元）；下单时商品 price 快照，两位小数（落库 DECIMAL(10,2)）。
+             * @example 199
+             */
+            amount: number;
+            /** @description 商品快照（sold 可见；商品已删除为 null）。 */
+            product: components["schemas"]["ProductSummary"] | null;
+            buyer: components["schemas"]["UserSummary"];
+            seller: components["schemas"]["UserSummary"];
+            /**
+             * Format: date-time
+             * @description 下单时间（ISO 8601，+08:00）。
+             */
+            created_at: string;
+        };
+        /**
+         * @description 订单详情完整形态（继承 OrderSummary 全字段）：订单详情页与下单 /
+         *     完成 / 取消成功响应共用。
+         */
+        OrderDetail: components["schemas"]["OrderSummary"] & {
+            /** @description 线下面交地点；未填写为 null。 */
+            deal_place?: string | null;
+            /** @description 买家备注；未填写为 null。 */
+            buyer_remark?: string | null;
+            /**
+             * Format: date-time
+             * @description 支付截止时间（下单 + 30 分钟），待支付时展示；超时即可能被定时任务关闭。
+             */
+            pay_deadline?: string | null;
+            /** @description 状态时间线（含下单首条 null → pending_payment 与每次流转）。 */
+            timeline: components["schemas"]["OrderStatusLogItem"][];
+            /** @description 支付记录；未发起支付为 null。 */
+            payment?: {
+                channel: components["schemas"]["PaymentChannel"];
+                status: components["schemas"]["PaymentStatus"];
+                /** @description 模拟支付流水号。 */
+                transaction_no: string;
+                /**
+                 * Format: date-time
+                 * @description 支付完成时间；pending 为 null。
+                 */
+                paid_at?: string | null;
+            } | null;
+            /** @description 买家评价；已评价时内嵌，前端据此隐藏评价入口。 */
+            review?: components["schemas"]["ReviewItem"] | null;
+        };
+        /** @description 发起模拟支付请求体；可省略（channel 缺省 wechat）。 */
+        PayIntentInput: {
+            /**
+             * @description 支付渠道，缺省 wechat。
+             * @default wechat
+             */
+            channel: components["schemas"]["PaymentChannel"];
+        };
+        /** @description 发起模拟支付数据体；qr_content 为固定文案，前端渲染为二维码展示。 */
+        PayIntentData: {
+            /** Format: int64 */
+            order_id: number;
+            /** @description 订单号。 */
+            order_no: string;
+            /** @description 应付金额（元，两位小数）。 */
+            amount: number;
+            channel: components["schemas"]["PaymentChannel"];
+            /**
+             * @description 固定文案（模拟支付，不具真实支付能力）；前后端示例逐字一致。
+             * @example 校园二手交易平台模拟支付：本二维码不具备真实支付能力
+             */
+            qr_content: string;
+            /**
+             * Format: date-time
+             * @description 支付截止时间（ISO 8601，+08:00）。
+             */
+            pay_deadline: string;
+        };
+        /**
+         * @description 支付状态查询数据体（模拟支付恒成功）：首查即推进置 paid，已
+         *     paid 幂等返回，不存在「支付失败」结果。
+         */
+        PayStatusData: {
+            /** Format: int64 */
+            order_id: number;
+            /**
+             * @description 恒为 paid（模拟支付无失败态）。
+             * @enum {string}
+             */
+            status: "paid";
+            /**
+             * Format: date-time
+             * @description 支付完成时间（ISO 8601，+08:00）。
+             */
+            paid_at: string;
+            /** @description 模拟支付流水号。 */
+            transaction_no: string;
+        };
+        /** @description 订单评价请求体（买家评卖家；一单一评，完成后 30 天内可评）。 */
+        ReviewCreateInput: {
+            /** @description 评分（1–5 星整数）。 */
+            rating: number;
+            /** @description 评价内容（0–500 字符），可空。 */
+            content?: string;
+        };
+        /** @description 评价条目（订单详情内嵌与用户主页评价列表共用形态）。 */
+        ReviewItem: {
+            /** Format: int64 */
+            id: number;
+            /**
+             * Format: int64
+             * @description 关联订单 id。
+             */
+            order_id: number;
+            /**
+             * Format: int64
+             * @description 关联商品 id（冗余展示），可空。
+             */
+            product_id?: number | null;
+            /** @description 关联商品标题（冗余展示），可空。 */
+            product_title?: string | null;
+            /** @description 评分（1–5 星）。 */
+            rating: number;
+            /** @description 评价内容；未填写为 null。 */
+            content?: string | null;
+            reviewer: components["schemas"]["UserSummary"];
+            /**
+             * Format: date-time
+             * @description 评价时间（ISO 8601，+08:00）。
+             */
+            created_at: string;
+        };
+        /** @description 评价统计（用户主页；该用户收到的全部评价聚合）。 */
+        ReviewStats: {
+            /** @description 收到的评价总数。 */
+            count: number;
+            /** @description 算术平均两位小数；无评价为 null（前端展示「暂无」）。 */
+            average: number | null;
+            /** @description 各星级评价数（键为 1–5 星）。 */
+            distribution: {
+                1?: number;
+                2?: number;
+                3?: number;
+                4?: number;
+                5?: number;
+            };
+        };
+        /**
+         * @description 用户主页资料（他人可见形态，与本人完整资料 UserProfile 相区分）：
+         *     仅含展示名、昵称、头像、信誉分、评价统计与在售商品数，不含
+         *     用户名 / 学号 / 邮箱等私密字段。
+         */
+        UserPublicProfile: {
+            /** Format: int64 */
+            id: number;
+            /**
+             * @description 展示名，规则同 UserSummary（FR-USR-10）。
+             * @example 小明-示例大学(东校区)
+             */
+            display_name: string;
+            /** @example 小明 */
+            nickname: string;
+            avatar?: components["schemas"]["ImageRef"] | null;
+            /**
+             * @description 信誉分；无评价时为 null（前端展示「暂无」）。
+             * @example 4.5
+             */
+            credit_score: number | null;
+            review_stats: components["schemas"]["ReviewStats"];
+            /** @description 该用户在售（on_sale）商品数（命中 idx_seller_status）。 */
+            on_sale_count: number;
+        };
+        /** @description 订单状态流水条目（详情时间线；每次流转写入一条）。 */
+        OrderStatusLogItem: {
+            /** @description 流转前状态；下单首条为 null。 */
+            from_status: components["schemas"]["OrderStatus"] | null;
+            to_status: components["schemas"]["OrderStatus"];
+            operator: components["schemas"]["UserSummary"];
+            /** @description 流转备注（如「创建订单，锁定商品」「支付超时自动关闭」）。 */
+            note: string;
+            /**
+             * Format: date-time
+             * @description 流转时间（ISO 8601，+08:00）。
+             */
+            created_at: string;
         };
         /**
          * @description 角色：student 学生 / admin 管理员（管理员不能发布商品或下单）。
@@ -3155,6 +3646,1187 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    listOrders: {
+        parameters: {
+            query?: {
+                /** @description 视角筛选：bought 我买到的（缺省）/ sold 我卖出的。 */
+                role?: "bought" | "sold";
+                /** @description 订单状态筛选（OrderStatus 单值）。 */
+                status?: components["schemas"]["OrderStatus"];
+                /** @description 页码，从 1 起。 */
+                page?: components["parameters"]["PageParam"];
+                /** @description 每页条数，默认 20，上限 100。 */
+                page_size?: components["parameters"]["PageSizeParam"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 订单分页列表（created_at 倒序）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "items": [
+                     *           {
+                     *             "id": 1001,
+                     *             "order_no": "ORD20261025103000A1B2C3",
+                     *             "status": "pending_payment",
+                     *             "amount": 199,
+                     *             "product": {
+                     *               "id": 101,
+                     *               "title": "罗技 K845 机械键盘",
+                     *               "price": 199,
+                     *               "original_price": 399,
+                     *               "condition": "excellent",
+                     *               "status": "trading",
+                     *               "cover": {
+                     *                 "id": 42,
+                     *                 "url": "/api/images/42"
+                     *               },
+                     *               "favorite_count": 3,
+                     *               "category": {
+                     *                 "id": 1,
+                     *                 "name": "数码电子"
+                     *               },
+                     *               "seller": {
+                     *                 "id": 2,
+                     *                 "display_name": "小明-示例大学(东校区)",
+                     *                 "nickname": "小明",
+                     *                 "auth_status": "approved",
+                     *                 "role": "student"
+                     *               },
+                     *               "campus": {
+                     *                 "id": 1,
+                     *                 "school_id": 1,
+                     *                 "name": "东校区"
+                     *               },
+                     *               "created_at": "2026-10-21T10:00:00+08:00"
+                     *             },
+                     *             "buyer": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "seller": {
+                     *               "id": 2,
+                     *               "display_name": "小明-示例大学(东校区)",
+                     *               "nickname": "小明",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "created_at": "2026-10-25T10:30:00+08:00"
+                     *           }
+                     *         ],
+                     *         "page": 1,
+                     *         "page_size": 20,
+                     *         "total": 1,
+                     *         "pages": 1
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PaginatedData"] & {
+                            items?: components["schemas"]["OrderSummary"][];
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 管理员无交易能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9003,
+                     *       "message": "管理员无交易能力，不能查看订单",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 查询参数无效（code 9001；role / status 取值非法等）。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "role": "role 取值须为 bought 或 sold"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    createOrder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "product_id": 101,
+                 *       "deal_place": "东校区图书馆北侧单车棚",
+                 *       "buyer_remark": "周末中午方便线下交易"
+                 *     }
+                 */
+                "application/json": components["schemas"]["OrderCreateInput"];
+            };
+        };
+        responses: {
+            /** @description 下单成功，返回订单详情（status = pending_payment，商品已锁定为 trading）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 1001,
+                     *         "order_no": "ORD20261025103000A1B2C3",
+                     *         "status": "pending_payment",
+                     *         "amount": 199,
+                     *         "product": {
+                     *           "id": 101,
+                     *           "title": "罗技 K845 机械键盘",
+                     *           "price": 199,
+                     *           "original_price": 399,
+                     *           "condition": "excellent",
+                     *           "status": "trading",
+                     *           "cover": {
+                     *             "id": 42,
+                     *             "url": "/api/images/42"
+                     *           },
+                     *           "favorite_count": 3,
+                     *           "category": {
+                     *             "id": 1,
+                     *             "name": "数码电子"
+                     *           },
+                     *           "seller": {
+                     *             "id": 2,
+                     *             "display_name": "小明-示例大学(东校区)",
+                     *             "nickname": "小明",
+                     *             "auth_status": "approved",
+                     *             "role": "student"
+                     *           },
+                     *           "campus": {
+                     *             "id": 1,
+                     *             "school_id": 1,
+                     *             "name": "东校区"
+                     *           },
+                     *           "created_at": "2026-10-21T10:00:00+08:00"
+                     *         },
+                     *         "buyer": {
+                     *           "id": 1,
+                     *           "display_name": "小张-示例大学(东校区)",
+                     *           "nickname": "小张",
+                     *           "auth_status": "approved",
+                     *           "role": "student"
+                     *         },
+                     *         "seller": {
+                     *           "id": 2,
+                     *           "display_name": "小明-示例大学(东校区)",
+                     *           "nickname": "小明",
+                     *           "auth_status": "approved",
+                     *           "role": "student"
+                     *         },
+                     *         "deal_place": "东校区图书馆北侧单车棚",
+                     *         "buyer_remark": "周末中午方便线下交易",
+                     *         "pay_deadline": "2026-10-25T11:00:00+08:00",
+                     *         "timeline": [
+                     *           {
+                     *             "from_status": null,
+                     *             "to_status": "pending_payment",
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "note": "创建订单，锁定商品",
+                     *             "created_at": "2026-10-25T10:30:00+08:00"
+                     *           }
+                     *         ],
+                     *         "payment": null,
+                     *         "review": null,
+                     *         "created_at": "2026-10-25T10:30:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["OrderDetail"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 商品不存在或非本校（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "商品不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 商品状态不允许下单（code 3001）、自家商品或管理员无交易能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（code 9001；data.fields 字段级错误）。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "deal_place": "交易地点不得超过 50 字符"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getOrderDetail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 订单 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 订单详情（含状态时间线与支付记录）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 1001,
+                     *         "order_no": "ORD20261025103000A1B2C3",
+                     *         "status": "paid",
+                     *         "amount": 199,
+                     *         "product": {
+                     *           "id": 101,
+                     *           "title": "罗技 K845 机械键盘",
+                     *           "price": 199,
+                     *           "original_price": 399,
+                     *           "condition": "excellent",
+                     *           "status": "trading",
+                     *           "cover": {
+                     *             "id": 42,
+                     *             "url": "/api/images/42"
+                     *           },
+                     *           "favorite_count": 3,
+                     *           "category": {
+                     *             "id": 1,
+                     *             "name": "数码电子"
+                     *           },
+                     *           "seller": {
+                     *             "id": 2,
+                     *             "display_name": "小明-示例大学(东校区)",
+                     *             "nickname": "小明",
+                     *             "auth_status": "approved",
+                     *             "role": "student"
+                     *           },
+                     *           "campus": {
+                     *             "id": 1,
+                     *             "school_id": 1,
+                     *             "name": "东校区"
+                     *           },
+                     *           "created_at": "2026-10-21T10:00:00+08:00"
+                     *         },
+                     *         "buyer": {
+                     *           "id": 1,
+                     *           "display_name": "小张-示例大学(东校区)",
+                     *           "nickname": "小张",
+                     *           "auth_status": "approved",
+                     *           "role": "student"
+                     *         },
+                     *         "seller": {
+                     *           "id": 2,
+                     *           "display_name": "小明-示例大学(东校区)",
+                     *           "nickname": "小明",
+                     *           "auth_status": "approved",
+                     *           "role": "student",
+                     *           "credit_score": 4.5
+                     *         },
+                     *         "deal_place": "东校区图书馆北侧单车棚",
+                     *         "buyer_remark": "周末中午方便线下交易",
+                     *         "pay_deadline": "2026-10-25T11:00:00+08:00",
+                     *         "timeline": [
+                     *           {
+                     *             "from_status": null,
+                     *             "to_status": "pending_payment",
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "note": "创建订单，锁定商品",
+                     *             "created_at": "2026-10-25T10:30:00+08:00"
+                     *           },
+                     *           {
+                     *             "from_status": "pending_payment",
+                     *             "to_status": "paid",
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "note": "模拟支付成功",
+                     *             "created_at": "2026-10-25T10:35:12+08:00"
+                     *           }
+                     *         ],
+                     *         "payment": {
+                     *           "channel": "wechat",
+                     *           "status": "paid",
+                     *           "transaction_no": "PAY20261025103512K4M5N6",
+                     *           "paid_at": "2026-10-25T10:35:12+08:00"
+                     *         },
+                     *         "review": null,
+                     *         "created_at": "2026-10-25T10:30:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["OrderDetail"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 订单不存在或非买卖双方（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "订单不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 管理员无交易能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9003,
+                     *       "message": "管理员无交易能力，不能查看订单",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    createPayIntent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 订单 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                /**
+                 * @example {
+                 *       "channel": "wechat"
+                 *     }
+                 */
+                "application/json": components["schemas"]["PayIntentInput"];
+            };
+        };
+        responses: {
+            /** @description 发起成功，返回模拟支付二维码内容与支付截止时间。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "order_id": 1001,
+                     *         "order_no": "ORD20261025103000A1B2C3",
+                     *         "amount": 199,
+                     *         "channel": "wechat",
+                     *         "qr_content": "校园二手交易平台模拟支付：本二维码不具备真实支付能力",
+                     *         "pay_deadline": "2026-10-25T11:00:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PayIntentData"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 订单不存在或非买家（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "订单不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 订单状态不允许发起支付或管理员无交易能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 支付渠道取值非法（code 9001）。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "channel": "channel 取值须为 wechat 或 alipay"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getPayStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 订单 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 支付状态（恒为 paid；首查即推进，复访幂等）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "order_id": 1001,
+                     *         "status": "paid",
+                     *         "paid_at": "2026-10-25T10:35:12+08:00",
+                     *         "transaction_no": "PAY20261025103512K4M5N6"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PayStatusData"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 订单不存在或非买家（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "订单不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 未发起支付、订单状态不允许或管理员无交易能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    completeOrder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 订单 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 确认成功，返回订单详情（status = completed，商品已售）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 1001,
+                     *         "order_no": "ORD20261025103000A1B2C3",
+                     *         "status": "completed",
+                     *         "amount": 199,
+                     *         "product": {
+                     *           "id": 101,
+                     *           "title": "罗技 K845 机械键盘",
+                     *           "price": 199,
+                     *           "original_price": 399,
+                     *           "condition": "excellent",
+                     *           "status": "sold",
+                     *           "cover": {
+                     *             "id": 42,
+                     *             "url": "/api/images/42"
+                     *           },
+                     *           "favorite_count": 3,
+                     *           "category": {
+                     *             "id": 1,
+                     *             "name": "数码电子"
+                     *           },
+                     *           "seller": {
+                     *             "id": 2,
+                     *             "display_name": "小明-示例大学(东校区)",
+                     *             "nickname": "小明",
+                     *             "auth_status": "approved",
+                     *             "role": "student"
+                     *           },
+                     *           "campus": {
+                     *             "id": 1,
+                     *             "school_id": 1,
+                     *             "name": "东校区"
+                     *           },
+                     *           "created_at": "2026-10-21T10:00:00+08:00"
+                     *         },
+                     *         "buyer": {
+                     *           "id": 1,
+                     *           "display_name": "小张-示例大学(东校区)",
+                     *           "nickname": "小张",
+                     *           "auth_status": "approved",
+                     *           "role": "student"
+                     *         },
+                     *         "seller": {
+                     *           "id": 2,
+                     *           "display_name": "小明-示例大学(东校区)",
+                     *           "nickname": "小明",
+                     *           "auth_status": "approved",
+                     *           "role": "student",
+                     *           "credit_score": 4.5
+                     *         },
+                     *         "deal_place": "东校区图书馆北侧单车棚",
+                     *         "buyer_remark": "周末中午方便线下交易",
+                     *         "pay_deadline": "2026-10-25T11:00:00+08:00",
+                     *         "timeline": [
+                     *           {
+                     *             "from_status": null,
+                     *             "to_status": "pending_payment",
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "note": "创建订单，锁定商品",
+                     *             "created_at": "2026-10-25T10:30:00+08:00"
+                     *           },
+                     *           {
+                     *             "from_status": "pending_payment",
+                     *             "to_status": "paid",
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "note": "模拟支付成功",
+                     *             "created_at": "2026-10-25T10:35:12+08:00"
+                     *           },
+                     *           {
+                     *             "from_status": "paid",
+                     *             "to_status": "completed",
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "note": "买家确认交易完成",
+                     *             "created_at": "2026-10-25T12:00:00+08:00"
+                     *           }
+                     *         ],
+                     *         "payment": {
+                     *           "channel": "wechat",
+                     *           "status": "paid",
+                     *           "transaction_no": "PAY20261025103512K4M5N6",
+                     *           "paid_at": "2026-10-25T10:35:12+08:00"
+                     *         },
+                     *         "review": null,
+                     *         "created_at": "2026-10-25T10:30:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["OrderDetail"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 订单不存在或非买家（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "订单不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 订单状态不允许确认完成或管理员无交易能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    cancelOrder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 订单 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 取消成功，返回订单详情（商品已回架；已支付协商取消时支付记录置 refunded）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 1001,
+                     *         "order_no": "ORD20261025103000A1B2C3",
+                     *         "status": "cancelled",
+                     *         "amount": 199,
+                     *         "product": {
+                     *           "id": 101,
+                     *           "title": "罗技 K845 机械键盘",
+                     *           "price": 199,
+                     *           "original_price": 399,
+                     *           "condition": "excellent",
+                     *           "status": "on_sale",
+                     *           "cover": {
+                     *             "id": 42,
+                     *             "url": "/api/images/42"
+                     *           },
+                     *           "favorite_count": 3,
+                     *           "category": {
+                     *             "id": 1,
+                     *             "name": "数码电子"
+                     *           },
+                     *           "seller": {
+                     *             "id": 2,
+                     *             "display_name": "小明-示例大学(东校区)",
+                     *             "nickname": "小明",
+                     *             "auth_status": "approved",
+                     *             "role": "student"
+                     *           },
+                     *           "campus": {
+                     *             "id": 1,
+                     *             "school_id": 1,
+                     *             "name": "东校区"
+                     *           },
+                     *           "created_at": "2026-10-21T10:00:00+08:00"
+                     *         },
+                     *         "buyer": {
+                     *           "id": 1,
+                     *           "display_name": "小张-示例大学(东校区)",
+                     *           "nickname": "小张",
+                     *           "auth_status": "approved",
+                     *           "role": "student"
+                     *         },
+                     *         "seller": {
+                     *           "id": 2,
+                     *           "display_name": "小明-示例大学(东校区)",
+                     *           "nickname": "小明",
+                     *           "auth_status": "approved",
+                     *           "role": "student",
+                     *           "credit_score": 4.5
+                     *         },
+                     *         "deal_place": "东校区图书馆北侧单车棚",
+                     *         "buyer_remark": "周末中午方便线下交易",
+                     *         "pay_deadline": "2026-10-25T11:00:00+08:00",
+                     *         "timeline": [
+                     *           {
+                     *             "from_status": null,
+                     *             "to_status": "pending_payment",
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "note": "创建订单，锁定商品",
+                     *             "created_at": "2026-10-25T10:30:00+08:00"
+                     *           },
+                     *           {
+                     *             "from_status": "pending_payment",
+                     *             "to_status": "paid",
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "note": "模拟支付成功",
+                     *             "created_at": "2026-10-25T10:35:12+08:00"
+                     *           },
+                     *           {
+                     *             "from_status": "paid",
+                     *             "to_status": "cancelled",
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "note": "协商取消，支付退款，商品重新上架",
+                     *             "created_at": "2026-10-25T11:30:00+08:00"
+                     *           }
+                     *         ],
+                     *         "payment": {
+                     *           "channel": "wechat",
+                     *           "status": "refunded",
+                     *           "transaction_no": "PAY20261025103512K4M5N6",
+                     *           "paid_at": "2026-10-25T10:35:12+08:00"
+                     *         },
+                     *         "review": null,
+                     *         "created_at": "2026-10-25T10:30:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["OrderDetail"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 订单不存在或非买家（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "订单不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 订单状态不允许取消或管理员无交易能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    reviewOrder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 订单 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "rating": 5,
+                 *       "content": "键盘成色与描述一致，卖家很爽快，线下交接顺利。"
+                 *     }
+                 */
+                "application/json": components["schemas"]["ReviewCreateInput"];
+            };
+        };
+        responses: {
+            /** @description 评价成功，返回评价条目（卖家信誉分已同步重算）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 9,
+                     *         "order_id": 1001,
+                     *         "product_id": 101,
+                     *         "product_title": "罗技 K845 机械键盘",
+                     *         "rating": 5,
+                     *         "content": "键盘成色与描述一致，卖家很爽快，线下交接顺利。",
+                     *         "reviewer": {
+                     *           "id": 1,
+                     *           "display_name": "小张-示例大学(东校区)",
+                     *           "nickname": "小张",
+                     *           "auth_status": "approved",
+                     *           "role": "student"
+                     *         },
+                     *         "created_at": "2026-10-25T12:10:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["ReviewItem"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 订单不存在或非买家（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "订单不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 评价期已过（code 4001）、重复评价 / 状态不允许 / 管理员无交易能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（code 9001；rating 越界 / content 超长）。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "rating": "评分须为 1–5 的整数"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getUserProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 用户 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 用户主页资料。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 2,
+                     *         "display_name": "小明-示例大学(东校区)",
+                     *         "nickname": "小明",
+                     *         "avatar": null,
+                     *         "credit_score": 4.5,
+                     *         "review_stats": {
+                     *           "count": 2,
+                     *           "average": 4.5,
+                     *           "distribution": {
+                     *             "1": 0,
+                     *             "2": 0,
+                     *             "3": 0,
+                     *             "4": 1,
+                     *             "5": 1
+                     *           }
+                     *         },
+                     *         "on_sale_count": 5
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["UserPublicProfile"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 用户不存在或非本校（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "用户不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listUserReviews: {
+        parameters: {
+            query?: {
+                /** @description 页码，从 1 起。 */
+                page?: components["parameters"]["PageParam"];
+                /** @description 每页条数，默认 20，上限 100。 */
+                page_size?: components["parameters"]["PageSizeParam"];
+            };
+            header?: never;
+            path: {
+                /** @description 用户 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 收到的评价分页列表（created_at 倒序）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "items": [
+                     *           {
+                     *             "id": 9,
+                     *             "order_id": 1001,
+                     *             "product_id": 101,
+                     *             "product_title": "罗技 K845 机械键盘",
+                     *             "rating": 5,
+                     *             "content": "键盘成色与描述一致，卖家很爽快，线下交接顺利。",
+                     *             "reviewer": {
+                     *               "id": 1,
+                     *               "display_name": "小张-示例大学(东校区)",
+                     *               "nickname": "小张",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "created_at": "2026-10-25T12:10:00+08:00"
+                     *           }
+                     *         ],
+                     *         "page": 1,
+                     *         "page_size": 20,
+                     *         "total": 1,
+                     *         "pages": 1
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PaginatedData"] & {
+                            items?: components["schemas"]["ReviewItem"][];
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 用户不存在或非本校（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "用户不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
 }

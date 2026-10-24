@@ -1,11 +1,21 @@
 import type {
+  Paginated,
   PasswordChangeInput,
   ProfileUpdateInput,
+  ReviewItem,
+  UserPublicProfile,
   UserProfile,
 } from '../types'
 import { USE_MOCK } from './config'
 import { http } from './http'
-import { mockChangePassword, mockGetMe, mockUpdateMe, mockUploadAvatar } from './mock/users'
+import {
+  mockChangePassword,
+  mockGetMe,
+  mockGetPublicProfile,
+  mockListUserReviews,
+  mockUpdateMe,
+  mockUploadAvatar,
+} from './mock/users'
 
 /** GET /api/users/me：当前登录用户完整资料（个人中心首屏） */
 export function getMe(): Promise<UserProfile> {
@@ -39,4 +49,30 @@ export function uploadAvatar(file: File): Promise<UserProfile> {
   const formData = new FormData()
   formData.append('file', file)
   return http.post<UserProfile>('/users/me/avatar', formData).then((res) => res.data)
+}
+
+// ---- 用户主页（b3 · 契约 0.4.0） ----
+
+/** GET /api/users/{id}：同校用户主页（UserPublicProfile；非本校/不存在 → 404/9002） */
+export function getPublicProfile(id: number): Promise<UserPublicProfile> {
+  if (USE_MOCK) {
+    return mockGetPublicProfile(id)
+  }
+  return http.get<UserPublicProfile>(`/users/${id}`).then((res) => res.data)
+}
+
+/** GET /api/users/{id}/reviews：收到的评价（created_at 倒序分页；可见性同主页） */
+export function listUserReviews(
+  id: number,
+  page = 1,
+  pageSize = 20,
+): Promise<Paginated<ReviewItem>> {
+  if (USE_MOCK) {
+    return mockListUserReviews(id, page, pageSize)
+  }
+  return http
+    .get<Paginated<ReviewItem>>(`/users/${id}/reviews`, {
+      params: { page, page_size: pageSize },
+    })
+    .then((res) => res.data)
 }

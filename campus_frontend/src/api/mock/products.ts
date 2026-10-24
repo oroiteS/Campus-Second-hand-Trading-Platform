@@ -19,6 +19,7 @@ import type {
 import { delay } from '../../utils/delay'
 import {
   validateDescription,
+  validateKeywordOptional,
   validateSearchQ,
   validateTitle,
 } from '../../utils/validators'
@@ -30,7 +31,9 @@ import { paginate } from './paginate'
 import { findMockUpload, isOwnedUpload } from './uploads'
 import {
   MOCK_ACCOUNTS,
+  MOCK_SELLERS,
   nowIso,
+  registerOnSaleCountLookup,
   requireVerifiedSession,
   toUserSummary,
 } from './users'
@@ -68,41 +71,8 @@ const CATEGORY_COLORS: Record<number, string> = {
   6: '#495057',
 }
 
-/** 卖家池（approved 学生，UserSummary 同构；两条带信誉分供「暂无/有值」两态演示） */
-const MOCK_SELLERS: Record<number, UserProfile> = {
-  3001: {
-    id: 3001, username: 'seller01', student_no: '2024010201', email: 'xiaohong@example.edu.cn',
-    nickname: '小红', display_name: '小红-示例大学(东校区)', phone: null, avatar: null,
-    school: { id: 1, name: '示例大学', multi_campus: true },
-    campus: { id: 1, school_id: 1, name: '东校区' },
-    role: 'student', auth_status: 'approved', status: 'active', credit_score: null,
-    created_at: '2026-09-02T09:00:00+08:00',
-  },
-  3002: {
-    id: 3002, username: 'seller02', student_no: '2024010202', email: 'xiaogang@example.edu.cn',
-    nickname: '小刚', display_name: '小刚-示例大学(西校区)', phone: null, avatar: null,
-    school: { id: 1, name: '示例大学', multi_campus: true },
-    campus: { id: 2, school_id: 1, name: '西校区' },
-    role: 'student', auth_status: 'approved', status: 'active', credit_score: 4.5,
-    created_at: '2026-09-02T09:10:00+08:00',
-  },
-  3003: {
-    id: 3003, username: 'seller03', student_no: '2024010203', email: 'xiaoli@example.edu.cn',
-    nickname: '小丽', display_name: '小丽-示例大学(东校区)', phone: null, avatar: null,
-    school: { id: 1, name: '示例大学', multi_campus: true },
-    campus: { id: 1, school_id: 1, name: '东校区' },
-    role: 'student', auth_status: 'approved', status: 'active', credit_score: null,
-    created_at: '2026-09-02T09:20:00+08:00',
-  },
-  3004: {
-    id: 3004, username: 'seller04', student_no: '2024010204', email: 'xiaoqiang@example.edu.cn',
-    nickname: '小强', display_name: '小强-示例大学(西校区)', phone: null, avatar: null,
-    school: { id: 1, name: '示例大学', multi_campus: true },
-    campus: { id: 2, school_id: 1, name: '西校区' },
-    role: 'student', auth_status: 'approved', status: 'active', credit_score: 4.9,
-    created_at: '2026-09-02T09:30:00+08:00',
-  },
-}
+// 卖家池（approved 学生）自 b3 起收敛于 mock/users.ts 的 MOCK_SELLERS（用户主页与
+// 商品域共用同一份资料，credit_score 随评价重算联动），此处按 id 引用。
 
 // ---- 商品池内部形态（响应时剥离内部字段，逐字段映射为契约形态） ----
 
@@ -586,8 +556,13 @@ function validateFilterParams(
   ) {
     fields.price_min = '价格下界不得大于价格上界'
   }
-  if (query.keyword != null && query.keyword.length > 100) {
-    fields.keyword = '关键词长度不得超过 100 个字符'
+  if (query.keyword != null) {
+    // 遗留 #2 口径对齐：与 utils/validateKeywordOptional 同源（trim 后判长，
+    // 纯空格/尾随空格不误拦；如 101 字符含尾随空格 → trim 后 ≤100 应通过）
+    const keywordError = validateKeywordOptional(query.keyword)
+    if (keywordError) {
+      fields.keyword = keywordError
+    }
   }
   if (Object.keys(fields).length > 0) {
     throw new ApiError(9001, '参数校验失败', { fields })
@@ -642,7 +617,10 @@ export function mockListProducts(query: ProductListQuery): Promise<Paginated<Pro
   })
 }
 
-/** GET /api/products/{id}：详情（可见性契约：off_sale/trading 仅卖家与管理员；sold/deleted 无人可见） */
+/**
+ * GET /api/products/{id}：详情（可见性契约 0.4.0：off_sale 仅卖家与管理员；
+ * trading 仅买卖双方（以订单为准）与管理员；sold/deleted 无人可见）。
+ */
 export function mockGetProduct(id: number): Promise<ProductDetail> {
   return delay(400).then(() => {
     const user = requireVerifiedSession()
@@ -655,7 +633,16 @@ export function mockGetProduct(id: number): Promise<ProductDetail> {
     if (product.status === 'deleted' || product.status === 'sold') {
       throw new ApiError(9002, '商品不存在', null)
     }
-    if ((product.status === 'off_sale' || product.status === 'trading') && !isOwner && !isAdmin) {
+    if (product.status === 'off_sale' && !isOwner && !isAdmin) {
+      throw new ApiError(9002, '商品不存在', null)
+    }
+    // trading：订单买方可见（0.4.0 可见性括注兑现；买方判定由 mock/orders 注册注入，防循环依赖）
+    if (
+      product.status === 'trading' &&
+      !isOwner &&
+      !isAdmin &&
+      orderBuyerLookup(product.id) !== user.id
+    ) {
       throw new ApiError(9002, '商品不存在', null)
     }
     // 服务端顺带记录点击行为（异步允许失败，不影响响应；浏览不改 updated_at）
@@ -855,6 +842,27 @@ export function mockSearchProducts(
 }
 
 // ---- 供 favorites / recommendations mock 复用的存储访问 ----
+
+// trading 可见性的订单买方判定（0.4.0「以订单为准」）：实现在 mock/orders（上层），
+// 经注册注入（products → orders 不反向 import，防循环依赖）
+let orderBuyerLookup: (productId: number) => number | null = () => null
+
+export function registerOrderBuyerLookup(fn: (productId: number) => number | null): void {
+  orderBuyerLookup = fn
+}
+
+/** 按标题精确查找商品（mock/orders 种子用：不依赖自增 id，池初始化顺序无关） */
+export function findProductByTitle(title: string): MockProduct | undefined {
+  return POOL.find((p) => p.title === title)
+}
+
+/** 某卖家 on_sale 商品数（用户主页 on_sale_count；命中 idx_seller_status 口径） */
+export function onSaleCountOf(sellerId: number): number {
+  return POOL.filter((p) => p.sellerId === sellerId && p.status === 'on_sale').length
+}
+
+// 商品池就绪后向 users mock 注册主页在售数统计（users ← products 单向注入）
+registerOnSaleCountLookup(onSaleCountOf)
 
 export { findProduct, toSummary as toProductSummary, requireStudentFor as requireVerifiedStudentFor, sameSchoolAsPool }
 
