@@ -121,6 +121,11 @@ def _money(value) -> float | None:
     return None if value is None else float(value)
 
 
+def money(value) -> float | None:
+    """``_money`` 的公开别名：b3 起 services 组装支付金额响应复用同一序列化。"""
+    return _money(value)
+
+
 class School(db.Model):
     """学校（认证与展示用的公开基础数据，维护入口属批次 5 管理域）。"""
 

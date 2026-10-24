@@ -59,3 +59,39 @@ def list_orders():
 def order_detail(order_id: int):
     """GET /api/orders/{id} —— 详情与状态时间线（买卖双方）。"""
     return responses.success(order_service.get_detail(g.current_user, order_id))
+
+
+@bp.post("/<int:order_id>/pay-intent")
+@verified_required
+def pay_intent(order_id: int):
+    """POST /api/orders/{id}/pay-intent —— 发起模拟支付（body 可省略）。"""
+    payload = _json_payload(optional=True)
+    return responses.success(order_service.pay_intent(g.current_user, order_id, payload))
+
+
+@bp.get("/<int:order_id>/pay-status")
+@verified_required
+def pay_status(order_id: int):
+    """GET /api/orders/{id}/pay-status —— 恒成功（查询即推进；**不缓存**）。
+
+    轮询副作用接口：no-store 保证前端 1s × 10 次轮询每次都拿到最新推进态。
+    """
+    body, status = responses.success(order_service.pay_status(g.current_user, order_id))
+    body.headers["Cache-Control"] = "no-store"
+    return body, status
+
+
+@bp.post("/<int:order_id>/complete")
+@verified_required
+def complete_order(order_id: int):
+    """POST /api/orders/{id}/complete —— 买家确认交易完成（返回 OrderDetail）。"""
+    order = order_service.complete(g.current_user, order_id)
+    return responses.success(order_service.detail_payload(order))
+
+
+@bp.post("/<int:order_id>/cancel")
+@verified_required
+def cancel_order(order_id: int):
+    """POST /api/orders/{id}/cancel —— 取消（pending 直接 / paid 协商退款）。"""
+    order = order_service.cancel(g.current_user, order_id)
+    return responses.success(order_service.detail_payload(order))

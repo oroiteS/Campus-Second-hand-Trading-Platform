@@ -34,14 +34,18 @@ from src.common.redis_client import SYSTEM_DB_OFFSET
 from src.common.scope import scoped_query
 from src.model import (
     ORDER_STATUSES,
+    PAYMENT_CHANNELS,
     Order,
     OrderStatusLog,
+    Payment,
     Product,
     ProductImage,
     Review,
     User,
     cst_now,
     db,
+    iso8,
+    money,
 )
 from src.services import events, product_service
 
@@ -392,3 +396,150 @@ def get_detail(user: User, order_id: int) -> dict:
         raise admin_rejected("查看订单")
     order = _own_order_or_404(user, order_id, buyer_only=False)
     return detail_payload(order)
+
+
+# ---- 支付 / 完成 / 取消 ----
+
+
+def pay_intent(user: User, order_id: int, payload: dict | None) -> dict:
+    """发起模拟支付：仅买家、仅 pending_payment；创建（或复用）pending 支付记录。
+
+    幂等复用：已有支付记录（含重复调用）原样返回二维码数据，channel 保持
+    首次发起值；qr_content 为契约固定文案常量（AC-11，勿改一字）。
+    """
+    if user.role == "admin":
+        raise admin_rejected("发起支付")
+    order = _own_order_or_404(user, order_id, buyer_only=True)
+    channel = "wechat"
+    fields: dict[str, str] = {}
+    raw_channel = (payload or {}).get("channel")
+    if raw_channel is not None:
+        if raw_channel in PAYMENT_CHANNELS:
+            channel = raw_channel
+        else:
+            fields["channel"] = "channel 取值须为 wechat 或 alipay"
+    if fields:
+        raise _fields_error(fields)
+    if order.status != "pending_payment":
+        raise _status_conflict(
+            f"订单当前状态为{STATUS_LABELS[order.status]}，不允许发起支付"
+        )
+    payment = order.payment
+    if payment is None:
+        payment = Payment(
+            order_id=order.id,
+            channel=channel,
+            status="pending",
+            transaction_no=_generate_no(PAY_NO_PREFIX),
+        )
+        db.session.add(payment)
+        db.session.commit()
+    return {
+        "order_id": order.id,
+        "order_no": order.order_no,
+        "amount": money(order.amount),
+        "channel": payment.channel,
+        "qr_content": PAY_QR_CONTENT,
+        "pay_deadline": iso8(_pay_deadline_of(order)),
+    }
+
+
+def _pay_status_payload(order: Order, payment: Payment) -> dict:
+    """契约 PayStatusData（恒 paid——模拟支付不存在失败态）。"""
+    return {
+        "order_id": order.id,
+        "status": "paid",
+        "paid_at": iso8(payment.paid_at),
+        "transaction_no": payment.transaction_no,
+    }
+
+
+def pay_status(user: User, order_id: int) -> dict:
+    """查询支付状态（GET 携带推进副作用，需求显式简化；决策点 17 三查）：
+
+    - **严格前置**：无支付记录 → 9003「请先发起支付」，**不自动补建**
+      （决策点 10 用户改选）；
+    - **查询即推进**：pending_payment → 同一事务（支付记录 paid + 订单
+      paid + 状态流水）→ commit 后失效商品详情缓存并 emit ORDER_PAID
+      （购买画像在支付时点触发，决策点 12）；
+    - **幂等**：已 paid 直返（不重复推进、不重复 emit）；
+    - cancelled / closed / completed → 9003。
+    """
+    if user.role == "admin":
+        raise admin_rejected("查询支付")
+    order = _own_order_or_404(user, order_id, buyer_only=True)
+    payment = order.payment
+    if payment is None:
+        raise _status_conflict("请先发起支付")
+    if order.status == "paid":
+        return _pay_status_payload(order, payment)  # 幂等：复访直返
+    if order.status != "pending_payment":
+        raise _status_conflict("订单当前状态不允许查询支付")
+    now = cst_now()
+    payment.status = "paid"
+    payment.paid_at = now
+    order.paid_at = now
+    _transition(order, "paid", user.id, "模拟支付成功")
+    db.session.commit()
+    product_service.invalidate_detail_cache(order.product)
+    events.emit(events.ORDER_PAID, order, order.product)
+    return _pay_status_payload(order, payment)
+
+
+def complete(user: User, order_id: int) -> Order:
+    """确认交易完成：paid → completed + 商品 trading → sold（sold_at 落库）。
+
+    订单 + 商品 + 流水同一事务；commit 后失效商品详情缓存并 emit
+    product.status_changed（购买画像已在支付成功时点触发）。
+    """
+    if user.role == "admin":
+        raise admin_rejected("确认完成")
+    order = _own_order_or_404(user, order_id, buyer_only=True)
+    if order.status != "paid":
+        message = (
+            "订单当前状态为待支付，确认完成前须先完成支付"
+            if order.status == "pending_payment"
+            else f"订单当前状态为{STATUS_LABELS[order.status]}，不允许确认完成"
+        )
+        raise _status_conflict(message)
+    now = cst_now()
+    order.completed_at = now
+    _transition(order, "completed", user.id, "买家确认交易完成")
+    _mark_product_sold(order.product_id, now)  # 条件更新；0 行 → 回滚 9003
+    db.session.commit()
+    product_service.invalidate_detail_cache(order.product)
+    events.emit(events.PRODUCT_STATUS_CHANGED, order.product, "trading")
+    return order
+
+
+_CANCEL_BLOCK_MESSAGES = {
+    "completed": "订单已完成，无法取消",
+    "cancelled": "订单已取消，无法重复取消",
+    "closed": "订单已关闭，无法取消",
+}
+
+
+def cancel(user: User, order_id: int) -> Order:
+    """取消订单（按状态分叉）：pending 直接取消 / paid 协商取消（支付置 refunded）。
+
+    商品回架（trading → on_sale 条件更新）、状态流水、缓存失效同一事务；
+    commit 后 emit product.status_changed（向量 metadata 同步回 on_sale，
+    复用 b2 订阅方）；购买画像不回滚（决策点 12 已知取舍）。
+    """
+    if user.role == "admin":
+        raise admin_rejected("取消订单")
+    order = _own_order_or_404(user, order_id, buyer_only=True)
+    if order.status == "pending_payment":
+        note = "买家取消订单，商品重新上架"
+    elif order.status == "paid":
+        note = "协商取消，支付退款，商品重新上架"
+    else:
+        raise _status_conflict(_CANCEL_BLOCK_MESSAGES[order.status])
+    if order.status == "paid" and order.payment is not None:
+        order.payment.status = "refunded"
+    _transition(order, "cancelled", user.id, note)
+    _restore_product_on_sale(order.product_id)
+    db.session.commit()
+    product_service.invalidate_detail_cache(order.product)
+    events.emit(events.PRODUCT_STATUS_CHANGED, order.product, "trading")
+    return order
