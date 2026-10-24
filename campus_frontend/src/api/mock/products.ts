@@ -637,12 +637,12 @@ export function mockGetProduct(id: number): Promise<ProductDetail> {
     if (product.status === 'off_sale' && !isOwner && !isAdmin) {
       throw new ApiError(9002, '商品不存在', null)
     }
-    // trading：订单买方可见（0.4.0 可见性括注兑现；买方判定由 mock/orders 注册注入，防循环依赖）
+    // trading：订单买方可见（0.4.0 可见性括注兑现；买方映射见 setTradingBuyer/tradingBuyerOf）
     if (
       product.status === 'trading' &&
       !isOwner &&
       !isAdmin &&
-      orderBuyerLookup(product.id) !== user.id
+      tradingBuyerOf(product.id) !== user.id
     ) {
       throw new ApiError(9002, '商品不存在', null)
     }
@@ -844,12 +844,42 @@ export function mockSearchProducts(
 
 // ---- 供 favorites / recommendations mock 复用的存储访问 ----
 
-// trading 可见性的订单买方判定（0.4.0「以订单为准」）：实现在 mock/orders（上层），
-// 经注册注入（products → orders 不反向 import，防循环依赖）
-let orderBuyerLookup: (productId: number) => number | null = () => null
+/**
+ * trading 商品 → 订单买方（0.4.0 可见性「以订单为准」）。
+ * 存储收敛在商品池所有者（本模块），mock/orders 种子与运行时经 setTradingBuyer 维护；
+ * 种子映射在本模块加载时即声明（与 mock/orders SEEDS 标题约定互指），保证
+ * 「未进入任何订单页之前，收藏列表 trading 条目点入详情」的买方可见性成立。
+ */
+const tradingBuyers = new Map<number, number>()
 
-export function registerOrderBuyerLookup(fn: (productId: number) => number | null): void {
-  orderBuyerLookup = fn
+export function setTradingBuyer(productId: number, buyerId: number | null): void {
+  if (buyerId == null) {
+    tradingBuyers.delete(productId)
+  } else {
+    tradingBuyers.set(productId, buyerId)
+  }
+}
+
+export function tradingBuyerOf(productId: number): number | null {
+  return tradingBuyers.get(productId) ?? null
+}
+
+/**
+ * 订单种子约定（与 mock/orders.ts SEEDS 的 productTitle 一一互指）：
+ * 交易中（pending_payment / paid）种子订单商品的买方映射，模块加载即声明。
+ */
+const SEED_TRADING_BUYER_TITLES: Array<{ title: string; buyerId: number }> = [
+  { title: '罗技 K845 机械键盘 98 新', buyerId: 1002 }, // o1 买家待支付
+  { title: 'iPhone 13 128G 国行双卡', buyerId: 1002 }, // o2 买家已支付
+  { title: '显示器桌面支架臂', buyerId: 3001 }, // o8 卖家视角待支付
+  { title: 'iPad Air 5 保护壳 带笔槽', buyerId: 3004 }, // o9 卖家视角已支付
+]
+
+for (const seed of SEED_TRADING_BUYER_TITLES) {
+  const product = POOL.find((p) => p.title === seed.title)
+  if (product) {
+    setTradingBuyer(product.id, seed.buyerId)
+  }
 }
 
 /** 按标题精确查找商品（mock/orders 种子用：不依赖自增 id，池初始化顺序无关） */

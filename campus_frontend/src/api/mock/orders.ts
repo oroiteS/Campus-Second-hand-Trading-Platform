@@ -23,8 +23,8 @@ import {
   addFavoriteRecord,
   findProduct,
   findProductByTitle,
-  registerOrderBuyerLookup,
   requireVerifiedStudentFor,
+  setTradingBuyer,
   toProductSummary,
 } from './products'
 import {
@@ -296,13 +296,16 @@ function initOrders(): void {
     let completedAt: string | null = null
     let review: ReviewItem | null = null
 
-    // 商品状态联动（与后端状态机流入边一致）
+    // 商品状态联动（与后端状态机流入边一致）；trading 商品的买方映射同步维护
     if (seed.status === 'pending_payment' || seed.status === 'paid') {
       product.status = 'trading'
+      setTradingBuyer(product.id, seed.buyerId)
     } else if (seed.status === 'completed') {
       product.status = 'sold'
+      setTradingBuyer(product.id, null)
     } else {
       product.status = 'on_sale'
+      setTradingBuyer(product.id, null)
     }
 
     if (seed.paidAfterMinutes != null) {
@@ -388,13 +391,8 @@ function initOrders(): void {
 
 initOrders()
 
-// trading 商品的订单买方判定注入商品池可见性（0.4.0「以订单为准」）
-registerOrderBuyerLookup((productId) => {
-  const order = ORDERS.find(
-    (item) => item.productId === productId && item.status !== 'cancelled' && item.status !== 'closed',
-  )
-  return order ? order.buyerId : null
-})
+// trading 商品的买方可见映射：存储与种子声明收敛于 mock/products（tradingBuyers），
+// 本模块运行时在状态流转处维护（createOrder 置 trading / cancel·complete 退出 trading）。
 
 // ---- 会话与校验 ----
 
@@ -496,6 +494,7 @@ export function mockCreateOrder(body: OrderCreateInput): Promise<OrderDetail> {
     }
     // 下单即锁商品（DB 条件更新语义：on_sale → trading；并发拦截由 3001 前置校验演示）
     product.status = 'trading'
+    setTradingBuyer(product.id, user.id)
     ORDERS.push(order)
     return toOrderDetail(order)
   })
@@ -617,6 +616,7 @@ export function mockCompleteOrder(id: number): Promise<OrderDetail> {
     const product = findProduct(order.productId)
     if (product) {
       product.status = 'sold'
+      setTradingBuyer(product.id, null)
     }
     return toOrderDetail(order)
   })
@@ -651,6 +651,7 @@ export function mockCancelOrder(id: number): Promise<OrderDetail> {
     const product = findProduct(order.productId)
     if (product) {
       product.status = 'on_sale'
+      setTradingBuyer(product.id, null)
     }
     return toOrderDetail(order)
   })
