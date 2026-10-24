@@ -233,8 +233,9 @@ const SEEDS: SeedSpec[] = [
     dealPlace: '东校区图书馆北侧单车棚', buyerRemark: null,
   },
   {
+    // 超窗演示单：75 天前下单、44 天后确认（完成于 31 天前）→ 评价 4001（窗口 30 天）
     id: 1005, productTitle: 'Kindle Paperwhite 4 8G', buyerId: BUYER_ID, sellerId: 3001,
-    status: 'completed', createdAtOffsetMinutes: -45 * 24 * 60, paidAfterMinutes: 15, settledAfterMinutes: 44 * 24 * 60,
+    status: 'completed', createdAtOffsetMinutes: -75 * 24 * 60, paidAfterMinutes: 15, settledAfterMinutes: 44 * 24 * 60,
     dealPlace: null, buyerRemark: null,
   },
   {
@@ -264,8 +265,9 @@ const SEEDS: SeedSpec[] = [
     dealPlace: '西校区南门', buyerRemark: '台灯成色很好，谢谢',
   },
   {
+    // 已支付协商取消（contract：payment 置 refunded、商品回架；买家/卖家两视角均可见）
     id: 1011, productTitle: '考研政治全套资料 肖四肖八', buyerId: 3003, sellerId: BUYER_ID,
-    status: 'cancelled', createdAtOffsetMinutes: -6 * 24 * 60, paidAfterMinutes: null, settledAfterMinutes: 45,
+    status: 'cancelled', createdAtOffsetMinutes: -6 * 24 * 60, paidAfterMinutes: 20, settledAfterMinutes: 60,
     dealPlace: null, buyerRemark: null,
   },
   {
