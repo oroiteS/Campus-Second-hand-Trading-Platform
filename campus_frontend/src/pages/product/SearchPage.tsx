@@ -13,6 +13,7 @@ import { FilterBar, type FilterValues } from '../../components/FilterBar'
 import { PageHeader } from '../../components/PageHeader'
 import { ProductCard } from '../../components/ProductCard'
 import { StateView } from '../../components/StateView'
+import { useDebouncedValue } from '../../hooks/useDebouncedValue'
 import { useQueryList } from '../../hooks/useQueryList'
 import { useAuthPhase } from '../../stores/authStore'
 import type { ProductCondition, ProductSummary, SearchResultData } from '../../types'
@@ -94,6 +95,7 @@ function SearchViewInner() {
   const q = searchParams.get('q')?.trim() ?? ''
   const categoryId = parsePositiveInt(searchParams.get('category'))
   const condition = parseCondition(searchParams.get('condition'))
+  const urlCampusId = parsePositiveInt(searchParams.get('campus'))
   const priceMin = searchParams.get('price_min') ?? ''
   const priceMax = searchParams.get('price_max') ?? ''
   const page = parsePositiveInt(searchParams.get('page')) ?? 1
@@ -167,18 +169,43 @@ function SearchViewInner() {
     return () => window.clearTimeout(timer)
   }, [commitPrices, draftPriceMax, draftPriceMin, priceMax, priceMin])
 
+  // ---- 校区筛选（遗留 #1/#4）：草稿即时反馈，300ms 防抖（useDebouncedValue）后写 URL ----
+  const [campusDraftState, setCampusDraftState] = useState<{
+    key: number | null
+    draft: number | null
+  } | null>(null)
+  if (campusDraftState !== null && campusDraftState.key !== urlCampusId) {
+    setCampusDraftState(null)
+  }
+  const campusDraft =
+    campusDraftState !== null && campusDraftState.key === urlCampusId
+      ? campusDraftState.draft
+      : urlCampusId
+  const debouncedCampusId = useDebouncedValue<number | null>(campusDraft, TEXT_DEBOUNCE_MS)
+
+  // 防抖值落 URL（replace:true）；URL 已收敛后条件不成立，不会循环导航
+  useEffect(() => {
+    if (debouncedCampusId !== urlCampusId) {
+      applyParamPatch(navigate, searchParams, {
+        campus: debouncedCampusId != null ? String(debouncedCampusId) : null,
+        page: null,
+      })
+    }
+  }, [debouncedCampusId, urlCampusId, navigate, searchParams])
+
   const fetchPage = useCallback((): Promise<SearchResultData> => {
     const min = priceMin.trim() === '' ? undefined : Number(priceMin)
     const max = priceMax.trim() === '' ? undefined : Number(priceMax)
     return searchProducts(q, {
       ...(categoryId != null ? { category_id: categoryId } : {}),
       ...(condition != null ? { condition } : {}),
+      ...(urlCampusId != null ? { campus_id: urlCampusId } : {}),
       ...(min != null ? { price_min: min } : {}),
       ...(max != null ? { price_max: max } : {}),
       page,
       page_size: PAGE_SIZE,
     })
-  }, [q, categoryId, condition, priceMin, priceMax, page])
+  }, [q, categoryId, condition, urlCampusId, priceMin, priceMax, page])
 
   const enabled = q !== '' && urlQError == null && !priceInvalid
   const { data, loading, fetching, error, retry } = useQueryList(fetchPage, enabled)
@@ -194,6 +221,11 @@ function SearchViewInner() {
     }
     const textTouched = 'priceMin' in patch || 'priceMax' in patch
     const discreteTouched = 'categoryId' in patch || 'condition' in patch
+
+    if ('campusId' in patch) {
+      // 校区（遗留 #1/#4）：落草稿即时反馈，由 useDebouncedValue 300ms 后统一写 URL 并归第 1 页
+      setCampusDraftState({ key: urlCampusId, draft: patch.campusId ?? null })
+    }
 
     if (textTouched) {
       // 文本输入只落草稿，停顿 300ms（失焦/回车立即）后统一提交，避免逐字符一请求
@@ -221,11 +253,13 @@ function SearchViewInner() {
 
   /** 翻页：作用于已提交查询键；有未提交草稿则随本次导航提交并归第 1 页 */
   function handlePageChange(next: number): void {
-    const textChanged = draftPriceMin !== priceMin || draftPriceMax !== priceMax
+    const textChanged =
+      draftPriceMin !== priceMin || draftPriceMax !== priceMax || campusDraft !== urlCampusId
     setDraftState(null)
     applyParamPatch(navigate, searchParams, {
       price_min: draftPriceMin.trim() || null,
       price_max: draftPriceMax.trim() || null,
+      campus: campusDraft != null ? String(campusDraft) : null,
       page: textChanged ? null : String(next),
     })
   }
@@ -233,6 +267,7 @@ function SearchViewInner() {
   const filterValues: FilterValues = {
     categoryId,
     condition,
+    campusId: campusDraft,
     priceMin: draftPriceMin,
     priceMax: draftPriceMax,
   }
@@ -245,11 +280,12 @@ function SearchViewInner() {
         key={q}
         initialQ={q}
         onSearch={(nextQ) => {
-          // 提交搜索词时一并提交价格草稿（与离散筛选同口径），页码归 1
+          // 提交搜索词时一并提交价格/校区草稿（与离散筛选同口径），页码归 1
           setDraftState(null)
           applyParamPatch(navigate, searchParams, {
             q: nextQ,
             page: null,
+            campus: campusDraft != null ? String(campusDraft) : null,
             price_min: draftPriceMin.trim() || null,
             price_max: draftPriceMax.trim() || null,
           })
