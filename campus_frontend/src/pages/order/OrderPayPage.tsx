@@ -10,7 +10,6 @@ import { usePayPolling } from '../../hooks/usePayPolling'
 import { useAuthPhase } from '../../stores/authStore'
 import type { OrderDetail, PayIntentData } from '../../types'
 import { errorMessage, isTokenInvalidError } from '../../utils/apiError'
-import { delay } from '../../utils/delay'
 import { ORDER_STATUS_TEXT } from '../../utils/statusText'
 import './order.css'
 
@@ -70,6 +69,10 @@ function OrderPay({ orderId }: { orderId: number }) {
 
   const [panelPhase, setPanelPhase] = useState<PayPanelPhase>('idle')
   const redirectTimerRef = useRef<number | null>(null)
+  /** 成功动画定时器句柄（与跳转定时器同款模式，随卸载统一清理） */
+  const animTimerRef = useRef<number | null>(null)
+  /** 挂载标记：卸载后拦截 then 链续行与二次定时器赋值（no-op 之外不再产生副作用） */
+  const mountedRef = useRef(true)
 
   const { startPolling, attemptsLeft } = usePayPolling(orderId)
 
@@ -130,9 +133,15 @@ function OrderPay({ orderId }: { orderId: number }) {
     loadPayRequest()
   }
 
-  // 卸载清理：成功跳转定时器（无悬挂定时器）
+  // 卸载清理：成功动画定时器 + 成功跳转定时器（无悬挂定时器）
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
+      if (animTimerRef.current != null) {
+        window.clearTimeout(animTimerRef.current)
+        animTimerRef.current = null
+      }
       if (redirectTimerRef.current != null) {
         window.clearTimeout(redirectTimerRef.current)
         redirectTimerRef.current = null
@@ -147,10 +156,19 @@ function OrderPay({ orderId }: { orderId: number }) {
   function handleConfirm(): void {
     if (panelPhase === 'polling' || panelPhase === 'success') return
     setPanelPhase('polling')
-    const animation = delay(PAY_SUCCESS_ANIM_MS)
+    // 成功动画：句柄入 ref，卸载时随清理 effect 一并 clear（无悬挂定时器）
+    const animation = new Promise<void>((resolve) => {
+      animTimerRef.current = window.setTimeout(() => {
+        animTimerRef.current = null
+        resolve()
+      }, PAY_SUCCESS_ANIM_MS)
+    })
+    // 卸载守卫：清理 effect 先于 then 链续行执行时为 false，直接终止续链
+    const alive = (): boolean => mountedRef.current
     startPolling()
       .then(() => animation.then())
       .then(() => {
+        if (!alive()) return
         setPanelPhase('success')
         redirectTimerRef.current = window.setTimeout(() => {
           redirectTimerRef.current = null
@@ -159,6 +177,7 @@ function OrderPay({ orderId }: { orderId: number }) {
       })
       .catch((err: unknown) => {
         animation.then(() => {
+          if (!alive()) return
           if (err instanceof ApiError && err.code === 9003) {
             // 订单已取消/已关闭/未发起支付：终态提示，中断轮询
             setPanelPhase('idle')
