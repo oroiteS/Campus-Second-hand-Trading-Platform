@@ -1,12 +1,12 @@
 """购买画像接线测试（b3be）：ORDER_PAID → purchase 0.55 触发 / 24h 去重 /
-下单-取消-超时零触发 / 协商取消不回滚（决策点 12 备案）。
+下单-取消-超时零触发 / 评价零触发 / 协商取消不回滚（决策点 12 备案）。
 
 事件链路走 ``wired_events``（register_all 真实接线 + fake_mongo/fake_embedding
 桩），断言风格与 b2be2 既有测试一致。
 """
 
 from src.model import OrderStatusLog, User, db
-from src.services import events, order_service
+from src.services import events, order_service, review_service
 from tests.test_products import _verified
 
 
@@ -111,6 +111,24 @@ class TestPurchaseProfileWiring:
         order_service.close_expired(now=expired.created_at + timedelta(minutes=31))
         assert fake_mongo["user_behaviors"].docs == []
         assert fake_mongo["user_profiles"].find_one({"user_id": buyer["id"]}) is None
+
+    def test_review_create_never_triggers_behavior(
+        self, app, wired_events, fake_mongo, fake_chroma, fake_embedding, db_create_all,
+        school_fixtures, user_factory, category_fixtures, product_factory,
+    ):
+        """评价零触发（画像只在支付时点）：真实评价后流水无新增、画像维持原状。"""
+        seller = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
+        product = product_factory(seller, category_fixtures.items[0].id)
+        buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
+        buyer_obj = _user(buyer["id"])
+        order = order_service.create(buyer_obj, {"product_id": product.id})
+        order_service.pay_intent(buyer_obj, order.id, None)
+        order_service.pay_status(buyer_obj, order.id)
+        order_service.complete(buyer_obj, order.id)
+        review_service.create(buyer_obj, order.id, {"rating": 5, "content": "好评"})
+        assert len(fake_mongo["user_behaviors"].docs) == 1  # 仅支付那笔，评价零新增
+        profile = fake_mongo["user_profiles"].find_one({"user_id": buyer["id"]})
+        assert profile is not None and profile["behavior_count"] == 1  # 维持支付后原状
 
     def test_negotiated_cancel_keeps_profile(
         self, app, wired_events, fake_mongo, fake_chroma, fake_embedding, db_create_all,
