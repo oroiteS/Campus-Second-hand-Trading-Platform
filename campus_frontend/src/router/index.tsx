@@ -9,6 +9,8 @@ import {
   HomePage,
   LoginPage,
   NotFoundPage,
+  OrderCheckoutPage,
+  OrderListPage,
   ProductDetailPage,
   ProductListPage,
   MyFavoritesPage,
@@ -48,6 +50,9 @@ export const router = createBrowserRouter([
           { path: 'products/:id/edit', element: <ProductPublishPage /> },
           { path: 'my/products', element: <MyProductsPage /> },
           { path: 'my/favorites', element: <MyFavoritesPage /> },
+          // 交易域（b3）：管理员无交易能力，与发布/我的商品同级守卫
+          { path: 'orders/checkout', element: <OrderCheckoutPage /> },
+          { path: 'orders', element: <OrderListPage /> },
         ],
       },
       {

@@ -41,6 +41,12 @@ export const MyFavoritesPage = lazy(() =>
 export const SearchPage = lazy(() =>
   import('../pages/product/SearchPage').then((m) => ({ default: m.SearchPage })),
 )
+export const OrderCheckoutPage = lazy(() =>
+  import('../pages/order/OrderCheckoutPage').then((m) => ({ default: m.OrderCheckoutPage })),
+)
+export const OrderListPage = lazy(() =>
+  import('../pages/order/OrderListPage').then((m) => ({ default: m.OrderListPage })),
+)
 export const NotFoundPage = lazy(() =>
   import('../pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })),
 )
