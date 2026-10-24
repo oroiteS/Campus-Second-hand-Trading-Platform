@@ -22,6 +22,7 @@ interface PayPollingOptions {
 
 /**
  * 支付状态轮询 hook（契约 AC-11 节奏：1 秒 × 最多 10 次）。
+ * - in-flight 防重：上一轮查询未返回时跳过本轮触发（慢响应不叠加并发请求）；
  * - 卸载清理 interval 与挂起定时器（无悬挂定时器）；
  * - 卸载后 promise 不再 settle（调用方组件同步卸载，无后续副作用）；
  * - 9003（已取消/已关闭/未发起支付）作为错误 reject，由调用方区分终态文案。
@@ -39,6 +40,7 @@ export function usePayPolling(
   const timerRef = useRef<number | null>(null)
   const mountedRef = useRef(true)
   const pollingRef = useRef(false)
+  const inFlightRef = useRef(false)
   const promiseRef = useRef<Promise<PayStatusData> | null>(null)
   const resolveRef = useRef<((value: PayStatusData) => void) | null>(null)
   const rejectRef = useRef<((reason: unknown) => void) | null>(null)
@@ -73,14 +75,22 @@ export function usePayPolling(
         }
         attempts += 1
         setAttemptsLeft(maxAttempts - attempts)
+        if (inFlightRef.current) {
+          return // 上一轮 pay-status 尚未返回：跳过本轮触发（防并发重复请求）；
+          // 跳过轮仍消耗 attempt 计数，保持「每间隔一轮、最多 maxAttempts 轮」
+          // 的时间上界（响应悬挂时依旧按时超时 reject）
+        }
+        inFlightRef.current = true
         payStatus(orderId)
           .then((data) => {
+            inFlightRef.current = false
             if (!mountedRef.current) return
             pollingRef.current = false
             setResult(data)
             resolveRef.current?.(data)
           })
           .catch((err: unknown) => {
+            inFlightRef.current = false
             if (!mountedRef.current) return
             pollingRef.current = false
             rejectRef.current?.(err)
