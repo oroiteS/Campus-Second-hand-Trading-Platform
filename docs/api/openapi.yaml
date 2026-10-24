@@ -11,7 +11,7 @@ openapi: 3.0.3
 
 info:
   title: 校园二手交易平台 API
-  version: 0.3.0
+  version: 0.4.0
   description: |
     ## 总则
 
@@ -37,10 +37,10 @@ info:
 
     ### 业务错误码（分段制）
 
-    `code = 0` 成功；失败按模块分段。**已定义 10xx / 20xx / 30xx / 90xx
-    四段**（20xx 用户域段为批次 1 · v0.2.0 新增；30xx 商品域段为
-    批次 2 · v0.3.0 新增），40xx–60xx 段已预留，具体码随所属批次契约
-    更新补全：
+    `code = 0` 成功；失败按模块分段。**已定义 10xx / 20xx / 30xx / 40xx /
+    90xx 五段**（20xx 用户域段为批次 1 · v0.2.0 新增；30xx 商品域段为
+    批次 2 · v0.3.0 新增；40xx 交易域段为批次 3 · v0.4.0 新增），
+    50xx–60xx 段已预留，具体码随所属批次契约更新补全：
 
     | code | HTTP | 含义 | 说明 |
     | --- | --- | --- | --- |
@@ -59,12 +59,12 @@ info:
     | 2006 | 403 | 账号已被封禁 | `status = banned` 用户登录 |
     | 3001 | 409 | 商品状态不允许该操作 | 编辑 / 删除 / 上下架 / 收藏的前置状态不满足（如编辑 `trading` 商品、删除 `sold` 商品、收藏非 `on_sale` 商品）；`message` 说明当前状态与允许的操作 |
     | 3002 | 403 | 商品已被管理员强制下架 | 卖家对 `forced_off` 商品请求重新上架（仅管理员可恢复，批次 5 场景前置） |
-    | 40xx | — | 交易域 | 批次 3 定义（订单/支付/评价） |
+    | 4001 | 409 | 评价期已过 | 订单完成后超过 30 天提交评价 |
     | 50xx | — | 聊天域 | 批次 4 定义（会话/消息） |
     | 60xx | — | 管理域 | 批次 5 定义（审核/处置/统计/导入） |
     | 9001 | 422 | 参数校验失败 | `data` 可携带字段级错误列表 |
     | 9002 | 404 | 资源不存在或无权访问 | 含"非本校资源"场景；**不区分两种情况，防跨校探测** |
-    | 9003 | 409 | 资源状态冲突 | 如商品已被锁定下单、订单状态不允许该操作 |
+    | 9003 | 409 | 资源状态冲突 | 如商品已被锁定下单、订单状态不允许该操作；交易域状态冲突主要复用本码 |
     | 9004 | 503 | 依赖服务不可用 | 仅用于降级后无法完成本操作的场景 |
     | 9005 | 500 | 服务器内部错误 | |
     | 9006 | 429 | 请求过于频繁 | 1006 之外的通用限流 |
@@ -121,7 +121,8 @@ info:
     `auth`/`users`/`certification`/`schools`/`images`(批次1 已建立用户域部分) ·
     `products`/`categories`/`favorites`/`recommendations`(批次2 已建立商品域
     部分；`images` 的商品图用途批次 2 扩展) · `uploads`(批次2 新增通用
-    tag，b4 聊天图复用) · `orders`(批次3) · `conversations`(批次4) ·
+    tag，b4 聊天图复用) · `orders`(批次3 已建立交易域部分) ·
+    `conversations`(批次4) ·
     `admin`(批次5)
 
 # ============================================================
@@ -156,6 +157,8 @@ tags:
     description: 首页个性化推荐（批次 2 建立）
   - name: uploads
     description: 通用图片上传（批次 2 建立商品图用途；b4 聊天图复用扩展）
+  - name: orders
+    description: 订单创建、支付、确认、取消与评价（批次 3 建立）
 
 # 全局默认鉴权：标注「公开」的接口在路径内以 security: [] 覆盖
 security:
@@ -1524,9 +1527,9 @@ paths:
         需登录且已通过校园认证（verified）。返回商品详情完整形态（含
         `is_favorited` / `view_count` / 图集数组）。
 
-        - 可见性：本校 `on_sale` 对全员；`trading` 仅买卖双方（本批无
-          订单，恒不满足）与管理员；`off_sale` 仅卖家与管理员；
-          `sold` / `deleted` 无人可见；非本校 / 越权 / 不存在一律
+        - 可见性：本校 `on_sale` 对全员；`trading` 仅买卖双方（以订单
+          为准）与管理员，`sold` 仍不可见；`off_sale` 仅卖家与管理员；
+          `deleted` 无人可见；非本校 / 越权 / 不存在一律
           `404 / 9002`（防探测，不区分三种情况）。
         - 服务端顺带记录点击行为（写行为流水 + 画像更新；异步允许失败，
           不影响本响应延迟——实现细节见 b2be2 任务卡）。
@@ -2007,6 +2010,8 @@ paths:
         列表，按收藏时间（`favorited_at`）倒序；条目为商品概要 + 收藏
         时间，**含 `off_sale` / `sold` / `trading` 商品**（前端按
         status 置灰并提供取消入口）；`deleted` 商品条目不返回。
+        `trading` 条目自 0.4.0 起买卖双方可点入详情；`sold` 条目客户端
+        置灰不可点（遗留 C-W-2 缓解备案）。
       parameters:
         - $ref: '#/components/parameters/PageParam'
         - $ref: '#/components/parameters/PageSizeParam'
@@ -2314,6 +2319,1213 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+
+  # ============================================================
+  # 交易域（批次 3 · v0.4.0）：orders / users 主页
+  # ============================================================
+
+  /orders:
+    post:
+      tags: [orders]
+      operationId: createOrder
+      summary: 创建订单（下单即锁商品）
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`，message 说明管理员无交易能力）。对在售商品下单：
+        成功即锁定商品（`on_sale → trading`）并创建待支付订单。
+
+        - 校验链（顺序对齐 b2 收藏先例）：管理员 `9003` → 商品存在且
+          本校否则 `404 / 9002` → 非 `on_sale` 则 `409 / 3001`（message
+          区分已被锁定 / 已售 / 已下架）→ 自家商品 `409 / 9003` →
+          字段 `422 / 9001`。
+        - 并发双保险（NFR-10）：Redis 锁 `lock:product:{id}`（系统库，
+          SET NX EX 10s，抢锁失败 → `3001`「商品已被锁定」）+ DB 条件
+          更新 `UPDATE products SET status='trading' WHERE id=:id AND
+          status='on_sale'`（影响行数 0 → `3001`；**DB 为权威**）。
+          订单创建、商品锁定、首条状态流水（`null → pending_payment`）
+          同一事务；commit 后释放锁并 emit `product.status_changed`。
+        - `order_no` 生成规则：`ORD + yyyyMMddHHMMSS + 6 位随机大写
+          十六进制`，唯一键 `uk_order_no` 冲突重试一次。
+        - 成功返回 `OrderDetail`：`status = pending_payment`、`amount`
+          取商品 `price` 快照、`pay_deadline = created_at + 30 分钟`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderCreateInput'
+            example:
+              product_id: 101
+              deal_place: 东校区图书馆北侧单车棚
+              buyer_remark: 周末中午方便线下交易
+      responses:
+        '200':
+          description: 下单成功，返回订单详情（status = pending_payment，商品已锁定为 trading）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderDetail'
+              example:
+                code: 0
+                message: ok
+                data:
+                  id: 1001
+                  order_no: ORD20261025103000A1B2C3
+                  status: pending_payment
+                  amount: 199.0
+                  product:
+                    id: 101
+                    title: 罗技 K845 机械键盘
+                    price: 199.0
+                    original_price: 399.0
+                    condition: excellent
+                    status: trading
+                    cover:
+                      id: 42
+                      url: /api/images/42
+                    favorite_count: 3
+                    category:
+                      id: 1
+                      name: 数码电子
+                    seller:
+                      id: 2
+                      display_name: 小明-示例大学(东校区)
+                      nickname: 小明
+                      auth_status: approved
+                      role: student
+                    campus:
+                      id: 1
+                      school_id: 1
+                      name: 东校区
+                    created_at: '2026-10-21T10:00:00+08:00'
+                  buyer:
+                    id: 1
+                    display_name: 小张-示例大学(东校区)
+                    nickname: 小张
+                    auth_status: approved
+                    role: student
+                  seller:
+                    id: 2
+                    display_name: 小明-示例大学(东校区)
+                    nickname: 小明
+                    auth_status: approved
+                    role: student
+                  deal_place: 东校区图书馆北侧单车棚
+                  buyer_remark: 周末中午方便线下交易
+                  pay_deadline: '2026-10-25T11:00:00+08:00'
+                  timeline:
+                    - from_status: null
+                      to_status: pending_payment
+                      operator:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      note: 创建订单，锁定商品
+                      created_at: '2026-10-25T10:30:00+08:00'
+                  payment: null
+                  review: null
+                  created_at: '2026-10-25T10:30:00+08:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 商品不存在或非本校（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 商品不存在
+                data: null
+        '409':
+          description: 商品状态不允许下单（code 3001）、自家商品或管理员无交易能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                product_locked:
+                  summary: 商品已被锁定（他人下单进行中）
+                  value:
+                    code: 3001
+                    message: 商品已被锁定，请稍后重试
+                    data: null
+                product_sold:
+                  summary: 商品已售出
+                  value:
+                    code: 3001
+                    message: 商品已售出，无法下单
+                    data: null
+                product_off_sale:
+                  summary: 商品已下架
+                  value:
+                    code: 3001
+                    message: 商品已下架，无法下单
+                    data: null
+                own_product:
+                  summary: 购买自己发布的商品
+                  value:
+                    code: 9003
+                    message: 不能购买自己发布的商品
+                    data: null
+                admin_forbidden:
+                  summary: 管理员无交易能力
+                  value:
+                    code: 9003
+                    message: 管理员无交易能力，不能下单
+                    data: null
+        '422':
+          description: 字段校验失败（code 9001；data.fields 字段级错误）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9001
+                message: 参数校验失败
+                data:
+                  fields:
+                    deal_place: 交易地点不得超过 50 字符
+    get:
+      tags: [orders]
+      operationId: listOrders
+      summary: 订单列表（我买到的 / 我卖出的）
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。当前用户作为买家或卖家的订单分页列表，按
+        `created_at` 倒序；只看自己为买家 / 卖家的订单，本校天然满足
+        （订单冗余 `school_id` 且买卖双方必同校）。
+      parameters:
+        - name: role
+          in: query
+          required: false
+          description: 视角筛选：bought 我买到的（缺省）/ sold 我卖出的。
+          schema:
+            type: string
+            enum: [bought, sold]
+            default: bought
+        - name: status
+          in: query
+          required: false
+          description: 订单状态筛选（OrderStatus 单值）。
+          schema:
+            $ref: '#/components/schemas/OrderStatus'
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: 订单分页列表（created_at 倒序）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PaginatedData'
+                          - type: object
+                            properties:
+                              items:
+                                type: array
+                                items:
+                                  $ref: '#/components/schemas/OrderSummary'
+              example:
+                code: 0
+                message: ok
+                data:
+                  items:
+                    - id: 1001
+                      order_no: ORD20261025103000A1B2C3
+                      status: pending_payment
+                      amount: 199.0
+                      product:
+                        id: 101
+                        title: 罗技 K845 机械键盘
+                        price: 199.0
+                        original_price: 399.0
+                        condition: excellent
+                        status: trading
+                        cover:
+                          id: 42
+                          url: /api/images/42
+                        favorite_count: 3
+                        category:
+                          id: 1
+                          name: 数码电子
+                        seller:
+                          id: 2
+                          display_name: 小明-示例大学(东校区)
+                          nickname: 小明
+                          auth_status: approved
+                          role: student
+                        campus:
+                          id: 1
+                          school_id: 1
+                          name: 东校区
+                        created_at: '2026-10-21T10:00:00+08:00'
+                      buyer:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      seller:
+                        id: 2
+                        display_name: 小明-示例大学(东校区)
+                        nickname: 小明
+                        auth_status: approved
+                        role: student
+                      created_at: '2026-10-25T10:30:00+08:00'
+                  page: 1
+                  page_size: 20
+                  total: 1
+                  pages: 1
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 管理员无交易能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9003
+                message: 管理员无交易能力，不能查看订单
+                data: null
+        '422':
+          description: 查询参数无效（code 9001；role / status 取值非法等）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9001
+                message: 参数校验失败
+                data:
+                  fields:
+                    role: role 取值须为 bought 或 sold
+
+  /orders/{id}:
+    get:
+      tags: [orders]
+      operationId: getOrderDetail
+      summary: 订单详情与状态时间线
+      description: |
+        需登录且已通过校园认证（verified，学生）。仅**买卖双方**可见；
+        非买卖双方 / 不存在一律 `404 / 9002`（防探测，不区分两种情况）；
+        管理员无交易能力（`409 / 9003`）。
+
+        - 返回 `OrderDetail`：含 `timeline` 状态时间线、`payment` 支付
+          记录（未发起支付为 null）与 `product` 商品快照。
+        - 快照口径：`product` 为实时关联查询，**不走商品可见性矩阵**
+          ——`sold` 商品在订单语境可见；`deleted` 商品返回
+          `product: null`。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 订单 id。
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: 订单详情（含状态时间线与支付记录）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderDetail'
+              example:
+                code: 0
+                message: ok
+                data:
+                  id: 1001
+                  order_no: ORD20261025103000A1B2C3
+                  status: paid
+                  amount: 199.0
+                  product:
+                    id: 101
+                    title: 罗技 K845 机械键盘
+                    price: 199.0
+                    original_price: 399.0
+                    condition: excellent
+                    status: trading
+                    cover:
+                      id: 42
+                      url: /api/images/42
+                    favorite_count: 3
+                    category:
+                      id: 1
+                      name: 数码电子
+                    seller:
+                      id: 2
+                      display_name: 小明-示例大学(东校区)
+                      nickname: 小明
+                      auth_status: approved
+                      role: student
+                    campus:
+                      id: 1
+                      school_id: 1
+                      name: 东校区
+                    created_at: '2026-10-21T10:00:00+08:00'
+                  buyer:
+                    id: 1
+                    display_name: 小张-示例大学(东校区)
+                    nickname: 小张
+                    auth_status: approved
+                    role: student
+                  seller:
+                    id: 2
+                    display_name: 小明-示例大学(东校区)
+                    nickname: 小明
+                    auth_status: approved
+                    role: student
+                    credit_score: 4.5
+                  deal_place: 东校区图书馆北侧单车棚
+                  buyer_remark: 周末中午方便线下交易
+                  pay_deadline: '2026-10-25T11:00:00+08:00'
+                  timeline:
+                    - from_status: null
+                      to_status: pending_payment
+                      operator:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      note: 创建订单，锁定商品
+                      created_at: '2026-10-25T10:30:00+08:00'
+                    - from_status: pending_payment
+                      to_status: paid
+                      operator:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      note: 模拟支付成功
+                      created_at: '2026-10-25T10:35:12+08:00'
+                  payment:
+                    channel: wechat
+                    status: paid
+                    transaction_no: PAY20261025103512K4M5N6
+                    paid_at: '2026-10-25T10:35:12+08:00'
+                  review: null
+                  created_at: '2026-10-25T10:30:00+08:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 订单不存在或非买卖双方（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 订单不存在
+                data: null
+        '409':
+          description: 管理员无交易能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9003
+                message: 管理员无交易能力，不能查看订单
+                data: null
+
+  /orders/{id}/pay-intent:
+    post:
+      tags: [orders]
+      operationId: createPayIntent
+      summary: 发起模拟支付
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。仅**买家本人**可发起（卖家 / 第三人
+        `404 / 9002`，防探测）。
+
+        - 仅 `pending_payment` 订单可调用（否则 `409 / 9003`）；创建
+          （或复用）`pending` 支付记录并返回二维码内容。
+        - `qr_content` 为**固定文案常量**（AC-11「扫码内容为固定文本」，
+          前后端示例逐字一致），前端以 qrcode.react 渲染为二维码展示，
+          不具备真实支付能力。
+        - 请求体可省略（`channel` 缺省 `wechat`）。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayIntentInput'
+            example:
+              channel: wechat
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 订单 id。
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: 发起成功，返回模拟支付二维码内容与支付截止时间。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PayIntentData'
+              example:
+                code: 0
+                message: ok
+                data:
+                  order_id: 1001
+                  order_no: ORD20261025103000A1B2C3
+                  amount: 199.0
+                  channel: wechat
+                  qr_content: 校园二手交易平台模拟支付：本二维码不具备真实支付能力
+                  pay_deadline: '2026-10-25T11:00:00+08:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 订单不存在或非买家（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 订单不存在
+                data: null
+        '409':
+          description: 订单状态不允许发起支付或管理员无交易能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                invalid_status:
+                  summary: 订单状态不允许发起支付
+                  value:
+                    code: 9003
+                    message: 订单当前状态为已支付，不允许重复发起支付
+                    data: null
+                admin_forbidden:
+                  summary: 管理员无交易能力
+                  value:
+                    code: 9003
+                    message: 管理员无交易能力，不能发起支付
+                    data: null
+        '422':
+          description: 支付渠道取值非法（code 9001）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9001
+                message: 参数校验失败
+                data:
+                  fields:
+                    channel: channel 取值须为 wechat 或 alipay
+
+  /orders/{id}/pay-status:
+    get:
+      tags: [orders]
+      operationId: getPayStatus
+      summary: 查询支付状态（模拟支付恒成功）
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。仅**买家本人**可查询（卖家 / 第三人
+        `404 / 9002`，防探测）。模拟支付：**恒返回支付成功**，本接口
+        不存在「支付失败」结果。
+
+        - **严格前置**：须已通过 `pay-intent` 创建支付记录；未发起支付
+          直接查询 → `409 / 9003`（**不自动补建**支付记录）。
+        - **查询即推进**：订单仍 `pending_payment` 时，本次查询在同一
+          事务内置支付记录 `paid`、订单转 `paid`、写状态流水并失效商品
+          详情缓存；已 `paid` 幂等返回；`cancelled` / `closed` →
+          `409 / 9003`。
+        - 前端轮询节奏：1 秒 × 最多 10 次（AC-11）；返回 `paid` 即停止
+          轮询并展示支付结果。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 订单 id。
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: 支付状态（恒为 paid；首查即推进，复访幂等）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PayStatusData'
+              example:
+                code: 0
+                message: ok
+                data:
+                  order_id: 1001
+                  status: paid
+                  paid_at: '2026-10-25T10:35:12+08:00'
+                  transaction_no: PAY20261025103512K4M5N6
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 订单不存在或非买家（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 订单不存在
+                data: null
+        '409':
+          description: 未发起支付、订单状态不允许或管理员无交易能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                not_initiated:
+                  summary: 未发起支付（无支付记录，不自动补建）
+                  value:
+                    code: 9003
+                    message: 请先发起支付
+                    data: null
+                invalid_status:
+                  summary: 订单已取消或已关闭
+                  value:
+                    code: 9003
+                    message: 订单当前状态不允许查询支付
+                    data: null
+                admin_forbidden:
+                  summary: 管理员无交易能力
+                  value:
+                    code: 9003
+                    message: 管理员无交易能力，不能查询支付
+                    data: null
+
+  /orders/{id}/complete:
+    post:
+      tags: [orders]
+      operationId: completeOrder
+      summary: 确认交易完成
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。仅**买家本人**可确认（卖家 / 第三人
+        `404 / 9002`，防探测）。
+
+        - 仅 `paid` 订单可调用（否则 `409 / 9003`）；同一事务内订单转
+          `completed`、商品转 `sold`（`sold_at` 落库）并写状态流水；
+          commit 后失效商品详情缓存并 emit `product.status_changed`
+          （购买画像已在支付成功时点触发）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 订单 id。
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: 确认成功，返回订单详情（status = completed，商品已售）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderDetail'
+              example:
+                code: 0
+                message: ok
+                data:
+                  id: 1001
+                  order_no: ORD20261025103000A1B2C3
+                  status: completed
+                  amount: 199.0
+                  product:
+                    id: 101
+                    title: 罗技 K845 机械键盘
+                    price: 199.0
+                    original_price: 399.0
+                    condition: excellent
+                    status: sold
+                    cover:
+                      id: 42
+                      url: /api/images/42
+                    favorite_count: 3
+                    category:
+                      id: 1
+                      name: 数码电子
+                    seller:
+                      id: 2
+                      display_name: 小明-示例大学(东校区)
+                      nickname: 小明
+                      auth_status: approved
+                      role: student
+                    campus:
+                      id: 1
+                      school_id: 1
+                      name: 东校区
+                    created_at: '2026-10-21T10:00:00+08:00'
+                  buyer:
+                    id: 1
+                    display_name: 小张-示例大学(东校区)
+                    nickname: 小张
+                    auth_status: approved
+                    role: student
+                  seller:
+                    id: 2
+                    display_name: 小明-示例大学(东校区)
+                    nickname: 小明
+                    auth_status: approved
+                    role: student
+                    credit_score: 4.5
+                  deal_place: 东校区图书馆北侧单车棚
+                  buyer_remark: 周末中午方便线下交易
+                  pay_deadline: '2026-10-25T11:00:00+08:00'
+                  timeline:
+                    - from_status: null
+                      to_status: pending_payment
+                      operator:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      note: 创建订单，锁定商品
+                      created_at: '2026-10-25T10:30:00+08:00'
+                    - from_status: pending_payment
+                      to_status: paid
+                      operator:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      note: 模拟支付成功
+                      created_at: '2026-10-25T10:35:12+08:00'
+                    - from_status: paid
+                      to_status: completed
+                      operator:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      note: 买家确认交易完成
+                      created_at: '2026-10-25T12:00:00+08:00'
+                  payment:
+                    channel: wechat
+                    status: paid
+                    transaction_no: PAY20261025103512K4M5N6
+                    paid_at: '2026-10-25T10:35:12+08:00'
+                  review: null
+                  created_at: '2026-10-25T10:30:00+08:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 订单不存在或非买家（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 订单不存在
+                data: null
+        '409':
+          description: 订单状态不允许确认完成或管理员无交易能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                invalid_status:
+                  summary: 订单状态不允许确认完成
+                  value:
+                    code: 9003
+                    message: 订单当前状态为待支付，确认完成前须先完成支付
+                    data: null
+                admin_forbidden:
+                  summary: 管理员无交易能力
+                  value:
+                    code: 9003
+                    message: 管理员无交易能力，不能确认完成
+                    data: null
+
+  /orders/{id}/cancel:
+    post:
+      tags: [orders]
+      operationId: cancelOrder
+      summary: 取消订单（按状态分叉）
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。仅**买家本人**可取消（卖家 / 第三人
+        `404 / 9002`，防探测）。
+
+        - `pending_payment` → 直接取消：订单转 `cancelled`、商品回
+          `on_sale`。
+        - `paid` → 协商取消：订单转 `cancelled`、**支付记录置
+          `refunded`**、商品回 `on_sale`（购买画像不回滚，已知取舍）。
+        - 其余状态（`completed` / `cancelled` / `closed`）→
+          `409 / 9003`。
+        - 商品回滚、状态流水、缓存失效同一事务；commit 后 emit
+          `product.status_changed`（向量 metadata 同步回 `on_sale`，
+          复用 b2 订阅方）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 订单 id。
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: 取消成功，返回订单详情（商品已回架；已支付协商取消时支付记录置 refunded）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/OrderDetail'
+              example:
+                code: 0
+                message: ok
+                data:
+                  id: 1001
+                  order_no: ORD20261025103000A1B2C3
+                  status: cancelled
+                  amount: 199.0
+                  product:
+                    id: 101
+                    title: 罗技 K845 机械键盘
+                    price: 199.0
+                    original_price: 399.0
+                    condition: excellent
+                    status: on_sale
+                    cover:
+                      id: 42
+                      url: /api/images/42
+                    favorite_count: 3
+                    category:
+                      id: 1
+                      name: 数码电子
+                    seller:
+                      id: 2
+                      display_name: 小明-示例大学(东校区)
+                      nickname: 小明
+                      auth_status: approved
+                      role: student
+                    campus:
+                      id: 1
+                      school_id: 1
+                      name: 东校区
+                    created_at: '2026-10-21T10:00:00+08:00'
+                  buyer:
+                    id: 1
+                    display_name: 小张-示例大学(东校区)
+                    nickname: 小张
+                    auth_status: approved
+                    role: student
+                  seller:
+                    id: 2
+                    display_name: 小明-示例大学(东校区)
+                    nickname: 小明
+                    auth_status: approved
+                    role: student
+                    credit_score: 4.5
+                  deal_place: 东校区图书馆北侧单车棚
+                  buyer_remark: 周末中午方便线下交易
+                  pay_deadline: '2026-10-25T11:00:00+08:00'
+                  timeline:
+                    - from_status: null
+                      to_status: pending_payment
+                      operator:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      note: 创建订单，锁定商品
+                      created_at: '2026-10-25T10:30:00+08:00'
+                    - from_status: pending_payment
+                      to_status: paid
+                      operator:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      note: 模拟支付成功
+                      created_at: '2026-10-25T10:35:12+08:00'
+                    - from_status: paid
+                      to_status: cancelled
+                      operator:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      note: 协商取消，支付退款，商品重新上架
+                      created_at: '2026-10-25T11:30:00+08:00'
+                  payment:
+                    channel: wechat
+                    status: refunded
+                    transaction_no: PAY20261025103512K4M5N6
+                    paid_at: '2026-10-25T10:35:12+08:00'
+                  review: null
+                  created_at: '2026-10-25T10:30:00+08:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 订单不存在或非买家（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 订单不存在
+                data: null
+        '409':
+          description: 订单状态不允许取消或管理员无交易能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                invalid_status:
+                  summary: 订单状态不允许取消
+                  value:
+                    code: 9003
+                    message: 订单已完成，无法取消
+                    data: null
+                admin_forbidden:
+                  summary: 管理员无交易能力
+                  value:
+                    code: 9003
+                    message: 管理员无交易能力，不能取消订单
+                    data: null
+
+  /orders/{id}/review:
+    post:
+      tags: [orders]
+      operationId: reviewOrder
+      summary: 提交订单评价（买家评卖家）
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。仅**买家本人**可评价（卖家 / 第三人
+        `404 / 9002`，防探测）。
+
+        - 仅 `completed` 订单可评（否则 `409 / 9003`）；一单一评不可
+          修改（`uk_order` 兜底，重复 → `409 / 9003`）；完成后 30 天内
+          可评（`REVIEW_WINDOW_DAYS`，联调可调；超窗 → `409 / 4001`）。
+        - 写评价、**重算卖家信誉分**（全部评价 `AVG(rating)` 两位小数
+          回写 `users.credit_score`）、重写 Redis 评价库
+          `review:user:{seller_id}:stats` 并失效该用户评价列表缓存，
+          同一事务。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewCreateInput'
+            example:
+              rating: 5
+              content: 键盘成色与描述一致，卖家很爽快，线下交接顺利。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 订单 id。
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: 评价成功，返回评价条目（卖家信誉分已同步重算）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ReviewItem'
+              example:
+                code: 0
+                message: ok
+                data:
+                  id: 9
+                  order_id: 1001
+                  product_id: 101
+                  product_title: 罗技 K845 机械键盘
+                  rating: 5
+                  content: 键盘成色与描述一致，卖家很爽快，线下交接顺利。
+                  reviewer:
+                    id: 1
+                    display_name: 小张-示例大学(东校区)
+                    nickname: 小张
+                    auth_status: approved
+                    role: student
+                  created_at: '2026-10-25T12:10:00+08:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 订单不存在或非买家（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 订单不存在
+                data: null
+        '409':
+          description: 评价期已过（code 4001）、重复评价 / 状态不允许 / 管理员无交易能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                window_expired:
+                  summary: 评价期已过
+                  value:
+                    code: 4001
+                    message: 评价期已过
+                    data: null
+                duplicate:
+                  summary: 重复评价（一单一评）
+                  value:
+                    code: 9003
+                    message: 该订单已评价过
+                    data: null
+                invalid_status:
+                  summary: 订单状态不允许评价
+                  value:
+                    code: 9003
+                    message: 订单完成后才能评价
+                    data: null
+                admin_forbidden:
+                  summary: 管理员无交易能力
+                  value:
+                    code: 9003
+                    message: 管理员无交易能力，不能评价
+                    data: null
+        '422':
+          description: 字段校验失败（code 9001；rating 越界 / content 超长）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9001
+                message: 参数校验失败
+                data:
+                  fields:
+                    rating: 评分须为 1–5 的整数
+
+  /users/{id}:
+    get:
+      tags: [users]
+      operationId: getUserProfile
+      summary: 同校用户主页
+      description: |
+        需登录且已通过校园认证（verified；学生或管理员均可查看）。返回
+        目标用户的主页资料（`UserPublicProfile`，他人可见形态，与本人
+        完整资料 `UserProfile` 相区分）：展示名、昵称、头像、信誉分、
+        评价统计与在售商品数，不含用户名 / 学号 / 邮箱等私密字段。
+
+        - 可见性：目标用户与查看者同校；管理员跨校可见；本人查看自己
+          允许；非本校 / 不存在一律 `404 / 9002`（防探测，不区分两种
+          情况）。
+        - `credit_score` 无评价时为 null（前端展示「暂无」）；
+          `on_sale_count` 为该用户 `on_sale` 商品数。
+        - 路由登记：`/api/users/me` 先注册，本路由以 int converter
+          匹配 id（不吞 `me`）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 用户 id。
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: 用户主页资料。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/UserPublicProfile'
+              example:
+                code: 0
+                message: ok
+                data:
+                  id: 2
+                  display_name: 小明-示例大学(东校区)
+                  nickname: 小明
+                  avatar: null
+                  credit_score: 4.5
+                  review_stats:
+                    count: 2
+                    average: 4.5
+                    distribution:
+                      '1': 0
+                      '2': 0
+                      '3': 0
+                      '4': 1
+                      '5': 1
+                  on_sale_count: 5
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 用户不存在或非本校（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 用户不存在
+                data: null
+
+  /users/{id}/reviews:
+    get:
+      tags: [users]
+      operationId: listUserReviews
+      summary: 收到的评价（分页）
+      description: |
+        需登录且已通过校园认证（verified；学生或管理员均可查看）。目标
+        用户收到的评价分页列表，按 `created_at` 倒序；可见性同
+        `GET /users/{id}`（非本校 / 不存在一律 `404 / 9002`，防探测）。
+        命中评价列表缓存 `review:user:{id}:page:{n}`（TTL 300s），评价
+        提交时失效。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 用户 id。
+          schema:
+            type: integer
+            format: int64
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: 收到的评价分页列表（created_at 倒序）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PaginatedData'
+                          - type: object
+                            properties:
+                              items:
+                                type: array
+                                items:
+                                  $ref: '#/components/schemas/ReviewItem'
+              example:
+                code: 0
+                message: ok
+                data:
+                  items:
+                    - id: 9
+                      order_id: 1001
+                      product_id: 101
+                      product_title: 罗技 K845 机械键盘
+                      rating: 5
+                      content: 键盘成色与描述一致，卖家很爽快，线下交接顺利。
+                      reviewer:
+                        id: 1
+                        display_name: 小张-示例大学(东校区)
+                        nickname: 小张
+                        auth_status: approved
+                        role: student
+                      created_at: '2026-10-25T12:10:00+08:00'
+                  page: 1
+                  page_size: 20
+                  total: 1
+                  pages: 1
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 用户不存在或非本校（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 用户不存在
+                data: null
 
 # ============================================================
 
@@ -2632,7 +3844,7 @@ components:
           nullable: true
           description: |
             信誉分：该用户收到的全部评价评分的算术平均，两位小数；
-            无评价为 null（批次 3 起有评价后非空），前端展示「暂无」
+            b3 起随评价投产；无评价时为 null（前端展示「暂无」）
             （FR-ORD-09）。
           example: 4.67
         auth_status:
@@ -3030,6 +4242,320 @@ components:
           type: string
           pattern: '^(?=.*[A-Za-z])(?=.*\d).{8,64}$'
           description: 新密码（8–64 位，须同时包含字母与数字）。
+
+    # -- 交易域数据与请求体（批次 3 · v0.4.0 · 字段校验双端同源：后端独立复验，前端表单预检；失败统一 422 / 9001） --
+    PaymentChannel:
+      type: string
+      enum: [wechat, alipay]
+      description: 支付渠道：wechat 微信 / alipay 支付宝（模拟支付仅作渠道选择展示）。
+
+    OrderCreateInput:
+      type: object
+      description: 创建订单请求体（下单即锁商品）。
+      required: [product_id]
+      properties:
+        product_id:
+          type: integer
+          format: int64
+          description: 商品 id；须存在、本校、on_sale 且非本人发布（服务端按校验链复验）。
+        deal_place:
+          type: string
+          maxLength: 50
+          description: 线下面交地点（0–50 字符，自由文本），可空。
+        buyer_remark:
+          type: string
+          maxLength: 200
+          description: 买家备注（0–200 字符），可空。
+
+    OrderSummary:
+      type: object
+      description: |
+        订单概要：订单列表条目与订单详情公共形态；`product` 为订单语境
+        商品快照（实时关联查询，不走商品可见性矩阵，sold 可见）。
+      required: [id, order_no, status, amount, product, buyer, seller, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        order_no:
+          type: string
+          description: 订单号（ORD + yyyyMMddHHMMSS + 6 位随机大写十六进制）。
+          example: ORD20261025103000A1B2C3
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        amount:
+          type: number
+          multipleOf: 0.01
+          description: 订单金额（元）；下单时商品 price 快照，两位小数（落库 DECIMAL(10,2)）。
+          example: 199.0
+        product:
+          allOf:
+            - $ref: '#/components/schemas/ProductSummary'
+          nullable: true
+          description: 商品快照（sold 可见；商品已删除为 null）。
+        buyer:
+          $ref: '#/components/schemas/UserSummary'
+        seller:
+          $ref: '#/components/schemas/UserSummary'
+        created_at:
+          type: string
+          format: date-time
+          description: 下单时间（ISO 8601，+08:00）。
+
+    OrderDetail:
+      type: object
+      description: |
+        订单详情完整形态（继承 OrderSummary 全字段）：订单详情页与下单 /
+        完成 / 取消成功响应共用。
+      allOf:
+        - $ref: '#/components/schemas/OrderSummary'
+        - type: object
+          required: [timeline]
+          properties:
+            deal_place:
+              type: string
+              nullable: true
+              description: 线下面交地点；未填写为 null。
+            buyer_remark:
+              type: string
+              nullable: true
+              description: 买家备注；未填写为 null。
+            pay_deadline:
+              type: string
+              format: date-time
+              nullable: true
+              description: 支付截止时间（下单 + 30 分钟），待支付时展示；超时即可能被定时任务关闭。
+            timeline:
+              type: array
+              items:
+                $ref: '#/components/schemas/OrderStatusLogItem'
+              description: 状态时间线（含下单首条 null → pending_payment 与每次流转）。
+            payment:
+              allOf:
+                - type: object
+                  description: 支付记录概要。
+                  required: [channel, status, transaction_no]
+                  properties:
+                    channel:
+                      $ref: '#/components/schemas/PaymentChannel'
+                    status:
+                      $ref: '#/components/schemas/PaymentStatus'
+                    transaction_no:
+                      type: string
+                      description: 模拟支付流水号。
+                    paid_at:
+                      type: string
+                      format: date-time
+                      nullable: true
+                      description: 支付完成时间；pending 为 null。
+              nullable: true
+              description: 支付记录；未发起支付为 null。
+            review:
+              allOf:
+                - $ref: '#/components/schemas/ReviewItem'
+              nullable: true
+              description: 买家评价；已评价时内嵌，前端据此隐藏评价入口。
+
+    PayIntentInput:
+      type: object
+      description: 发起模拟支付请求体；可省略（channel 缺省 wechat）。
+      properties:
+        channel:
+          allOf:
+            - $ref: '#/components/schemas/PaymentChannel'
+          default: wechat
+          description: 支付渠道，缺省 wechat。
+
+    PayIntentData:
+      type: object
+      description: 发起模拟支付数据体；qr_content 为固定文案，前端渲染为二维码展示。
+      required: [order_id, order_no, amount, channel, qr_content, pay_deadline]
+      properties:
+        order_id:
+          type: integer
+          format: int64
+        order_no:
+          type: string
+          description: 订单号。
+        amount:
+          type: number
+          multipleOf: 0.01
+          description: 应付金额（元，两位小数）。
+        channel:
+          $ref: '#/components/schemas/PaymentChannel'
+        qr_content:
+          type: string
+          description: 固定文案（模拟支付，不具真实支付能力）；前后端示例逐字一致。
+          example: 校园二手交易平台模拟支付：本二维码不具备真实支付能力
+        pay_deadline:
+          type: string
+          format: date-time
+          description: 支付截止时间（ISO 8601，+08:00）。
+
+    PayStatusData:
+      type: object
+      description: |
+        支付状态查询数据体（模拟支付恒成功）：首查即推进置 paid，已
+        paid 幂等返回，不存在「支付失败」结果。
+      required: [order_id, status, paid_at, transaction_no]
+      properties:
+        order_id:
+          type: integer
+          format: int64
+        status:
+          type: string
+          enum: [paid]
+          description: 恒为 paid（模拟支付无失败态）。
+        paid_at:
+          type: string
+          format: date-time
+          description: 支付完成时间（ISO 8601，+08:00）。
+        transaction_no:
+          type: string
+          description: 模拟支付流水号。
+
+    ReviewCreateInput:
+      type: object
+      description: 订单评价请求体（买家评卖家；一单一评，完成后 30 天内可评）。
+      required: [rating]
+      properties:
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+          description: 评分（1–5 星整数）。
+        content:
+          type: string
+          maxLength: 500
+          description: 评价内容（0–500 字符），可空。
+
+    ReviewItem:
+      type: object
+      description: 评价条目（订单详情内嵌与用户主页评价列表共用形态）。
+      required: [id, order_id, rating, reviewer, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        order_id:
+          type: integer
+          format: int64
+          description: 关联订单 id。
+        product_id:
+          type: integer
+          format: int64
+          nullable: true
+          description: 关联商品 id（冗余展示），可空。
+        product_title:
+          type: string
+          nullable: true
+          description: 关联商品标题（冗余展示），可空。
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+          description: 评分（1–5 星）。
+        content:
+          type: string
+          nullable: true
+          description: 评价内容；未填写为 null。
+        reviewer:
+          $ref: '#/components/schemas/UserSummary'
+        created_at:
+          type: string
+          format: date-time
+          description: 评价时间（ISO 8601，+08:00）。
+
+    ReviewStats:
+      type: object
+      description: 评价统计（用户主页；该用户收到的全部评价聚合）。
+      required: [count, average, distribution]
+      properties:
+        count:
+          type: integer
+          minimum: 0
+          description: 收到的评价总数。
+        average:
+          type: number
+          multipleOf: 0.01
+          nullable: true
+          description: 算术平均两位小数；无评价为 null（前端展示「暂无」）。
+        distribution:
+          type: object
+          description: 各星级评价数（键为 1–5 星）。
+          properties:
+            '1':
+              type: integer
+              minimum: 0
+            '2':
+              type: integer
+              minimum: 0
+            '3':
+              type: integer
+              minimum: 0
+            '4':
+              type: integer
+              minimum: 0
+            '5':
+              type: integer
+              minimum: 0
+
+    UserPublicProfile:
+      type: object
+      description: |
+        用户主页资料（他人可见形态，与本人完整资料 UserProfile 相区分）：
+        仅含展示名、昵称、头像、信誉分、评价统计与在售商品数，不含
+        用户名 / 学号 / 邮箱等私密字段。
+      required: [id, display_name, nickname, credit_score, review_stats, on_sale_count]
+      properties:
+        id:
+          type: integer
+          format: int64
+        display_name:
+          type: string
+          description: 展示名，规则同 UserSummary（FR-USR-10）。
+          example: 小明-示例大学(东校区)
+        nickname:
+          type: string
+          example: 小明
+        avatar:
+          allOf:
+            - $ref: '#/components/schemas/ImageRef'
+          nullable: true
+        credit_score:
+          type: number
+          multipleOf: 0.01
+          nullable: true
+          description: 信誉分；无评价时为 null（前端展示「暂无」）。
+          example: 4.5
+        review_stats:
+          $ref: '#/components/schemas/ReviewStats'
+        on_sale_count:
+          type: integer
+          minimum: 0
+          description: 该用户在售（on_sale）商品数（命中 idx_seller_status）。
+
+    OrderStatusLogItem:
+      type: object
+      description: 订单状态流水条目（详情时间线；每次流转写入一条）。
+      required: [from_status, to_status, operator, note, created_at]
+      properties:
+        from_status:
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+          nullable: true
+          description: 流转前状态；下单首条为 null。
+        to_status:
+          $ref: '#/components/schemas/OrderStatus'
+        operator:
+          $ref: '#/components/schemas/UserSummary'
+        note:
+          type: string
+          description: 流转备注（如「创建订单，锁定商品」「支付超时自动关闭」）。
+        created_at:
+          type: string
+          format: date-time
+          description: 流转时间（ISO 8601，+08:00）。
 
     # -- 业务枚举（值域由需求分析状态机定死，双端不得私改） --
     Role:
