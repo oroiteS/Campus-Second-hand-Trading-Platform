@@ -13,6 +13,7 @@ import {
   OrderDetailPage,
   OrderListPage,
   OrderPayPage,
+  OrderReviewPage,
   ProductDetailPage,
   ProductListPage,
   MyFavoritesPage,
@@ -55,6 +56,7 @@ export const router = createBrowserRouter([
           // 交易域（b3）：管理员无交易能力，与发布/我的商品同级守卫
           { path: 'orders/checkout', element: <OrderCheckoutPage /> },
           { path: 'orders/:id/pay', element: <OrderPayPage /> },
+          { path: 'orders/:id/review', element: <OrderReviewPage /> },
           { path: 'orders/:id', element: <OrderDetailPage /> },
           { path: 'orders', element: <OrderListPage /> },
         ],
