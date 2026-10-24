@@ -227,12 +227,17 @@ export function validateSearchQ(value: string): string | null {
   return null
 }
 
-/** 列表关键词（可空）：0–100 字符，LIKE 标题匹配（契约 GET /api/products keyword） */
+/**
+ * 列表关键词（可空）：0–100 字符，LIKE 标题匹配（契约 GET /api/products keyword）。
+ * 口径与 validateSearchQ 同源（遗留 #2）：trim 后判长——纯空格视为未填写（放行），
+ * 尾随空格不误拦（如 101 字符含尾随空格 → trim 后 ≤100 应通过）。
+ */
 export function validateKeywordOptional(value: string): string | null {
-  if (value.trim() === '') {
+  const trimmed = value.trim()
+  if (trimmed === '') {
     return null
   }
-  if (value.length > 100) {
+  if (trimmed.length > 100) {
     return '关键词长度不得超过 100 个字符'
   }
   return null

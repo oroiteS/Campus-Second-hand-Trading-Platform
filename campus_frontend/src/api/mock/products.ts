@@ -557,8 +557,9 @@ function validateFilterParams(
     fields.price_min = '价格下界不得大于价格上界'
   }
   if (query.keyword != null) {
-    // 遗留 #2 口径对齐：与 utils/validateKeywordOptional 同源（trim 后判长，
-    // 纯空格/尾随空格不误拦；如 101 字符含尾随空格 → trim 后 ≤100 应通过）
+    // 遗留 #2 口径对齐（mock 复验与 utils 同源）：复验用例——
+    // ① '  '（纯空格）→ 通过（视为未填写）；② 101 字符含尾随空格 → trim 后 ≤100 应通过；
+    // ③ 101 字符无空格 → 9001「关键词长度不得超过 100 个字符」。
     const keywordError = validateKeywordOptional(query.keyword)
     if (keywordError) {
       fields.keyword = keywordError
