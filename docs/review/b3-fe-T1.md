@@ -324,3 +324,45 @@ _审查 agent：zai-coding-cn/glm-5.3 · 被审 HEAD 6763b6cc（新增 f264d018/
 - **FE-S2 走查结论成立**：「无 320px 溢出实据、不改码」经独立核算维持（qr 链中间值系对 space-5 的取值误读，按真实令牌核算结论不变且更保守）；R1 S-2「无增强断点」风格项随用户取舍关闭。
 - **R1 建议 6 项去向核验**：S-1/S-5/S-6 已修复并覆盖审查、S-2 走查不改码、S-3/S-4 用户未采纳且确认未夹带实现——全部销账口径与 G1 取舍一致。
 - 建议项 R3-1 不构成合入障碍，可随 b4/b5 或收尾批次消化。**b3fe T1 审查循环（R1→R2→R3）至此闭环，可进入后续批次闸门。**
+
+---
+
+# b3fe · 前端交易界面 · T1 复审（R4 · 聚焦）——R3-1 修复覆盖
+
+_复审 agent：zai-coding-cn/glm-5.3 · 被审 HEAD 3b7bfa63 · 聚焦理由：单行防御性 CSS 无行为语义，R3 刚完成全量重跑_
+
+## 一、动态验证记录
+
+| 验证项 | 结果 | 明细 |
+|---|---|---|
+| git 范围核验 | ✅ | `6763b6cc..HEAD` 恰 1 提交 `3b7bfa63`，diff 恰 2 文件：`order.css +5`、`UserProfilePage.tsx +1/−1`；`git status --porcelain` 空，工作区干净；不触碰 docs/api/、types.ts、其他页面/组件 |
+| `pnpm lint` | ✅ | oxlint：0 warnings / 0 errors（81 文件、116 规则，16ms） |
+| `pnpm build` | ✅ | `tsc -b && vite build` 零错误，✓ built in 175ms |
+| `pnpm gen:api` ×2 幂等 | ✅ | 两次生成后 `git status --porcelain` 均为空——生成输出与提交版本逐字节一致，types.ts 未被本次修复扰动 |
+
+## 二、修复正确性与回归核验
+
+**1. 类名落点正确 ✅**
+- UserProfilePage.tsx:120：`<div className="user-profile__info">` 恰为 R3-1 指认的信息列——包裹 `__name`（display_name）/`__sub`（昵称）/`__credit`（信誉分）三行，位于 `.user-profile__head` 内、avatar 之后的第二个 flex 子项。
+
+**2. min-width:0 真正参与 flex 收缩 ✅**
+- order.css:326-330：`.user-profile__head` 确为 `display: flex; gap; align-items: center`；
+- order.css:337-338：avatar 为 `flex: 0 0 auto`（不收缩），故空间不足时收缩责任完全落在信息列；flex 子项默认 `min-width: auto`（取 min-content），而 `__name` 的 `overflow-wrap: break-word`（:361）对不可断行的纯西文长词不降低 min-content——新增 `min-width: 0`（:333-335）恰好解除该下限，使信息列可被压缩、`break-word` 在压缩后生效。机理完整，修复对症。
+
+**3. 与 b2 先例同构 ✅**
+- product.css:145-150：`.product-detail__seller-info { display:flex; flex-direction:column; gap; min-width:0 }`——同为「flex 行内信息列 + min-width:0」防御模式，本次仅因该 div 无既有规则而走独立类名块 + 补 className，语义等价；仓内 UserLayout.css:71、ProductCard.css:28 等亦为此成熟先例。
+
+**4. 无视觉回归 ✅**
+- 新增规则唯一声明为 `min-width: 0`，不含尺寸/间距/颜色/排版属性；正常中文昵称路径下（宽度充裕）flex 项目不会被压缩至 min-content 以下，渲染结果零变化，仅窄视口/超长西文词场景下收缩行为被解锁。注释亦准确说明了动机与先例出处。
+
+**5. 类名冲突排查 ✅**
+- 全仓 grep：`.user-profile__info` 仅 2 处——order.css:333（本次定义）+ UserProfilePage.tsx:120（本次使用），无既有定义冲突；`user-profile__head` 仅 UserProfilePage.tsx:106 一处使用（`__heading` 为独立类，无串扰）。
+
+## 三、结论（阻断 0 / 建议 0；R3-1 关闭）
+
+- ❌ 阻断：无
+- ⚠️ 建议：无
+- ✅ 通过：修复正确性（类名落点、flex 收缩机理、b2 同构）、无视觉回归、lint/build/gen:api×2 幂等、范围核验，全部通过
+- ➖ 不涉及：23 项全量重跑（聚焦理由成立：增量为一行级防御性 CSS，无行为语义，且 R3 已在基线 6763b6cc 完成全量）
+
+**R3-1 已修复关闭**：`.user-profile__info { min-width: 0 }`（order.css:333-335）+ 信息列裸 div 补 className（UserProfilePage.tsx:120）精准消除指认缺陷，验证全绿，本轮无新增发现，建议级遗留清零。T1 可进入收官归档。
