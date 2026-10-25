@@ -9,6 +9,7 @@ from src.routes import (
     certification,
     favorites,
     images,
+    orders,
     products,
     recommendations,
     schools,
@@ -35,6 +36,8 @@ def register_routes(app: Flask) -> None:
     # b2be2: search.py / recommendations.py 注册位于其后
     app.register_blueprint(search.bp, url_prefix="/api/products")
     app.register_blueprint(recommendations.bp, url_prefix="/api/recommendations")
+    # b3 交易域（订单 8 接口）
+    app.register_blueprint(orders.bp, url_prefix="/api/orders")
     # Swagger UI 蓝图自带 url_prefix=/api/docs（静态资源路由挂在其下）
     app.register_blueprint(create_swagger_ui_blueprint())
     # flask-swagger-ui 首页路由注册为 /api/docs/（尾斜杠）；契约路径是

@@ -1,4 +1,4 @@
-"""events_subscribers 测试：6 事件 → 服务函数路由正确；register_all 幂等。"""
+"""events_subscribers 测试：7 事件（b3 增 ORDER_PAID）→ 服务函数路由正确；register_all 幂等。"""
 
 import time
 
@@ -220,6 +220,7 @@ class TestCreateAppWiring:
                 events.PRODUCT_STATUS_CHANGED,
                 events.PRODUCT_VIEWED,
                 events.FAVORITE_CHANGED,
+                events.ORDER_PAID,
             }
             assert fake_mongo["user_profiles"].indexes
             assert fake_mongo["product_vectors"].indexes

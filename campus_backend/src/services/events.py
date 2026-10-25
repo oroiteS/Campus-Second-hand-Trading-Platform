@@ -4,14 +4,16 @@
 捕获并 error 日志，绝不影响主流程（事务已完成）。b2be 自身不订阅任何事件
 （向量/画像/行为订阅者属 b2be2，未订阅时 emit 安全 no-op）。
 
-事件名常量与载荷（b2be 在下述时点 emit）::
+事件名常量与载荷（b2be 在下述时点 emit；b3be 增 ORDER_PAID）::
 
     PRODUCT_PUBLISHED      (product)                    发布 commit 后
     PRODUCT_UPDATED        (product, changed: set[str]) 编辑 commit 后
     PRODUCT_DELETED        (product_id: int)            删除 commit 后
-    PRODUCT_STATUS_CHANGED (product, old_status: str)   上下架 commit 后
+    PRODUCT_STATUS_CHANGED (product, old_status: str)   上下架/订单流转 commit 后
     PRODUCT_VIEWED         (user_id: int, product)      详情 200 组装前
     FAVORITE_CHANGED       (user_id: int, product, favorited: bool)
+    ORDER_PAID             (order, product)             支付成功（pay-status 推进）commit 后；
+                                                        决策点 12：画像在支付时点触发
 
 ``changed`` 为本次编辑实际变化的字段名集合（比对请求与原值）；
 ``image_ids`` 变化不进该集合——向量订阅方不关心图片。
@@ -29,6 +31,8 @@ PRODUCT_DELETED = "product.deleted"
 PRODUCT_STATUS_CHANGED = "product.status_changed"
 PRODUCT_VIEWED = "product.viewed"
 FAVORITE_CHANGED = "favorite.changed"
+# b3be：购买画像触发事件（pay-status 推进 commit 后 emit）
+ORDER_PAID = "order.paid"
 
 _HANDLERS: dict[str, list[Callable]] = {}
 
