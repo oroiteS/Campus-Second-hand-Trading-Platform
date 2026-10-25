@@ -199,6 +199,10 @@ function ProductDetail({ productId }: { productId: number }) {
   // 本人商品不渲染收藏按钮（后端 9003 拒收自家商品，UI 层直接隐藏入口）
   const showFavorite =
     currentUser != null && currentUser.role !== 'admin' && !isOwner
+  // 立即购买（b3）：仅 on_sale 且非本人商品可见（本人隐藏、trading/sold/off_sale 不渲染、
+  // 管理员无交易能力不渲染）；下单确认页对 3001/9003 另有错误态兜底
+  const showBuy =
+    currentUser != null && currentUser.role !== 'admin' && !isOwner && detail?.status === 'on_sale'
 
   return (
     <div className="page-container">
@@ -272,23 +276,33 @@ function ProductDetail({ productId }: { productId: number }) {
                 </div>
               </dl>
 
-              {showFavorite && (
+              {(showBuy || showFavorite) && detail && (
                 <div className="product-detail__actions">
-                  <Button
-                    type={detail.is_favorited ? 'default' : 'primary'}
-                    onClick={handleToggleFavorite}
-                    loading={favoriteBusy}
-                    aria-busy={favoriteBusy}
-                    aria-pressed={detail.is_favorited}
-                    disabled={detail.status !== 'on_sale'}
-                    title={
-                      detail.status !== 'on_sale'
-                        ? `商品当前状态为${PRODUCT_STATUS_TEXT[detail.status]}，仅上架商品可收藏`
-                        : undefined
-                    }
-                  >
-                    {detail.is_favorited ? '取消收藏' : '收藏'}
-                  </Button>
+                  {showBuy && (
+                    <Button
+                      type="primary"
+                      onClick={() => navigate(`/orders/checkout?productId=${detail.id}`)}
+                    >
+                      立即购买
+                    </Button>
+                  )}
+                  {showFavorite && (
+                    <Button
+                      type={detail.is_favorited ? 'default' : 'primary'}
+                      onClick={handleToggleFavorite}
+                      loading={favoriteBusy}
+                      aria-busy={favoriteBusy}
+                      aria-pressed={detail.is_favorited}
+                      disabled={detail.status !== 'on_sale'}
+                      title={
+                        detail.status !== 'on_sale'
+                          ? `商品当前状态为${PRODUCT_STATUS_TEXT[detail.status]}，仅上架商品可收藏`
+                          : undefined
+                      }
+                    >
+                      {detail.is_favorited ? '取消收藏' : '收藏'}
+                    </Button>
+                  )}
                   {favoriteNotice && (
                     <p className="form-field__error" role="alert">
                       {favoriteNotice}
@@ -322,7 +336,11 @@ function ProductDetail({ productId }: { productId: number }) {
               )}
 
               {detail.seller && (
-                <div className="product-detail__seller">
+                <Link
+                  to={`/users/${detail.seller.id}`}
+                  className="product-detail__seller product-detail__seller--link"
+                  aria-label={`查看卖家 ${detail.seller.display_name} 的主页`}
+                >
                   {detail.seller.avatar ? (
                     <img
                       className="product-detail__seller-avatar"
@@ -344,8 +362,9 @@ function ProductDetail({ productId }: { productId: number }) {
                         ? '暂无'
                         : detail.seller.credit_score.toFixed(2)}
                     </p>
+                    <p className="product-detail__seller-sub">查看主页 →</p>
                   </div>
-                </div>
+                </Link>
               )}
             </div>
 

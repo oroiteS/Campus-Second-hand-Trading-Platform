@@ -1,5 +1,13 @@
 import dayjs from 'dayjs'
-import type { ProfileUpdateInput, UserProfile, UserSummary } from '../../types'
+import type {
+  Paginated,
+  ProfileUpdateInput,
+  ReviewItem,
+  ReviewStats,
+  UserPublicProfile,
+  UserProfile,
+  UserSummary,
+} from '../../types'
 import { useAuthStore } from '../../stores/authStore'
 import { delay } from '../../utils/delay'
 import {
@@ -10,6 +18,7 @@ import {
   validateUploadFile,
 } from '../../utils/validators'
 import { ApiError, handleCertificationRequired, handleTokenInvalid } from '../http'
+import { paginate } from './paginate'
 import { readFileAsDataUrl, svgDataUrl } from './imageData'
 
 /**
@@ -104,7 +113,7 @@ export function toUserSummary(profile: UserProfile): UserSummary {
     display_name: profile.display_name,
     nickname: profile.nickname,
     ...(profile.avatar ? { avatar: { ...profile.avatar } } : {}),
-    credit_score: profile.credit_score ?? null,
+    credit_score: creditScoreOf(profile),
     auth_status: profile.auth_status,
     role: profile.role,
   }
@@ -233,4 +242,210 @@ export function requireMockAccount(userId: number): MockAccount {
     sessionMissing()
   }
   return account
+}
+
+// ============================================================
+// ---- 用户主页（b3 · 契约 0.4.0：UserPublicProfile / ReviewItem / ReviewStats） ----
+// ============================================================
+
+/**
+ * 静态卖家池（approved 学生，UserProfile 同构；商品池卖家与用户主页共用同一份，
+ * 避免「商品详情卖家卡」与「用户主页」两处数据漂移）：
+ * - 3001 小红 / 3003 小丽：无评价 → credit_score null（主页「暂无」演示）；
+ * - 3002 小刚：2 条评价（4+5 星）→ 4.50（主页「有值」演示）；
+ * - 3004 小强：1 条 5 星评价 → 5.00（与评价种子一致，供订单已评态演示）。
+ * 头像与商品图同口径省略（null → 页面首字占位），零外网依赖。
+ */
+export const MOCK_SELLERS: Record<number, UserProfile> = {
+  3001: {
+    id: 3001, username: 'seller01', student_no: '2024010201', email: 'xiaohong@example.edu.cn',
+    nickname: '小红', display_name: '小红-示例大学(东校区)', phone: null, avatar: null,
+    school: { id: 1, name: '示例大学', multi_campus: true },
+    campus: { id: 1, school_id: 1, name: '东校区' },
+    role: 'student', auth_status: 'approved', status: 'active', credit_score: null,
+    created_at: '2026-09-02T09:00:00+08:00',
+  },
+  3002: {
+    id: 3002, username: 'seller02', student_no: '2024010202', email: 'xiaogang@example.edu.cn',
+    nickname: '小刚', display_name: '小刚-示例大学(西校区)', phone: null, avatar: null,
+    school: { id: 1, name: '示例大学', multi_campus: true },
+    campus: { id: 2, school_id: 1, name: '西校区' },
+    role: 'student', auth_status: 'approved', status: 'active', credit_score: 4.5,
+    created_at: '2026-09-02T09:10:00+08:00',
+  },
+  3003: {
+    id: 3003, username: 'seller03', student_no: '2024010203', email: 'xiaoli@example.edu.cn',
+    nickname: '小丽', display_name: '小丽-示例大学(东校区)', phone: null, avatar: null,
+    school: { id: 1, name: '示例大学', multi_campus: true },
+    campus: { id: 1, school_id: 1, name: '东校区' },
+    role: 'student', auth_status: 'approved', status: 'active', credit_score: null,
+    created_at: '2026-09-02T09:20:00+08:00',
+  },
+  3004: {
+    id: 3004, username: 'seller04', student_no: '2024010204', email: 'xiaoqiang@example.edu.cn',
+    nickname: '小强', display_name: '小强-示例大学(西校区)', phone: null, avatar: null,
+    school: { id: 1, name: '示例大学', multi_campus: true },
+    campus: { id: 2, school_id: 1, name: '西校区' },
+    role: 'student', auth_status: 'approved', status: 'active', credit_score: 5.0,
+    created_at: '2026-09-02T09:30:00+08:00',
+  },
+}
+
+/**
+ * 评价存储：被评人 id → ReviewItem[]（mock/orders 写入，主页 / 评价列表读取）。
+ * 放在最底层的 users mock（被 orders mock 单向依赖），避免 users↔orders 循环引用。
+ */
+export const reviewsByUser = new Map<number, ReviewItem[]>()
+
+/** 评价种子：3002 两条（4/5 星 → 4.50）、3004 一条（5 星 → 5.00），与 MOCK_SELLERS 静态信誉分一致 */
+export function seedPublicReviews(): void {
+  const reviewerOf3001 = toUserSummary(MOCK_SELLERS[3001])
+  const reviewerOf1002: UserSummary = {
+    // 演示账号 student02（小明，mock/auth INITIAL_ACCOUNTS 同源数据；users mock 模块加载早于 auth，此处静态对齐）
+    id: 1002,
+    display_name: '小明-示例大学(东校区)',
+    nickname: '小明',
+    auth_status: 'approved',
+    role: 'student',
+  }
+  reviewsByUser.set(3002, [
+    {
+      id: 7,
+      order_id: 2001,
+      product_id: null,
+      product_title: '斯伯丁 7 号 PU 篮球',
+      rating: 4,
+      content: '篮球气密性不错，卖家回复及时，线下交接顺利。',
+      reviewer: reviewerOf3001,
+      created_at: '2026-10-12T14:30:00+08:00',
+    },
+    {
+      id: 8,
+      order_id: 2002,
+      product_id: null,
+      product_title: '捷安特 ATX 660 山地车',
+      rating: 5,
+      content: '车况与描述一致，变速顺畅，好评！',
+      reviewer: reviewerOf1002,
+      created_at: '2026-10-05T19:05:00+08:00',
+    },
+  ])
+  reviewsByUser.set(3004, [
+    {
+      id: 9,
+      order_id: 2003,
+      product_id: null,
+      product_title: '优衣库摇粒绒外套 M 码',
+      rating: 5,
+      content: '成色很新，卖家爽快，推荐！',
+      reviewer: reviewerOf1002,
+      created_at: '2026-09-28T12:40:00+08:00',
+    },
+  ])
+}
+
+seedPublicReviews()
+
+/** 全部评价 AVG(rating) 两位小数（FR-ORD-09 重算口径）；无评价为 null（前端展示「暂无」） */
+export function creditScoreOf(profile: UserProfile): number | null {
+  const reviews = reviewsByUser.get(profile.id)
+  if (reviews && reviews.length > 0) {
+    return averageRating(reviews)
+  }
+  return profile.credit_score ?? null
+}
+
+/** 某用户收到的评价（created_at 倒序副本；无评价返回空数组） */
+export function reviewsOfUser(userId: number): ReviewItem[] {
+  return [...(reviewsByUser.get(userId) ?? [])].sort((a, b) =>
+    b.created_at.localeCompare(a.created_at),
+  )
+}
+
+/** 评价统计（契约 ReviewStats：count / average / distribution，键为字符串 "1".."5"） */
+export function reviewStatsOf(userId: number): ReviewStats {
+  const reviews = reviewsByUser.get(userId) ?? []
+  const distribution: ReviewStats['distribution'] = { '1': 0, '2': 0, '3': 0, '4': 0, '5': 0 }
+  for (const review of reviews) {
+    // 生成类型键为数字字面量 1–5（契约 YAML 字符串键 "1".."5" 的等价 TS 形态）
+    const key = review.rating as keyof ReviewStats['distribution']
+    distribution[key] = (distribution[key] ?? 0) + 1
+  }
+  return {
+    count: reviews.length,
+    average: reviews.length > 0 ? averageRating(reviews) : null,
+    distribution,
+  }
+}
+
+/** 全部评价 AVG(rating) 两位小数（FR-ORD-09 全量重算口径） */
+function averageRating(reviews: ReviewItem[]): number {
+  const sum = reviews.reduce((acc, review) => acc + review.rating, 0)
+  return Math.round((sum / reviews.length) * 100) / 100
+}
+
+/** 主页可见账号解析：mock 账号仓库 → 静态卖家池 → null（9002 由调用方抛出） */
+export function lookupProfileForPublic(id: number): UserProfile | null {
+  const account = MOCK_ACCOUNTS.find((item) => item.profile.id === id)
+  if (account) {
+    return account.profile
+  }
+  return MOCK_SELLERS[id] ?? null
+}
+
+// on_sale_count 统计口：商品池在 mock/products（上层），经注册注入避免循环依赖
+let onSaleCountLookup: (sellerId: number) => number = () => 0
+
+export function registerOnSaleCountLookup(fn: (sellerId: number) => number): void {
+  onSaleCountLookup = fn
+}
+
+/** GET /api/users/{id}：同校用户主页（契约 0.4.0 UserPublicProfile） */
+export function mockGetPublicProfile(id: number): Promise<UserPublicProfile> {
+  return delay(350).then(() => {
+    const viewer = requireVerifiedSession()
+    const profile = lookupProfileForPublic(id)
+    if (!profile) {
+      throw new ApiError(9002, '用户不存在', null)
+    }
+    // 可见性：本人查看允许；管理员跨校可见；学生须与目标同校（非本校 → 404/9002 防探测）
+    const sameSchool =
+      viewer.role === 'admin' ||
+      (viewer.school != null && profile.school != null && viewer.school.id === profile.school.id)
+    if (!sameSchool) {
+      throw new ApiError(9002, '用户不存在', null)
+    }
+    return {
+      id: profile.id,
+      display_name: profile.display_name,
+      nickname: profile.nickname,
+      ...(profile.avatar ? { avatar: { ...profile.avatar } } : { avatar: null }),
+      credit_score: creditScoreOf(profile),
+      review_stats: reviewStatsOf(profile.id),
+      on_sale_count: onSaleCountLookup(profile.id),
+    }
+  })
+}
+
+/** GET /api/users/{id}/reviews：收到的评价（created_at 倒序分页；可见性同主页） */
+export function mockListUserReviews(id: number, page = 1, pageSize = 20): Promise<Paginated<ReviewItem>> {
+  return delay(300).then(() => {
+    const viewer = requireVerifiedSession()
+    const profile = lookupProfileForPublic(id)
+    if (!profile) {
+      throw new ApiError(9002, '用户不存在', null)
+    }
+    const sameSchool =
+      viewer.role === 'admin' ||
+      (viewer.school != null && profile.school != null && viewer.school.id === profile.school.id)
+    if (!sameSchool) {
+      throw new ApiError(9002, '用户不存在', null)
+    }
+    return paginateReviews(reviewsOfUser(id), page, pageSize)
+  })
+}
+
+/** 评价列表分页切片：复用 mock/paginate.ts 单文件唯一实现（遗留 #5 口径） */
+function paginateReviews(items: ReviewItem[], page: number, pageSize: number): Paginated<ReviewItem> {
+  return paginate(items, page, pageSize)
 }

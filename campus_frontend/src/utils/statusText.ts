@@ -1,6 +1,9 @@
 import type {
   AuthStatus,
   EmbeddingHealth,
+  OrderStatus,
+  PaymentChannel,
+  PaymentStatus,
   ProductCondition,
   ProductStatus,
   Role,
@@ -42,4 +45,28 @@ export const PRODUCT_STATUS_TEXT: Record<ProductStatus, string> = {
   sold: '已售',
   off_sale: '已下架',
   deleted: '已删除',
+}
+
+// ---- 交易域（b3 · 契约 0.4.0；中文仅展示映射，不得改写枚举值） ----
+
+/** 订单状态（契约 OrderStatus description 中文文案；页面一律引用本映射，不得散落硬编码） */
+export const ORDER_STATUS_TEXT: Record<OrderStatus, string> = {
+  pending_payment: '待支付',
+  paid: '已支付',
+  completed: '已完成',
+  cancelled: '已取消',
+  closed: '已关闭',
+}
+
+/** 支付渠道（契约 PaymentChannel） */
+export const PAYMENT_CHANNEL_TEXT: Record<PaymentChannel, string> = {
+  wechat: '微信支付',
+  alipay: '支付宝',
+}
+
+/** 支付记录状态（契约 PaymentStatus） */
+export const PAYMENT_STATUS_TEXT: Record<PaymentStatus, string> = {
+  pending: '待支付',
+  paid: '已支付',
+  refunded: '已退款',
 }

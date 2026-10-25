@@ -12,9 +12,16 @@ interface ProductCardProps {
   /**
    * 是否渲染为可点击链接（缺省 true）。
    * 非在售条目（已下架 / 交易中 / 已售）在收藏、我的商品等场景传 false 渲染为静态卡：
-   * 契约下这些状态对当前查看者不可见（sold 无人可见、trading 仅双方），点入必然 404。
+   * sold 不可点入必然 404；trading 自 0.4.0 起买卖双方可点入（订单语境可见）。
    */
   linkable?: boolean
+  /**
+   * 静态卡禁用语义（aria-disabled）：不可点入时表达「原因性禁用」，
+   * 卡片保持可聚焦以便读取 disabledTip 说明（如收藏列表 sold 条目「商品已售出」）。
+   */
+  ariaDisabled?: boolean
+  /** 静态卡禁用说明（title tooltip + 无障碍朗读） */
+  disabledTip?: string
 }
 
 /**
@@ -23,7 +30,13 @@ interface ProductCardProps {
  * - 封面 `loading="lazy" decoding="async"` + 非空 alt = 标题；
  * - 划线原价对比、成色徽章（5 档中文映射）、收藏数、状态徽章（非 on_sale 置灰变体）。
  */
-export function ProductCard({ product, extra, linkable = true }: ProductCardProps) {
+export function ProductCard({
+  product,
+  extra,
+  linkable = true,
+  ariaDisabled = false,
+  disabledTip,
+}: ProductCardProps) {
   const onSale = product.status === 'on_sale'
   const content = (
     <>
@@ -78,7 +91,15 @@ export function ProductCard({ product, extra, linkable = true }: ProductCardProp
           {content}
         </Link>
       ) : (
-        <div className="product-card__link product-card__link--static">{content}</div>
+        <div
+          className="product-card__link product-card__link--static"
+          aria-disabled={ariaDisabled || undefined}
+          title={disabledTip}
+          aria-label={disabledTip ? `${product.title}，${disabledTip}` : undefined}
+          tabIndex={0}
+        >
+          {content}
+        </div>
       )}
       {extra && <div className="product-card__extra">{extra}</div>}
     </article>

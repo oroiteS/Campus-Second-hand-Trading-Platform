@@ -80,7 +80,10 @@ function MyFavorites() {
 
   return (
     <div className="page-container">
-      <PageHeader title="我的收藏" description="按收藏时间倒序；已下架 / 已售条目置灰，仍可取消收藏" />
+      <PageHeader
+        title="我的收藏"
+        description="按收藏时间倒序；交易中条目可点入，已下架 / 已售条目置灰不可点，仍可取消收藏"
+      />
 
       {actionError && (
         <p className="form-field__error" role="alert">
@@ -110,7 +113,17 @@ function MyFavorites() {
                 <li key={item.id}>
                   <ProductCard
                     product={item}
-                    linkable={item.status === 'on_sale'}
+                    // 遗留 #7 前端半：trading 条目自 0.4.0 起买卖双方可点入详情；
+                    // sold 置灰不可点（aria-disabled + 可聚焦说明「商品已售出」）
+                    linkable={item.status === 'on_sale' || item.status === 'trading'}
+                    ariaDisabled={item.status === 'sold' || item.status === 'off_sale'}
+                    disabledTip={
+                      item.status === 'sold'
+                        ? '商品已售出'
+                        : item.status === 'off_sale'
+                          ? '商品已下架'
+                          : undefined
+                    }
                     extra={
                       <>
                         <span className="my-favorites__time">

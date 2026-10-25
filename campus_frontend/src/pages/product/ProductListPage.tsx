@@ -12,6 +12,7 @@ import { FilterBar, type FilterValues, type SortValue } from '../../components/F
 import { PageHeader } from '../../components/PageHeader'
 import { ProductCard } from '../../components/ProductCard'
 import { StateView } from '../../components/StateView'
+import { useDebouncedValue } from '../../hooks/useDebouncedValue'
 import { useQueryList } from '../../hooks/useQueryList'
 import { useAuthPhase } from '../../stores/authStore'
 import type { Paginated, ProductCondition, ProductSummary } from '../../types'
@@ -63,6 +64,7 @@ interface TextDrafts {
 interface QueryPatch {
   categoryId?: number | null
   condition?: ProductCondition | null
+  campusId?: number | null
   keyword?: string
   priceMin?: string
   priceMax?: string
@@ -87,6 +89,9 @@ function buildQuery(base: URLSearchParams, patch: QueryPatch): string {
   }
   if ('condition' in patch) {
     setOrDelete(params, 'condition', patch.condition ?? null)
+  }
+  if ('campusId' in patch) {
+    setOrDelete(params, 'campus', patch.campusId != null ? String(patch.campusId) : null)
   }
   if ('keyword' in patch) {
     const keyword = patch.keyword ?? ''
@@ -146,6 +151,7 @@ interface ProductListProps {
 function ProductList({ searchParams, navigate }: ProductListProps) {
   const categoryId = parsePositiveInt(searchParams.get('category'))
   const condition = parseCondition(searchParams.get('condition'))
+  const urlCampusId = parsePositiveInt(searchParams.get('campus'))
   const urlKeyword = searchParams.get('keyword') ?? ''
   const urlPriceMin = searchParams.get('price_min') ?? ''
   const urlPriceMax = searchParams.get('price_max') ?? ''
@@ -233,6 +239,29 @@ function ProductList({ searchParams, navigate }: ProductListProps) {
     urlPriceMin,
   ])
 
+  // ---- 校区筛选（遗留 #1/#4）：草稿即时反馈，300ms 防抖（useDebouncedValue）后写 URL ----
+  // URL 是唯一真值：签名变化（回退/直链/自身提交）即丢弃草稿回落 URL 值（渲染期修正），
+  // 快速改选后刷新取值与 URL 一致，防抖与 URL 同步无竞态。
+  const [campusDraftState, setCampusDraftState] = useState<{
+    key: number | null
+    draft: number | null
+  } | null>(null)
+  if (campusDraftState !== null && campusDraftState.key !== urlCampusId) {
+    setCampusDraftState(null)
+  }
+  const campusDraft =
+    campusDraftState !== null && campusDraftState.key === urlCampusId
+      ? campusDraftState.draft
+      : urlCampusId
+  const debouncedCampusId = useDebouncedValue<number | null>(campusDraft, TEXT_DEBOUNCE_MS)
+
+  // 防抖值落 URL（replace:true）；URL 已收敛后条件不成立，不会循环导航
+  useEffect(() => {
+    if (debouncedCampusId !== urlCampusId) {
+      navigatePatch(searchParams, { campusId: debouncedCampusId, page: null }, true)
+    }
+  }, [debouncedCampusId, urlCampusId, navigatePatch, searchParams])
+
   // 价格区间预检（3.0 对照表同源）：非法输入拦截后不发请求
   const priceErrors = useMemo(
     () => ({
@@ -258,6 +287,7 @@ function ProductList({ searchParams, navigate }: ProductListProps) {
     return listProducts({
       ...(categoryId != null ? { category_id: categoryId } : {}),
       ...(condition != null ? { condition } : {}),
+      ...(urlCampusId != null ? { campus_id: urlCampusId } : {}),
       ...(min != null ? { price_min: min } : {}),
       ...(max != null ? { price_max: max } : {}),
       ...(kw !== '' ? { keyword: kw } : {}),
@@ -265,13 +295,14 @@ function ProductList({ searchParams, navigate }: ProductListProps) {
       page,
       page_size: PAGE_SIZE,
     })
-  }, [categoryId, condition, urlPriceMin, urlPriceMax, urlKeyword, sort, page])
+  }, [categoryId, condition, urlCampusId, urlPriceMin, urlPriceMax, urlKeyword, sort, page])
 
   const { data, loading, fetching, error, retry } = useQueryList(fetchPage, !blocked)
 
   const filterValues: FilterValues = {
     categoryId,
     condition,
+    campusId: campusDraft,
     priceMin: drafts.priceMin,
     priceMax: drafts.priceMax,
     keyword: drafts.keyword,
@@ -290,6 +321,11 @@ function ProductList({ searchParams, navigate }: ProductListProps) {
     }
     const textTouched = 'keyword' in patch || 'priceMin' in patch || 'priceMax' in patch
     const discreteTouched = 'categoryId' in patch || 'condition' in patch
+
+    if ('campusId' in patch) {
+      // 校区（遗留 #1/#4）：落草稿即时反馈，由 useDebouncedValue 300ms 后统一写 URL 并归第 1 页
+      setCampusDraftState({ key: urlCampusId, draft: patch.campusId ?? null })
+    }
 
     if (textTouched) {
       setDraftState({ key: urlTextKey, drafts: nextDrafts })
@@ -328,6 +364,7 @@ function ProductList({ searchParams, navigate }: ProductListProps) {
         keyword: drafts.keyword,
         priceMin: drafts.priceMin,
         priceMax: drafts.priceMax,
+        campusId: campusDraft,
         page: null,
       },
       false,
@@ -342,7 +379,8 @@ function ProductList({ searchParams, navigate }: ProductListProps) {
     const textChanged =
       drafts.keyword !== urlKeyword ||
       drafts.priceMin !== urlPriceMin ||
-      drafts.priceMax !== urlPriceMax
+      drafts.priceMax !== urlPriceMax ||
+      campusDraft !== urlCampusId
     setDraftState(null)
     navigatePatch(
       searchParams,
@@ -350,6 +388,7 @@ function ProductList({ searchParams, navigate }: ProductListProps) {
         keyword: drafts.keyword,
         priceMin: drafts.priceMin,
         priceMax: drafts.priceMax,
+        campusId: campusDraft,
         page: textChanged ? null : next,
       },
       false,

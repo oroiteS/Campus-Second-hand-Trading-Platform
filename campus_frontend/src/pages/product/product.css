@@ -132,6 +132,16 @@
   border-radius: var(--radius-md);
 }
 
+/* 卖家卡为链接（b3 接通 /users/:id）：键盘焦点可见 */
+a.product-detail__seller {
+  color: inherit;
+}
+
+a.product-detail__seller:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
 .product-detail__seller-info {
   display: flex;
   flex-direction: column;

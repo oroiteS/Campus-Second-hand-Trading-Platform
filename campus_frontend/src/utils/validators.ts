@@ -227,13 +227,45 @@ export function validateSearchQ(value: string): string | null {
   return null
 }
 
-/** 列表关键词（可空）：0–100 字符，LIKE 标题匹配（契约 GET /api/products keyword） */
+/**
+ * 列表关键词（可空）：0–100 字符，LIKE 标题匹配（契约 GET /api/products keyword）。
+ * 口径与 validateSearchQ 同源（遗留 #2）：trim 后判长——纯空格视为未填写（放行），
+ * 尾随空格不误拦（如 101 字符含尾随空格 → trim 后 ≤100 应通过）。
+ */
 export function validateKeywordOptional(value: string): string | null {
-  if (value.trim() === '') {
+  const trimmed = value.trim()
+  if (trimmed === '') {
     return null
   }
-  if (value.length > 100) {
+  if (trimmed.length > 100) {
     return '关键词长度不得超过 100 个字符'
+  }
+  return null
+}
+
+// ---- 交易域（b3 · docs/plan/03-交易域.md「3.0 字段校验对照表」） ----
+// 下单 / 评价表单共用本节；api/mock 复用同批口径模拟后端 9001 复验（双端同源）。
+
+/** 交易地点（可空）：0–50 字符自由文本（创建订单） */
+export function validateDealPlaceOptional(value: string): string | null {
+  if (value.length > 50) {
+    return '交易地点不得超过 50 字符'
+  }
+  return null
+}
+
+/** 买家备注（可空）：0–200 字符（创建订单） */
+export function validateBuyerRemarkOptional(value: string): string | null {
+  if (value.length > 200) {
+    return '买家备注不得超过 200 字符'
+  }
+  return null
+}
+
+/** 评价内容（可空）：0–500 字符（订单评价） */
+export function validateReviewContentOptional(value: string): string | null {
+  if (value.length > 500) {
+    return '评价内容不得超过 500 字符'
   }
   return null
 }

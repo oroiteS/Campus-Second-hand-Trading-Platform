@@ -41,6 +41,24 @@ export const MyFavoritesPage = lazy(() =>
 export const SearchPage = lazy(() =>
   import('../pages/product/SearchPage').then((m) => ({ default: m.SearchPage })),
 )
+export const OrderCheckoutPage = lazy(() =>
+  import('../pages/order/OrderCheckoutPage').then((m) => ({ default: m.OrderCheckoutPage })),
+)
+export const OrderListPage = lazy(() =>
+  import('../pages/order/OrderListPage').then((m) => ({ default: m.OrderListPage })),
+)
+export const OrderDetailPage = lazy(() =>
+  import('../pages/order/OrderDetailPage').then((m) => ({ default: m.OrderDetailPage })),
+)
+export const OrderPayPage = lazy(() =>
+  import('../pages/order/OrderPayPage').then((m) => ({ default: m.OrderPayPage })),
+)
+export const OrderReviewPage = lazy(() =>
+  import('../pages/order/OrderReviewPage').then((m) => ({ default: m.OrderReviewPage })),
+)
+export const UserProfilePage = lazy(() =>
+  import('../pages/user/UserProfilePage').then((m) => ({ default: m.UserProfilePage })),
+)
 export const NotFoundPage = lazy(() =>
   import('../pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })),
 )
