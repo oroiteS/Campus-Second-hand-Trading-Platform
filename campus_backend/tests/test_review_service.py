@@ -240,7 +240,7 @@ class TestContractConstants:
         assert ErrorCode.ORDER_REVIEW_WINDOW_EXPIRED.value == (
             4001,
             409,
-            "评价期已过，订单完成后 30 天内可评价",
+            "评价期已过",
         )
 
     def test_redis_db_offsets_pinned(self):

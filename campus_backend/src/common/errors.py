@@ -41,7 +41,7 @@ class ErrorCode(Enum):
     PRODUCT_FORCED_OFF = (3002, 403, "商品已被管理员强制下架，无法重新上架；如有疑问请联系管理员")
 
     # ---- 40xx 交易域（契约 0.4.0 批次 3 定义）----
-    ORDER_REVIEW_WINDOW_EXPIRED = (4001, 409, "评价期已过，订单完成后 30 天内可评价")
+    ORDER_REVIEW_WINDOW_EXPIRED = (4001, 409, "评价期已过")
 
     # ---- 50xx 聊天域 / 60xx 管理域 ----
     # 段位已预留，具体错误码随批次 4–5 契约更新在此追加。
