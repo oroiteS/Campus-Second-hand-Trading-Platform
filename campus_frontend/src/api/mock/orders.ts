@@ -541,7 +541,7 @@ export function mockPayIntent(id: number, channel: PaymentChannel = 'wechat'): P
     if (order.status !== 'pending_payment') {
       throw new ApiError(
         9003,
-        `订单当前状态为${ORDER_STATUS_TEXT[order.status]}，不允许发起支付`,
+        `订单当前状态为${ORDER_STATUS_TEXT[order.status]}，不允许重复发起支付`,
         null,
       )
     }
