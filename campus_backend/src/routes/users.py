@@ -7,8 +7,9 @@
 from flask import Blueprint, g, request
 
 from src.common import responses
-from src.common.auth import login_required
+from src.common.auth import login_required, verified_required
 from src.common.errors import ApiError, ErrorCode
+from src.common.pagination import parse_pagination
 from src.services import user_service
 
 bp = Blueprint("users", __name__)
@@ -58,3 +59,25 @@ def upload_avatar():
     """POST /api/users/me/avatar —— multipart 头像上传，返回最新资料。"""
     user = user_service.update_avatar(g.current_user, request.files.get("file"))
     return responses.success(user.to_profile_dict())
+
+
+# ---- 用户主页（b3be）：注册在 /me 之后、int converter（不吞 me，契约登记注意）----
+
+
+@bp.get("/<int:user_id>")
+@verified_required
+def user_profile(user_id: int):
+    """GET /api/users/{id} —— 同校用户主页（管理员跨校；非本校 404/9002）。"""
+    return responses.success(user_service.get_public_profile(g.current_user, user_id))
+
+
+@bp.get("/<int:user_id>/reviews")
+@verified_required
+def user_reviews(user_id: int):
+    """GET /api/users/{id}/reviews —— 收到的评价（分页，created_at 倒序）。"""
+    pagination = parse_pagination()
+    return responses.success(
+        user_service.list_received_reviews(
+            g.current_user, user_id, pagination.page, pagination.page_size
+        )
+    )

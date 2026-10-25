@@ -16,6 +16,8 @@
 - PRODUCT_STATUS_CHANGED   → update_status_metadata（metadata 局部更新）
 - PRODUCT_VIEWED           → behavior_service.record_view
 - FAVORITE_CHANGED         → behavior_service.record_favorite
+- ORDER_PAID               → behavior_service.record_purchase（b3：支付成功时点，
+  决策点 12；下单/取消/超时不触发，协商取消不回滚画像）
 """
 
 from __future__ import annotations
@@ -118,6 +120,10 @@ def _on_favorite_changed(user_id: int, product, favorited: bool) -> None:
     behavior_service.record_favorite(user_id, product, favorited)
 
 
+def _on_order_paid(order, product) -> None:
+    behavior_service.record_purchase(order.buyer_id, product)
+
+
 def register_all() -> None:
     """幂等注册全部订阅并初始化 Mongo 索引（b3 扩展点）。
 
@@ -132,9 +138,11 @@ def register_all() -> None:
     events.subscribe(events.PRODUCT_STATUS_CHANGED, _on_status_changed)
     events.subscribe(events.PRODUCT_VIEWED, _on_viewed)
     events.subscribe(events.FAVORITE_CHANGED, _on_favorite_changed)
+    # b3be：购买画像（支付成功时点触发，决策点 12）
+    events.subscribe(events.ORDER_PAID, _on_order_paid)
     ensure_indexes()
     _registered = True
-    logger.info("b2be2 事件订阅注册完成（6 事件）")
+    logger.info("事件订阅注册完成（7 事件，含 b3 购买画像）")
 
 
 def _reset_for_tests() -> None:

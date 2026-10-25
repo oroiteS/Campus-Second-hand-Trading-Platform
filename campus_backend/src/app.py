@@ -44,6 +44,11 @@ def create_app(config_object: object = None) -> Flask:
         from src.services.vector_retry_worker import start_worker
 
         start_worker(app)
+    # b3be：支付超时扫描线程（默认开；TESTING 跳过；对齐 vector worker 模式）
+    if app.config.get("ORDER_TIMEOUT_SWEEPER") and not app.config.get("TESTING"):
+        from src.services.order_timeout_sweeper import start_worker
+
+        start_worker(app)
     # 启动任务（孤儿商品图清理等）：TESTING 跳过；失败仅日志、不阻断起服务
     if not app.config.get("TESTING"):
         from src.services.upload_service import run_startup_tasks

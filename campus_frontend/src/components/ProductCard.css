@@ -45,9 +45,14 @@
   color: inherit;
 }
 
-/* 非在售静态卡（不提供详情入口，避免点入 404） */
+/* 非在售静态卡（不提供详情入口，避免点入 404）；禁用语义卡保持可聚焦读取说明 */
 .product-card__link--static {
   cursor: default;
+}
+
+.product-card__link--static:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .product-card__cover {

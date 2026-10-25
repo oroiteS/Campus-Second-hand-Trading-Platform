@@ -58,10 +58,48 @@ FK_PRODUCT_IMAGES_IMAGE = prefix("fk_product_images_image")
 FK_FAVORITES_USER = prefix("fk_favorites_user")          # favorites.user_id → users
 FK_FAVORITES_PRODUCT = prefix("fk_favorites_product")    # favorites.product_id → products
 
+# ---- b3 交易域 FK 约束名（模型与迁移建/删两处统一引用，单一来源）----
+# orders.product_id/seller_id/buyer_id/school_id
+FK_ORDERS_PRODUCT = prefix("fk_orders_product")
+FK_ORDERS_SELLER = prefix("fk_orders_seller")
+FK_ORDERS_BUYER = prefix("fk_orders_buyer")
+FK_ORDERS_SCHOOL = prefix("fk_orders_school")
+# order_status_logs.order_id / operator_id
+FK_ORDER_STATUS_LOGS_ORDER = prefix("fk_order_status_logs_order")
+FK_ORDER_STATUS_LOGS_OPERATOR = prefix("fk_order_status_logs_operator")
+# payments.order_id（1:1）
+FK_PAYMENTS_ORDER = prefix("fk_payments_order")
+# reviews.order_id（一单一评）/ product_id? / reviewer_id / reviewee_id
+FK_REVIEWS_ORDER = prefix("fk_reviews_order")
+FK_REVIEWS_PRODUCT = prefix("fk_reviews_product")
+FK_REVIEWS_REVIEWER = prefix("fk_reviews_reviewer")
+FK_REVIEWS_REVIEWEE = prefix("fk_reviews_reviewee")
+
 
 def _cst_now() -> datetime:
     """建行列默认值：当前东八区时间。"""
     return datetime.now(_CST)
+
+
+def cst_now() -> datetime:
+    """当前东八区时间的公开入口：b3 起 services 的时间戳与窗口计算
+    （paid_at / completed_at / sold_at / 支付超时 / 评价窗口）统一复用，
+    不再各自实现时区常量（与 ``model.iso8`` 序列化同一口径）。"""
+    return _cst_now()
+
+
+# 东八区时区常量（services 计算窗口/序列化共用，公开名）
+CST = _CST
+
+
+def as_cst(value: datetime) -> datetime:
+    """把库内读出的时间归一到东八区 aware：naive 视为东八区墙钟时间
+    （MySQL DATETIME / SQLite 均不存时区，写入侧恒 ``_cst_now``），aware
+    原样返回。b3 起窗口/比较计算统一先经本函数，禁 naive/aware 直接比较。
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=_CST)
+    return value
 
 
 def _iso8(value: datetime | None) -> str | None:
@@ -72,10 +110,7 @@ def _iso8(value: datetime | None) -> str | None:
     """
     if value is None:
         return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=_CST)
-    # 契约示例为秒级精度，序列化统一去掉微秒
-    return value.astimezone(_CST).replace(microsecond=0).isoformat()
+    return as_cst(value).astimezone(_CST).replace(microsecond=0).isoformat()
 
 
 def iso8(value: datetime | None) -> str | None:
@@ -91,6 +126,11 @@ def _money(value) -> float | None:
     仅作序列化输出；业务比较/计算一律在 Decimal 域完成，禁 float 直比。
     """
     return None if value is None else float(value)
+
+
+def money(value) -> float | None:
+    """``_money`` 的公开别名：b3 起 services 组装支付金额响应复用同一序列化。"""
+    return _money(value)
 
 
 class School(db.Model):
@@ -249,6 +289,20 @@ class User(db.Model):
                 float(self.credit_score) if self.credit_score is not None else None
             ),
             "created_at": _iso8(self.created_at),
+        }
+
+    def to_summary_dict(self) -> dict:
+        """契约 UserSummary 概要形态（b3 订单买卖双方 / 评价人 / 主页共用）。"""
+        return {
+            "id": self.id,
+            "display_name": self.display_name,
+            "nickname": self.nickname,
+            "avatar": self.avatar.ref_dict() if self.avatar is not None else None,
+            "credit_score": (
+                float(self.credit_score) if self.credit_score is not None else None
+            ),
+            "auth_status": self.auth_status,
+            "role": self.role,
         }
 
 
@@ -510,3 +564,250 @@ class Favorite(db.Model):
         nullable=False,
     )
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+
+
+# ============================================================
+# b3 交易域四模型（Order / OrderStatusLog / Payment / Review）
+# ============================================================
+
+# 订单状态机（契约 OrderStatus）：流转合法性校验在 order_service
+ORDER_STATUSES = ("pending_payment", "paid", "completed", "cancelled", "closed")
+# 支付渠道（契约 PaymentChannel）
+PAYMENT_CHANNELS = ("wechat", "alipay")
+# 支付记录状态（契约 PaymentStatus）
+PAYMENT_STATUSES = ("pending", "paid", "refunded")
+
+
+class Order(db.Model):
+    """订单。``school_id`` 为冗余隔离列（买卖双方必同校，写入时落商品学校）。
+
+    ``amount`` 取下单时商品 ``price`` 快照（DECIMAL(10,2)，全链路 Decimal）；
+    商品快照不落冗余列——详情/列表 ``product`` 为实时关联查询（决策点 15），
+    绕过商品可见性矩阵（sold 可见、deleted 返 null），序列化见
+    ``to_summary_dict``。状态流转只经 ``order_service`` 单一入口，每次流转
+    写 ``order_status_logs``。
+    """
+
+    __tablename__ = prefix("orders")
+    # 索引名带 order_ 前缀：SQLite（测试库）索引名库级唯一，裸名
+    # idx_seller_status 与 b2 products 同名冲突（MySQL 表内唯一无此约束，
+    # b1/b2 全部索引即按模式内唯一命名，此处对齐）
+    __table_args__ = (
+        db.UniqueConstraint("order_no", name="uk_order_no"),
+        db.Index("idx_order_buyer_status", "buyer_id", "status"),
+        db.Index("idx_order_seller_status", "seller_id", "status"),
+        db.Index("idx_order_school_created", "school_id", "created_at"),
+    )
+
+    id = db.Column(_PK, primary_key=True, autoincrement=True)
+    # ORD + yyyyMMddHHMMSS + 6 位随机大写十六进制（order_service 生成，uk 兜底重试一次）
+    order_no = db.Column(db.String(32), nullable=False)
+    product_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("products.id"), name=FK_ORDERS_PRODUCT),
+        nullable=False,
+    )
+    seller_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_ORDERS_SELLER),
+        nullable=False,
+    )
+    buyer_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_ORDERS_BUYER),
+        nullable=False,
+    )
+    school_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("schools.id"), name=FK_ORDERS_SCHOOL),
+        nullable=False,
+    )
+    amount = db.Column(db.Numeric(10, 2), nullable=False)
+    status = db.Column(db.String(16), nullable=False, default="pending_payment")
+    deal_place = db.Column(db.String(50), nullable=True)
+    buyer_remark = db.Column(db.String(200), nullable=True)
+    paid_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    completed_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+
+    product = db.relationship("Product", foreign_keys=[product_id])
+    # 同表双 FK（buyer/seller 均指向 users）：必须显式 foreign_keys
+    buyer = db.relationship("User", foreign_keys=[buyer_id])
+    seller = db.relationship("User", foreign_keys=[seller_id])
+    status_logs = db.relationship(
+        "OrderStatusLog",
+        order_by="OrderStatusLog.created_at",
+        cascade="all, delete-orphan",
+    )
+    # 1:1（order_id unique）
+    payment = db.relationship("Payment", uselist=False, cascade="all, delete-orphan")
+    review = db.relationship("Review", uselist=False, cascade="all, delete-orphan")
+
+    def to_summary_dict(self, *, product: dict | None = "auto") -> dict:
+        """契约 OrderSummary 形态。
+
+        ``product`` 快照为订单语境实时关联序列化：默认（``"auto"``）取关联
+        商品本体序列化，商品已删除（``status="deleted"``）→ ``null``——
+        **绕过商品可见性矩阵**（sold 商品在订单语境可见，决策点 15）；
+        显式传 ``None`` 跳过（调用方已判定不输出商品本体的场景预留）。
+        """
+        snapshot = product
+        if snapshot == "auto":
+            snapshot = (
+                self.product.to_summary_dict()
+                if self.product is not None and self.product.status != "deleted"
+                else None
+            )
+        return {
+            "id": self.id,
+            "order_no": self.order_no,
+            "status": self.status,
+            "amount": _money(self.amount),
+            "product": snapshot,
+            "buyer": self.buyer.to_summary_dict(),
+            "seller": self.seller.to_summary_dict(),
+            "created_at": _iso8(self.created_at),
+        }
+
+    def to_detail_dict(
+        self,
+        *,
+        pay_deadline: datetime | None,
+    ) -> dict:
+        """契约 OrderDetail 形态（summary + 时间线 / 支付记录 / 评价）。
+
+        ``pay_deadline`` 由调用方按「下单时间 + 支付超时窗口」计算后传入
+        （``PAY_TIMEOUT_MINUTES`` 是配置项，模型层不读配置）——固定派生值，
+        各状态均原样输出（与契约各成功示例一致），超时线程注入窗口同口径。
+        时间线 / 支付记录 / 评价经关系懒加载（详情单订单场景无 N+1 面）。
+        """
+        data = self.to_summary_dict()
+        data.update(
+            {
+                "deal_place": self.deal_place,
+                "buyer_remark": self.buyer_remark,
+                "pay_deadline": _iso8(pay_deadline),
+                "timeline": [log.to_dict() for log in self.status_logs],
+                "payment": self.payment.to_dict() if self.payment is not None else None,
+                "review": self.review.to_item_dict() if self.review is not None else None,
+            }
+        )
+        return data
+
+
+class OrderStatusLog(db.Model):
+    """订单状态流水：每次流转一条（创建行 ``from_status=None``），b5 统计消费。"""
+
+    __tablename__ = prefix("order_status_logs")
+    __table_args__ = (db.Index("idx_order", "order_id"),)
+
+    id = db.Column(_PK, primary_key=True, autoincrement=True)
+    order_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("orders.id"), name=FK_ORDER_STATUS_LOGS_ORDER),
+        nullable=False,
+    )
+    from_status = db.Column(db.String(16), nullable=True)
+    to_status = db.Column(db.String(16), nullable=False)
+    operator_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_ORDER_STATUS_LOGS_OPERATOR),
+        nullable=False,
+    )
+    note = db.Column(db.String(255), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+
+    operator = db.relationship("User", foreign_keys=[operator_id])
+
+    def to_dict(self) -> dict:
+        """契约 OrderStatusLogItem 形态。"""
+        return {
+            "from_status": self.from_status,
+            "to_status": self.to_status,
+            "operator": self.operator.to_summary_dict(),
+            "note": self.note,
+            "created_at": _iso8(self.created_at),
+        }
+
+
+class Payment(db.Model):
+    """支付记录（模拟支付，1:1 挂订单；pending → paid / refunded）。"""
+
+    __tablename__ = prefix("payments")
+    # 1:1 挂订单（与迁移同名约束；不裸用列级 unique=True 以免与迁移声明漂移）
+    __table_args__ = (db.UniqueConstraint("order_id", name="uk_order_id"),)
+
+    id = db.Column(_PK, primary_key=True, autoincrement=True)
+    order_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("orders.id"), name=FK_PAYMENTS_ORDER),
+        nullable=False,
+    )
+    channel = db.Column(db.String(16), nullable=False)
+    status = db.Column(db.String(16), nullable=False, default="pending")
+    # PAY + yyyyMMddHHMMSS + 6 位随机大写十六进制（模拟支付流水号）
+    transaction_no = db.Column(db.String(32), nullable=False)
+    paid_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+
+    def to_dict(self) -> dict:
+        """契约 OrderDetail.payment 概要形态。"""
+        return {
+            "channel": self.channel,
+            "status": self.status,
+            "transaction_no": self.transaction_no,
+            "paid_at": _iso8(self.paid_at),
+        }
+
+
+class Review(db.Model):
+    """订单评价（买家评卖家，一单一评不可修改：uk_order 兜底）。"""
+
+    __tablename__ = prefix("reviews")
+    __table_args__ = (
+        db.UniqueConstraint("order_id", name="uk_order"),
+        db.Index("idx_reviewee", "reviewee_id"),
+    )
+
+    id = db.Column(_PK, primary_key=True, autoincrement=True)
+    order_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("orders.id"), name=FK_REVIEWS_ORDER),
+        nullable=False,
+    )
+    # 冗余展示列（评价时从订单快照）；商品删除后保留 id 供追溯
+    product_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("products.id"), name=FK_REVIEWS_PRODUCT),
+        nullable=True,
+    )
+    reviewer_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_REVIEWS_REVIEWER),
+        nullable=False,
+    )
+    reviewee_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_REVIEWS_REVIEWEE),
+        nullable=False,
+    )
+    # 1–5 星整数（TINYINT；service 校验值域）
+    rating = db.Column(db.SmallInteger, nullable=False)
+    content = db.Column(db.String(500), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+
+    reviewer = db.relationship("User", foreign_keys=[reviewer_id])
+    product = db.relationship("Product", foreign_keys=[product_id])
+
+    def to_item_dict(self) -> dict:
+        """契约 ReviewItem 形态（订单详情内嵌与用户主页列表共用）。"""
+        return {
+            "id": self.id,
+            "order_id": self.order_id,
+            "product_id": self.product_id,
+            "product_title": self.product.title if self.product is not None else None,
+            "rating": self.rating,
+            "content": self.content,
+            "reviewer": self.reviewer.to_summary_dict(),
+            "created_at": _iso8(self.created_at),
+        }

@@ -45,8 +45,8 @@ from src.services.vector_service import CST, build_text, now_cst
 
 logger = logging.getLogger(__name__)
 
-# 行为权重（需求「用户画像更新」节；购买 0.55 属 b3 订单接入时扩展）
-ACTION_WEIGHTS = {"view": 0.82, "favorite": 0.70}
+# 行为权重（需求「用户画像更新」节；purchase 0.55 属 b3 ORDER_PAID 接入）
+ACTION_WEIGHTS = {"view": 0.82, "favorite": 0.70, "purchase": 0.55}
 # 画像去重窗口（小时）：同 (user, product, action) 窗口内只更新一次画像
 DEDUP_HOURS = 24
 
@@ -288,3 +288,13 @@ def record_view(user_id: int, product) -> None:
 def record_favorite(user_id: int, product, favorited: bool) -> None:
     """收藏/取消行为（FAVORITE_CHANGED 订阅入口）：流水；仅收藏更新画像。"""
     _record(user_id, product, "favorite", source="favorite", favorited=favorited)
+
+
+def record_purchase(user_id: int, product) -> None:
+    """购买行为（ORDER_PAID 订阅入口）：流水 + 画像（w=0.55）。
+
+    触发时点为支付成功（pay-status 推进 commit 后，决策点 12）；下单/取消/
+    超时不触发；已支付协商取消不回滚画像（需求无回滚设计，YAGNI 备案）。
+    24h 去重沿用既有 (user_id, product_id, action) 口径。
+    """
+    _record(user_id, product, "purchase", source="order")

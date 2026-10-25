@@ -44,6 +44,26 @@ export type MyProductsQuery = NonNullable<
   operations['listMyProducts']['parameters']['query']
 >
 
+// ---- 交易域数据（b3 · 契约 0.4.0） ----
+export type OrderStatus = components['schemas']['OrderStatus']
+export type PaymentChannel = components['schemas']['PaymentChannel']
+export type PaymentStatus = components['schemas']['PaymentStatus']
+export type OrderSummary = components['schemas']['OrderSummary']
+export type OrderDetail = components['schemas']['OrderDetail']
+export type OrderStatusLogItem = components['schemas']['OrderStatusLogItem']
+export type PayIntentData = components['schemas']['PayIntentData']
+export type PayStatusData = components['schemas']['PayStatusData']
+export type ReviewItem = components['schemas']['ReviewItem']
+export type ReviewStats = components['schemas']['ReviewStats']
+export type UserPublicProfile = components['schemas']['UserPublicProfile']
+
+// ---- 交易域请求体与查询参数（b3 · 契约 0.4.0，均取自生成物） ----
+export type OrderCreateInput = components['schemas']['OrderCreateInput']
+export type PayIntentInput = components['schemas']['PayIntentInput']
+export type ReviewCreateInput = components['schemas']['ReviewCreateInput']
+export type OrderListQuery = NonNullable<operations['listOrders']['parameters']['query']>
+export type UserReviewsQuery = NonNullable<operations['listUserReviews']['parameters']['query']>
+
 // ---- 分页 / 降级容器（由生成物组合，非手写契约结构） ----
 /** 分页容器：契约 PaginatedData 的 items 元素类型由各列表接口具化 */
 export type Paginated<T> = Omit<components['schemas']['PaginatedData'], 'items'> & {

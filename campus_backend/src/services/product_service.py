@@ -30,6 +30,7 @@ from src.model import (
     Category,
     Favorite,
     Image,
+    Order,
     Product,
     ProductImage,
     User,
@@ -222,8 +223,11 @@ def create(user: User, payload: dict) -> Product:
 def _get_visible_product(viewer: User, product_id: int) -> Product:
     """可见性矩阵（越权/他校/不存在一律 404/9002，防探测）：
 
-    - on_sale 本校全员（管理员跨校）；off_sale / trading 仅卖家与管理员
-      （trading 的买方本批无订单恒不满足）；sold / deleted 无人可见。
+    - on_sale 本校全员（管理员跨校）；trading 卖家 / 该商品 active 订单
+      买方 / 管理员（b3 遗留 #7 后端半：买方判定**直查 Order 模型**，
+      不 import order_service 防同层成环）；off_sale 仅卖家与管理员；
+      sold / deleted 无人可见（订单语境的 sold 可见走 order_service
+      序列化，不经本矩阵——决策点 15）。
     """
     product = db.session.get(Product, product_id)
     if product is None or product.status in ("sold", "deleted"):
@@ -231,6 +235,21 @@ def _get_visible_product(viewer: User, product_id: int) -> Product:
     is_admin = viewer.role == "admin"
     if product.status == "on_sale":
         if not is_admin and product.school_id != viewer.school_id:
+            raise product_not_found()
+    elif product.status == "trading":
+        if (
+            not is_admin
+            and product.seller_id != viewer.id
+            and db.session.query(Order.id)
+            .filter(
+                Order.product_id == product.id,
+                Order.buyer_id == viewer.id,
+                # trading 态商品的唯一 active 订单（取消/完成即脱离 trading）
+                Order.status.in_(("pending_payment", "paid")),
+            )
+            .first()
+            is None
+        ):
             raise product_not_found()
     elif product.seller_id != viewer.id and not is_admin:
         raise product_not_found()
@@ -440,8 +459,16 @@ def list_on_sale(filters: dict, page: int, page_size: int) -> dict:
     if normalized["campus_id"] is not None:
         query = query.filter(Product.campus_id == normalized["campus_id"])
     if normalized["keyword"]:
-        # LIKE 标题直配（全角不转义），参数化无注入面
-        query = query.filter(Product.title.like(f"%{normalized['keyword']}%"))
+        # LIKE 标题直配：``\`` ``%`` ``_`` 三字符字面化（遗留 #3）——escape
+        # 指定转义符，搜「100%」「a_b」「c\d」按字面命中；搜索 LIKE 降级
+        # 路径复用本函数自动同口径；ORM 参数化无注入面
+        escaped = (
+            normalized["keyword"]
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        query = query.filter(Product.title.like(f"%{escaped}%", escape="\\"))
     order = {
         "newest": Product.created_at.desc(),
         "price_asc": Product.price.asc(),

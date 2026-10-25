@@ -9,12 +9,18 @@ import {
   HomePage,
   LoginPage,
   NotFoundPage,
+  OrderCheckoutPage,
+  OrderDetailPage,
+  OrderListPage,
+  OrderPayPage,
+  OrderReviewPage,
   ProductDetailPage,
   ProductListPage,
   MyFavoritesPage,
   MyProductsPage,
   ProductPublishPage,
   ProfilePage,
+  UserProfilePage,
   RegisterPage,
   SearchPage,
 } from './lazyPages'
@@ -48,6 +54,12 @@ export const router = createBrowserRouter([
           { path: 'products/:id/edit', element: <ProductPublishPage /> },
           { path: 'my/products', element: <MyProductsPage /> },
           { path: 'my/favorites', element: <MyFavoritesPage /> },
+          // 交易域（b3）：管理员无交易能力，与发布/我的商品同级守卫
+          { path: 'orders/checkout', element: <OrderCheckoutPage /> },
+          { path: 'orders/:id/pay', element: <OrderPayPage /> },
+          { path: 'orders/:id/review', element: <OrderReviewPage /> },
+          { path: 'orders/:id', element: <OrderDetailPage /> },
+          { path: 'orders', element: <OrderListPage /> },
         ],
       },
       {
@@ -64,6 +76,11 @@ export const router = createBrowserRouter([
           { path: 'certification', element: <CertificationPage /> },
           { path: 'profile', element: <ProfilePage /> },
         ],
+      },
+      {
+        // 用户主页（b3）：verified 学生与管理员均可查看（非本校 404/9002 防探测）
+        element: <RequireVerified />,
+        children: [{ path: 'users/:id', element: <UserProfilePage /> }],
       },
       { path: '*', element: <NotFoundPage /> },
     ],

@@ -177,6 +177,7 @@ class TestIndexBackfill:
                 events.PRODUCT_STATUS_CHANGED,
                 events.PRODUCT_VIEWED,
                 events.FAVORITE_CHANGED,
+                events.ORDER_PAID,  # b3：购买画像接线（7 事件）
             }
             assert fake_mongo["user_profiles"].indexes == []
 

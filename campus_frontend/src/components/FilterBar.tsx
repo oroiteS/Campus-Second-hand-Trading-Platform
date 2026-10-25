@@ -1,18 +1,22 @@
 import { Button, Input, Segmented, Select } from 'antd'
 import { listCategories } from '../api/categories'
+import { listSchools } from '../api/schools'
 import { useAsyncData } from '../hooks/useAsyncData'
+import { useAuthStore } from '../stores/authStore'
 import type { ProductCondition, ProductListQuery } from '../types'
 import { CONDITION_TEXT } from '../utils/statusText'
 import './FilterBar.css'
 
 /** 筛选值（列表/搜索共用；价格以字符串暂存，提交前由 validators 预检；
- * keyword 仅列表页消费（契约 GET /api/products，搜索页走 q） */
+ * keyword 仅列表页消费（契约 GET /api/products，搜索页走 q）；
+ * campusId 为校区筛选（b3 遗留 #1，选项取当前用户学校 campuses） */
 export interface FilterValues {
   categoryId: number | null
   condition: ProductCondition | null
   priceMin: string
   priceMax: string
   keyword?: string
+  campusId?: number | null
 }
 
 export type SortValue = NonNullable<ProductListQuery['sort']>
@@ -75,6 +79,21 @@ export function FilterBar({
     value: category.id,
   }))
 
+  // 校区筛选数据源（遗留 #1）：选项仅当前用户学校的 campuses（GET /api/schools 既有客户端）；
+  // 单校区学校不渲染筛选器（避免死选项）；管理员无归属学校，不渲染（无交易/发布语义）。
+  const currentUser = useAuthStore((s) => s.user)
+  const schools = useAsyncData(listSchools)
+  const mySchool =
+    currentUser?.school != null
+      ? (schools.data ?? []).find((school) => school.id === currentUser.school?.id)
+      : undefined
+  const campusOptions = (mySchool?.campuses ?? []).map((campus) => ({
+    label: campus.name,
+    value: campus.id,
+  }))
+  const showCampusFilter = campusOptions.length > 1
+  const campusMissing = mySchool == null && currentUser?.school != null && schools.error != null
+
   return (
     <div className="filter-bar">
       {showKeyword && (
@@ -130,6 +149,37 @@ export function FilterBar({
           </p>
         )}
       </div>
+
+      {showCampusFilter && (
+        <div className="filter-bar__field">
+          <label htmlFor={`${idPrefix}-campus`} className="filter-bar__label">
+            校区
+          </label>
+          <Select
+            id={`${idPrefix}-campus`}
+            placeholder={schools.error ? '校区加载失败' : '全部校区'}
+            allowClear
+            options={campusOptions}
+            value={values.campusId ?? null}
+            onChange={(value) => onChange({ campusId: value ?? null })}
+            disabled={schools.loading || (schools.error != null && mySchool == null)}
+            status={campusMissing ? 'error' : undefined}
+          />
+          {schools.error && mySchool == null && (
+            <p className="form-field__error filter-bar__load-error" role="alert">
+              {schools.error}
+              <Button
+                type="link"
+                size="small"
+                className="filter-bar__retry"
+                onClick={schools.reload}
+              >
+                重试
+              </Button>
+            </p>
+          )}
+        </div>
+      )}
 
       <div className="filter-bar__field">
         <label htmlFor={`${idPrefix}-condition`} className="filter-bar__label">
