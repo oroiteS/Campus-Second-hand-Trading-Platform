@@ -466,3 +466,101 @@ docstring/注释改动（类 docstring `:744-751`、函数 docstring `:913-919`�
 - **本轮未发现修复引入的新阻断或新建议**：新用例五组断言全部钉死（9003+message 逐字 / 终态 cancelled / 支付恰 1 条 pending / 流水总边恰 2 / ORDER_PAID 零发射）；两交错用例均显式请求 `fake_redis`、monkeypatch 隔离性无污染（578 全绿互证）。报告外发现 2 条评估：① **S-5 前提经实证证伪并撤销**——fake_redis 实为 autouse（conftest.py:192）且 monkeypatch 模块属性对 product_service 生效（Probe 实证），任何用例均不可能触达真实 Redis，R2「可能触达真实 Redis」表述过于悲观成立，显式参数定性为文档化惯例；② closed 赢家共用复核分支未单写变体——**可接受**（泛化 `!= "paid"` 判断无枚举漏配面，cancel 变体已钉住分支全部行为，`_close_single` 胜者路径有五用例完备覆盖），不计阻断不计建议，登记备案。
 - **建议 4 项（均为 R1/R2 既有，第 2 轮修复依规未触碰，维持）**：S-1（pay-intent message「重复」二字，`order_service.py:433` ↔ `openapi.yaml:2837`）、S-2（评价不落流水空占位，`test_review_service.py`）、S-3（`_invalidate_list_cache` 用 KEYS，`review_service.py:122-133`）、S-4（pay-intent 并发撞 uk 兜底 500，`order_service.py:435-444`）。
 - **零阻断达成，b3be 端循环清零**：23 条清单全部独立重验通过（578 passed / ruff 干净 / 契约零私改 / 范围零越界 / 工作区干净）；B-1 → B-2 两代缺陷均消除且互不回退，遗留 4 条建议均为措辞/优化/备案级，不构成合流障碍，建议随批合流（S-1/S-2 可择机顺手修，S-3/S-4 留观察项）。red-green 复演全程遵守只读纪律，复演后 `git status` 干净、HEAD=f9b7f0a9。
+
+---
+
+# b3be · 后端交易模块 · T1 复审（R4 · 换审）——G1 建议修复覆盖
+
+_审查 agent：zai-coding-cn/glm-5.3 · 被审 HEAD 6d8d0599（新增 4a7d6362/6d8d0599）· 换审全量重跑_
+
+---
+
+## 一、动态验证记录（含 BE-S2 变异测试）
+
+| # | 验证 | 命令（`.worktree/b3be/campus_backend`，沙箱参数 `TMPDIR=/tmp UV_CACHE_DIR=/tmp/uvcache-b3be-r4`） | 结果 |
+| --- | --- | --- | --- |
+| 1 | C1 lint | `uv run ruff check .` | `All checks passed!` |
+| 2 | C2 全量测试 | `uv run pytest -q --basetemp=/tmp/wc-b3be-r4` | **579 passed**（124.85s，0 跳过）＝ R3 基线 578 + 新增 1（BE-S2 用例），与预期一致 |
+| 3 | BE-S2 green 基线 | `uv run pytest -q tests/test_behavior_purchase.py::TestPurchaseProfileWiring::test_review_create_never_triggers_behavior --basetemp=/tmp/wc-b3be-r4-green` | 1 passed |
+| 4 | **BE-S2 变异 red** | review_service.create 的 `_invalidate_list_cache` 后临时插入 2 行（`from src.services.behavior_service import record_purchase` + `record_purchase(buyer.id, order.product)`，带 `R4-MUTATION` 标记）后单跑该用例 | **恰在零流水断言失败**：`assert len(fake_mongo["user_behaviors"].docs) == 1` → `AssertionError: assert 2 == 1`（2 条 purchase 流水：支付那笔 + 评价误触发那笔）——新用例判别力直指「评价路径误触发行为流水」缺陷面 |
+| 5 | BE-S2 恢复 green | `git checkout -- src/services/review_service.py` 后整模块 `uv run pytest -q tests/test_behavior_purchase.py --basetemp=/tmp/wc-b3be-r4-green2` | 8 passed（含新用例）；`grep R4-MUTATION` 零残留 |
+| 6 | C4 路由 | `uv run python /tmp/urlmap_b3be_r4.py`（TestConfig 建 app，遍历 url_map + `bind('').match`） | 40 条 /api 路径；关键 match 全对：`/api/users/me → users.get_me`（不被 `<int:user_id>` 吞）、`/api/users/5 → users.user_profile`、`/api/orders/3/pay-status → orders.pay_status`、`/api/orders/3/pay-intent → orders.pay_intent`、`/api/orders/3/review → orders.review_order`；orders 8 + users 主页 2 共 10 新接口全在场 |
+| 7 | 范围核验 | `git diff main..HEAD --stat -- docs/api/ pyproject/ uv.lock`（空）；`git diff f9b7f0a9..HEAD --name-only` | 契约与依赖零私改；增量恰 3 文件（order_service.py / test_behavior_purchase.py / test_order_service.py），禁区全部零 diff（见第三节范围核验） |
+| 8 | 只读自律 | `git status --porcelain`（变异前后 + 最终 3 次核对） | 全程空输出；最终 HEAD=6d8d0599、工作区干净、变异零残留 |
+
+---
+
+## 二、BE-S1/BE-S2 逐行复核
+
+### BE-S1（4a7d6362：pay-intent 非法状态文案对齐契约 example）
+
+- **message 与契约逐字一致** ✅：实现 `order_service.py:432-434` `f"订单当前状态为{STATUS_LABELS[order.status]}，不允许重复发起支付"`——契约 example（`docs/api/openapi.yaml:2837`）`message: 订单当前状态为已支付，不允许重复发起支付`。example 对应场景 status=paid，`STATUS_LABELS["paid"]="已支付"`（`order_service.py:64-70` 五状态标签定义核对无误），渲染结果与 example **逐字一致**；前缀为模板化形态，cancelled/closed 等其余状态按标签各自展开（如「订单当前状态为已取消，不允许重复发起支付」），语义正确。
+- **两条 message 未改串** ✅：diff 逐行过目（+1/−1，恰 `:433` 一行）；同函数域 pay-status 的另一条 message「订单当前状态不允许查询支付」两处（`order_service.py:490` 串行非 pending 分支、`:512` 回退分支）**零改动**，与 pay-intent 的「不允许重复发起支付」语义各自独立正确（前者无状态前缀、后者有——恰与契约 L2936/L2837 两个 example 的形态差异一一对应）。
+- **断言收紧有效钉死** ✅：`test_order_service.py:372` 由 `"已支付" in res.get_json()["message"]` 收紧为 `res.get_json()["message"] == "订单当前状态为已支付，不允许重复发起支付"`（逐字 `==`，非 `in`）。被改用例 `test_pay_intent_non_pending_9003`（`test_order_service.py:355-373`）语义仍完整：真实链路造数（client 下单 → pay-intent → pay-status 推进 paid）→ 复调 pay-intent → `(409, 9003)` 二元组 + message 逐字，随 579 全绿。全仓 grep 旧文案「不允许发起支付」（不含「重复」）零残留——唯一断言点即 `:372`。
+- **契约 example 措辞语义差——登记观察（按任务指示不算新问题）**：契约 example 的「重复」二字在 cancelled/closed 订单**首次**发起支付的场景下措辞不精确（该买家从未发起过支付，无「重复」可言）。G1 备案核对：看板 v2.3 拍板记录为「BE-S1（pay-intent message 补『重复』对齐契约 example，含测试断言同步）」——备案了「以契约 example 逐字对齐优先」的取舍本身，R1 报告 S-1 的「语义相同」判断基于 paid 场景成立；「非 paid 场景措辞不精确」这一点未在备案文字中显式展开。本轮登记观察：该措辞差属契约 example 自身问题，实现以契约为准是正确优先级，留待后续契约修订时一并考虑（与 BE-S4 同归「后续契约修订」类）。
+
+### BE-S2（6d8d0599：补评价零画像行为断言）
+
+- **造数走真实链路** ✅：`test_behavior_purchase.py:115-131` 新用例 `test_review_create_never_triggers_behavior`，五步全部真实 service 调用（`:124-128`）：`order_service.create` → `order_service.pay_intent` → `order_service.pay_status`（推进 paid + ORDER_PAID）→ `order_service.complete` → `review_service.create`——零直插库、零手工状态翻转，被测面（review_service.create 是否触发行为流水）经由完整业务链路到达。
+- **断言有效** ✅：双断言钉死——`len(fake_mongo["user_behaviors"].docs) == 1`（`:129`，仅支付那笔，评价零新增）+ `profile is not None and profile["behavior_count"] == 1`（`:131`，画像维持支付后原状）。「总数恰 1」是强断言：评价路径若误发射**任何** action 流水即翻红；`behavior_count == 1` 兜住「流水记了但画像被去重吞掉」的弱化面。
+- **判别力变异测试** ✅（动态验证 #4/#5）：临时给 `review_service.create` 插入 `record_purchase(buyer.id, order.product)` 后，用例**恰在 `:129` 零流水断言失败**（`assert 2 == 1`，评价多记一条 purchase 流水）——证明断言对「评价误触发行为」这一缺陷面有判别力，非恒真；恢复后整模块 8 passed、`git status` 干净、`grep R4-MUTATION` 零残留。
+- **夹具风格一致** ✅：签名（`:116-117`）与既有零触发用例 `test_create_cancel_close_never_trigger_purchase`（`:96-98`）、`test_negotiated_cancel_keeps_profile`（`:133-135`）完全同款（`app/wired_events/fake_mongo/fake_chroma/fake_embedding/db_create_all/school_fixtures/user_factory/category_fixtures/product_factory` 十夹具序列）；造数口径同 `_verified` + `product_factory` + `_user` 重取对象；模块 docstring 同步 +1「评价零触发」（`:2`）。
+- **不污染全量** ✅：579 passed（=578+1）实证；用例未引入新夹具/未动 conftest，`fake_mongo` 经 autouse + `wired_events` 既有隔离链路。
+- 复核 `review_service.py:139-198` create 全文：确实零 emit/零 record_* 调用（grep 全文件零命中）——green 前提与断言预期一致；`test_review_service.py:62-64` 的 `_ = 0` 占位按范围核验维持原状（G1 拍板的修复落点即在 test_behavior_purchase.py，S-2 空点已补，占位注释文本未更新指向新用例——无功能影响，不另立建议）。
+
+---
+
+## 三、全量清单逐条回执（23 条）
+
+### A. 任务级清单
+
+**A1 分层反模式 — ✅ 通过**：五组 grep 独立重验——`src/routes/` 无 `from src.app`（零命中）；`src/services/` grep `jsonify|make_response|Response` 仅 docstring 文字命中（`services/__init__.py:3`、`system_service.py:4`）无代码违规；`SQLAlchemy(` 仅 `model.py:14`；`model.py` 无 `from src`/`import src` 反向依赖；`os.getenv` 仅 config.py 与 `model.py`（`DB_TABLE_PREFIX` 装配期豁免，docstring :24-34 声明）；`.env` 不入 git。f9b7f0a9..HEAD 增量不触碰分层面。
+
+**A2 契约一致性 — ✅ 通过（S-1 经 BE-S1 修复关闭）**：本轮重点面逐字复核——pay-intent 409 invalid_status example（L2837）↔ 实现 `order_service.py:432-434` **逐字一致**（S-1 关闭，见第二节）；pay-status 409 message（L2936「订单当前状态不允许查询支付」）↔ 实现 `:490/:512` 两处逐字；pay-intent 422 channel example（L2851）↔ 实现 `:426-427` 逐字；`qr_content` 固定文案（L2810）↔ `PAY_QR_CONTENT`（`order_service.py:59`）逐字。结构面：`PayIntentData` 6 字段、`PayStatusData` 4 字段（B-2 修复后无非 paid 200 响应面）；create 校验链顺序；9003 管理员 message 各接口动作词与契约各 example 逐字。10 新接口 url_map 独立 match 核验全在场；b2 14 接口无回归：`test_system.py` 0.4.0 版本钉死 + paths 集合断言 + `test_url_map_matches_contract` 双向对齐随 579 全绿互证。
+
+**A3 隔离与安全 — ✅ 通过**：防探测 404/9002 三域统一；buyer_only 落位五处 + review 复用；管理员前置 service 入口统一 `admin_rejected`（沿 favorites 口径）；缓存/锁/评价键按全局唯一主键维度（锁 SYSTEM、评价 REVIEW、商品 PRODUCT）无跨校串显面；查询与四处 `sa_update` 全 ORM 参数化。
+
+**A4 测试质量 — ✅ 通过（S-2 经 BE-S2 修复关闭）**：579 例全绿、0 跳过；新用例判别力经**变异测试实证**；既有用例断言面抽查无恒真；`TestLockDoubleInsurance` docstring 自述串行等价断言未伪装并发（维持 R1-R3 判定）。
+
+### B. 任务卡「审查重点」9 条
+
+**B1 pay-status 四查 — ✅ 四查全过（B-1/B-2 修复面零回退）**：幂等/严格前置/单事务/买家限定全部维持；本轮 diff（f9b7f0a9..HEAD）对 pay_status 函数体**零触碰**（唯一改动在 pay_intent `:433`）。
+
+**B2 锁正确性 — ✅ 通过**：双防线统一口径；commit 在 try body、释放在 finally，异常不悬挂；IntegrityError uk_order_no 回滚重试一次。
+
+**B3 状态机完备 — ✅ 通过**：`_LEGAL_TRANSITIONS` 与需求状态机逐边一致，非法边统一 9003；取消分叉；商品联动条件更新。
+
+**B4 超时竞态 — ✅ 通过**：`_close_single` 条件更新 0 行静默跳过；refresh 回读 + 硬编码 from_status；sweeper daemon 命名线程（本轮全文过目零 diff）。
+
+**B5 信誉分 — ✅ 通过**：flush 后同事务 `SELECT...FOR UPDATE` 锁卖家行 → 全量聚合 → Decimal 两位回写；stats HASH 重写 + 列表失效在 commit 后。
+
+**B6 trading 买方可见无环 — ✅ 通过**：trading 判定直查 `Order` 模型；依赖链单向本轮 grep 实证，无环。
+
+**B7 画像接线（含评价零触发新断言）— ✅ 通过**：emit 仅 pay-status 实际推进 commit 后；回退/幂等/取消赢家路径均不 emit；下单/取消/超时零触发有测试；**评价零触发新断言落地并被变异实证判别力**——R1 S-2 空点正式关闭。
+
+**B8 快照语义 — ✅ 通过**：订单语境实时关联，deleted → `product: null`、sold/trading 可见（三态用例随 579 绿）。
+
+**B9 4001 边界 — ✅ 通过**：三元组逐字；窗口经配置注入 + 三例参数化，不 sleep 真实时间。
+
+### C. DoD 与验收核验
+
+**C1 ruff — ✅**。**C2 pytest — ✅**：**579 passed** / 0 skip。**C3 迁移可逆与前缀 — ✅**：upgrade 4 表全经 `prefix()`、FK 约束名单一来源、downgrade 依赖逆序 + b1 教训注释；f9b7f0a9..HEAD 迁移零 diff。**C4 url_map — ✅**：40 条路径、10 新接口在场、`/users/me` 不被吞。**C5 隔离三件套 — ✅**：scoped_query + 本人过滤；三域 Redis offset 分库，`test_redis_db_offsets_pinned` 随 579 绿。**C6 存量微改最小化 — ✅**：16 文件逐一归属交付物；f9b7f0a9..HEAD 增量恰 3 文件且均在交付物与 G1 修复面内。**C7 配置纪律 — ✅**：四配置仅 config.py 读取；本轮 diff 零触碰。**C8 范围与契约纪律 — ✅**：`docs/api/`、`pyproject.toml`、`uv.lock` 相对 main 零改动；工作区干净。
+
+### D. 主 agent 委托专项
+
+**D1 AC-10 暂缓项维持评估 — 维持**：双保险两道防线各自钉死；交错用例族已两次证明判别力；全局 conftest 并行改造代价仍大于收益，int3 真机冒烟为权威验证点。BE-S1/BE-S2 修复均不触及该评估前提。
+
+**D2 桩与真实依赖一致性 — ✅ 通过**：FakeRedis set(nx, ex) 与 redis-py 同构；fake_redis autouse 对全部消费方生效（R3 Probe 实证维持）；BE-S2 新用例走 wired_events 真实接线 + fake_mongo 桩，无新偏差面。
+
+### 范围核验（f9b7f0a9..HEAD 禁改清单）— ✅ 全部未触碰
+
+`git diff f9b7f0a9..HEAD --name-only` 恰 3 文件。逐项核对：**BE-S3**（review_service 的 KEYS）零 diff；**BE-S4**（pay_intent 的 IntegrityError 捕获）零触碰；**docs/api/** 零 diff；**model.py** 零 diff；**迁移**零 diff；**order_timeout_sweeper / user_service / product_service** 零 diff；**test_review_service.py 的 `_ = 0` 占位**零 diff（原样维持）。
+
+---
+
+## 四、结论
+
+- **阻断 0 项。** BE-S1/BE-S2 两提交逐行复核通过：pay-intent message 与契约 L2837 逐字一致（含状态前缀模板形态，pay-status 另一条 message 未改串）、测试断言收紧为逐字 `==` 且用例语义完整、旧文案零残留；新用例走五步真实链路、双断言钉死「评价零画像行为」，判别力经变异测试实证（注入 record_purchase → 恰翻红于零流水断言 → 恢复后 8 passed → git 干净）。
+- **本轮新建议 0 项。** 登记 1 条观察（非建议、按任务指示）：契约 L2837 example 的「重复」措辞在 cancelled/closed 首次发起支付场景下语义不精确——G1 已拍板「以契约 example 逐字对齐优先」，该措辞差属契约 example 自身问题，留待后续契约修订时与 BE-S4 一并考虑。
+- **遗留建议 2 项（G1 已拍板留观察，非待修项）**：S-3（KEYS，触发条件已登记）、S-4（归后续契约修订）。原 S-1 经 4a7d6362 修复关闭、原 S-2 经 6d8d0599 修复关闭。
+- **零阻断维持，23 条清单换审全量重跑全部独立回执通过**：ruff 零错 · pytest 579 全绿 · url_map 40 路径实证 · 契约零私改 · 范围恰 3 文件且禁区零触碰 · B-1/B-2 修复面零回退 · 工作区干净。**b3be 端维持零阻断状态，G1 建议修复通过复审，可随批并入 `integration/b3-order`。**
