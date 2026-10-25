@@ -140,7 +140,7 @@ def create(buyer: User, order_id: int, payload: dict) -> dict:
     """提交评价（买家评卖家）：校验链 → 单事务（评价 + 信誉分）→ 缓存维护。
 
     校验链（契约顺序）：管理员 9003 → 订单存在且买家本人 404/9002 → 仅
-    completed 可评 9003 → 一单一评 9003 → 窗口 4001 → 字段 9001。
+    completed 可评 9003 → 字段 9001 → 一单一评 9003 → 窗口 4001。
     返回契约 ReviewItem（无事件——评价不触发画像/向量）。
     """
     if buyer.role == "admin":
@@ -153,14 +153,9 @@ def create(buyer: User, order_id: int, payload: dict) -> dict:
     order = get_buyer_order(buyer, order_id)
     if order.status != "completed":
         raise ApiError(ErrorCode.CONFLICT, message="订单完成后才能评价")
-    existing = db.session.query(Review.id).filter(Review.order_id == order.id).first()
-    if existing is not None:
-        raise ApiError(ErrorCode.CONFLICT, message="该订单已评价过")
-    window_days = current_app.config["REVIEW_WINDOW_DAYS"]
-    deadline = as_cst(order.completed_at) + timedelta(days=window_days)
-    if cst_now() > deadline:
-        raise ApiError(ErrorCode.ORDER_REVIEW_WINDOW_EXPIRED)
 
+    # 字段校验前置于「一单一评」：非法参数错误码不随订单评价状态漂移
+    # （G2 方案A·联调-L1/beB1-S1），completed 之前的状态检查语义不变。
     rating = payload.get("rating")
     fields: dict[str, str] = {}
     if isinstance(rating, bool) or not isinstance(rating, int) or not (
@@ -174,6 +169,14 @@ def create(buyer: User, order_id: int, payload: dict) -> dict:
         fields["content"] = f"评价内容不得超过 {CONTENT_MAX} 字符"
     if fields:
         raise ApiError(ErrorCode.VALIDATION_ERROR, data={"fields": fields})
+
+    existing = db.session.query(Review.id).filter(Review.order_id == order.id).first()
+    if existing is not None:
+        raise ApiError(ErrorCode.CONFLICT, message="该订单已评价过")
+    window_days = current_app.config["REVIEW_WINDOW_DAYS"]
+    deadline = as_cst(order.completed_at) + timedelta(days=window_days)
+    if cst_now() > deadline:
+        raise ApiError(ErrorCode.ORDER_REVIEW_WINDOW_EXPIRED)
 
     review = Review(
         order_id=order.id,

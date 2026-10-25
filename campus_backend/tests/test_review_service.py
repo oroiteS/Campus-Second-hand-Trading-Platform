@@ -157,6 +157,22 @@ class TestReviewCreate:
         assert exc_info.value.error.code == 9001
         assert field in exc_info.value.data["fields"]
 
+    def test_field_check_precedes_duplicate_on_reviewed_order(
+        self, db_create_all, school_fixtures, user_factory, category_fixtures,
+        product_factory,
+    ):
+        """校验链钉序（G2 方案A·联调-L1/beB1-S1）：已评价订单 + rating=6
+        → 字段校验前置，返回 422/9001 而非一单一评的 409/9003。"""
+        _, buyer, _, order = _completed_order(
+            db_create_all, school_fixtures, user_factory, category_fixtures, product_factory
+        )
+        review_service.create(_user(buyer["id"]), order.id, {"rating": 5})
+        with pytest.raises(Exception) as exc_info:
+            review_service.create(_user(buyer["id"]), order.id, {"rating": 6})
+        assert exc_info.value.error.code == 9001
+        assert exc_info.value.http_status == 422
+        assert "rating" in exc_info.value.data["fields"]
+
     def test_review_by_seller_404_and_admin_9003(
         self, db_create_all, school_fixtures, user_factory, category_fixtures,
         product_factory,

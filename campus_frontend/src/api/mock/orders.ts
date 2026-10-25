@@ -663,17 +663,18 @@ export function mockCancelOrder(id: number): Promise<OrderDetail> {
 
 /**
  * POST /api/orders/{id}/review：提交评价（买家评卖家）。
- * 仅 completed 可评（9003）；一单一评（9003）；完成 30 天内可评（超窗 → 4001）；
+ * 校验链对齐后端（G2 方案A·联调-L1）：仅 completed 可评（9003）→ 字段
+ * （9001 data.fields）→ 一单一评（9003）→ 完成超窗（4001）；
  * 写评价 + 重算卖家信誉分（AVG 两位小数）联动评价存储与静态底值。
  */
 export function mockReviewOrder(id: number, body: ReviewCreateInput): Promise<ReviewItem> {
   return delay(450).then(() => {
     const user = requireTrader('评价')
-    validateReviewInput(body)
     const order = findOrderForBuyer(id, user.id)
     if (order.status !== 'completed') {
       throw new ApiError(9003, '订单完成后才能评价', null)
     }
+    validateReviewInput(body)
     if (order.review != null) {
       throw new ApiError(9003, '该订单已评价过', null)
     }
