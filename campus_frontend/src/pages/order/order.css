@@ -329,6 +329,11 @@
   align-items: center;
 }
 
+/* 信息列允许收缩：纯西文长词昵称下 break-word 不参与 min-content 计算，防撑破窄视口（G1 R3-1，对齐 b2 卖家卡 seller-info 先例） */
+.user-profile__info {
+  min-width: 0;
+}
+
 .user-profile__avatar {
   flex: 0 0 auto;
   width: 4rem;

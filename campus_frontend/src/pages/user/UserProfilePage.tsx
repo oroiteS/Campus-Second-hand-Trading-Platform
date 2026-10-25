@@ -117,7 +117,7 @@ function UserProfile({ userId }: { userId: number }) {
                     {profile.nickname.slice(0, 1)}
                   </span>
                 )}
-                <div>
+                <div className="user-profile__info">
                   <h2 className="user-profile__name">{profile.display_name}</h2>
                   <p className="user-profile__sub">昵称：{profile.nickname}</p>
                   <div className="user-profile__credit">
