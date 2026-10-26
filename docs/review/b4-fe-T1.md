@@ -1,0 +1,113 @@
+# b4fe T1 审查报告（第 1 轮）
+
+_审查对象：feat/fe/b4-chat-ui @ 8a86dae3（基点 168aaa09，9 提交）· 审查 agent：独立实例（未参与开发）· 日期：2026-10-26_
+
+**范围核验**：`git diff --stat 168aaa09..HEAD` = 25 文件 / +3362 −30，与任务卡交付物清单（api 一新一扩 + mock 三件 + 类型再生、pages/chat 两页三件、ChatBubble/OnlineDot 四件、chatUnreadStore、三处入口 + OrderListPage 一行 + order.css、router 两件、uploads 扩展）逐一对应，无范围外文件；b1–b3 其余存量零触碰（未对照 main，规避镜像效应）。9 提交均在册（第 9 个 refine 见 D2-8）。
+
+## 一、清单逐条回执（A1–A7 / B1–B11 / C1–C10 / D1–D2）
+
+### A. 项目规范·前端任务级
+
+- **A1 类型纪律 ✅** — 聊天域类型全部引用生成物（`types/index.ts:67-75`：ChatContentType/ChatMessagePreview/ConversationSummary/ChatMessage/MarkReadData/MarkReadInput 均出自 `components['schemas']`，零手写契约结构）；`api/socket.ts:179` 唯一一处 cast 走 `as (...args: unknown[])` 过库类型边界且有注释说明，无 `any` 标注（grep 证实）；组件层零请求逻辑（请求全部经 `api/conversations.ts`/`api/uploads.ts`）；全局未读态集中 `stores/chatUnreadStore.ts`（41 行单一职责）。
+- **A2 权限四态 ✅** — 路由层 `/chat`、`/chat/:id` 挂 `RequireStudent`（`router/index.tsx:66-67`，与 orders 同分支）；页面层双拦截：guest→/login、unverified→/certification、admin→ForbiddenPage（`ConversationListPage.tsx:30-38`、`ChatWindowPage.tsx:64-72`）；入口按钮口径见 B8。
+- **A3 错误处理 ✅** — `code!=0` 全部有用户可见出口：窗口主加载 error+重试（`ChatWindowPage.tsx:483-507` StateView）、9002→404 态（:156-157、496-497）、入口 9002 就地「无法与该用户发起会话」（`ProductDetailPage.tsx:180-183`、`UserProfilePage.tsx:70-73`）、上传/已读失败 notice `role="alert"`（`ChatWindowPage.tsx:540-544`）；加载态 Skeleton、空态两页齐备（列表"暂无会话，去商品页联系卖家吧" `ConversationListPage.tsx:137`；窗口"还没有聊天记录" :507）。
+- **A4 mock 契约同构 ❌ → B-1** — `mock/uploads.ts:86-88` `isOwnedUpload` 未随 `purpose` 扩展收窄：聊天图（image_message）id 可通过商品发布 `image_ids` 归属校验（消费方 `mock/products.ts:467`），违反契约 `openapi.yaml:1170-1171`「须本人 `purpose=product` 上传」；b2 单一 purpose 时代天然成立，b4 引入新维度后未同步收窄，属本批变更引发的 mock 契约回归（详见二、B-1）。
+- **A5 可达性 ✅** — 语义结构：`ol role="log" aria-live="polite" aria-label`（`ChatWindowPage.tsx:517-523`）、列表 `ul aria-label="会话列表"`（`ConversationListPage.tsx:145`）；label 关联 `htmlFor="chat-window-input"`（:546-548）+ `aria-describedby` 计数器（:560）；触控 ≥44px：`--touch-target`=2.75rem=44px 应用于发送/图片按钮与输入框（`chat.css:229,253-255`，tokens.css:95）；`role="alert"` 于错误态/失败气泡/notice（`ChatBubble.tsx:82`、StateView.tsx:36）；焦点样式 `:focus-visible` + `var(--focus-outline)`（`chat.css:240-243`）；OnlineDot `role="img" aria-label` 三态文本替代（`OnlineDot.tsx:13-23`）。
+- **A6 响应式与令牌 ✅** — 新增 4 个 CSS（chat.css/ChatBubble.css/OnlineDot.css/UserLayout.css 增量）grep 零硬编码色值（#hex/rgb 均无命中），色彩/间距/圆角/字号全走 tokens；320px：卡片 name/summary ellipsis + `min-width:0`（chat.css:70-91）、气泡 `max-width:min(78%,34rem)` + `overflow-wrap:anywhere`（ChatBubble.css:7,22,46）、输入区 <768px 换行（chat.css:275-287）。
+- **A7 性能 ✅** — 路由 lazy 分割产物实证：`dist/assets/ChatWindowPage-*.js`、`ConversationListPage-*.js`、共享 `conversations-*.js` 独立 chunk；图片全部 `loading="lazy"`+alt（头像 `ConversationListPage.tsx:158-164`、气泡图 `ChatBubble.tsx:61-70`）；新增依赖为零（package.json 零变更，socket.io-client 系预装）。
+
+### B. 任务卡审查重点（11 条）
+
+- **B1 mock 同构 ✅** — `ConversationSummary.last_message` nullable（`mock/conversations.ts:248` `last ? toPreview(last) : null`）；`ChatMessage.read_at` null 语义（:225 `read_at: message.readAt`，未读种子 readAt:null :122,132）；`image` ImageRef 展开为独立 `{id,url}` 拷贝（:211,223）；9001 fields 结构（:357 `{fields:{peer_id:'不能与自己发起会话'}}`、:402 last_message_id，与契约 openapi.yaml:3763-3765、3964-3965 逐字对齐）；`ChatMessagePreview` required 五字段齐备（:205-214）。
+- **B2 事件载荷双源一致性 ✅** — `WS_EVENTS` 八事件与 websocket-事件.md v0.2.0 事件总表（75-86 行）逐字一致（socket.ts:24-33：join/send/new/ack/error/read/read_sync=conversation:read/presence）；mock 回环 ACK 回传 `client_msg_id`（mock/socket.ts:251-256）、ERROR 按契约仅 code+message+可选定位字段（:94-99，与文档 §失败语义「无 fields」一致）；`message:new` 七字段（:265-273）、`conversation:read` 四字段（:286-291）、`presence:update` 两字段（:114）；`message:send` 条件必填校验同构（text 时 image_id 须 null / image 时 content 须 null，:222-240，对齐文档 106-116 行）。
+- **B3 连接生命周期 ✅** — `initSocketLifecycle`（socket.ts:207-226）：持久化恢复（挂载即 `getState().token` 存在则 connect）+ `authStore.subscribe` token 无→有 connect / 有→无 disconnect；令牌失效双入口：http 层 `handleTokenInvalid` 清 token 触发 subscribe → disconnect，真实路径 `connect_error` code∈{1001,1002,1003} → disconnect + 兜底链（:135-143）；重复 connect 幂等：mock 先 disconnect 清旧态（mock/socket.ts:126-128，定时器/在线集全清）、real teardown 重建（:127-128）；UserLayout 挂载即 init（UserLayout.tsx:32-34），`lifecycleStarted` 防 StrictMode 重复。
+- **B4 组件卸载卫生 ✅** — 5 个订阅解绑函数全部循环执行（`ChatWindowPage.tsx:286-290`）；列表页 2 个订阅解绑（`ConversationListPage.tsx:122-125`）；Layout 1 个（UserLayout.tsx:76-78）；滚动监听 `removeEventListener`（ChatWindowPage.tsx:304-306）；乐观占位无自有定时器（靠 ACK/ERROR 回执落定）；mock 延迟回调集中于 `timers` Set、disconnect 全清（mock/socket.ts:61-69,171-174）且未连接时回调自守卫（:261,277）；StrictMode 双挂载：订阅 Set add/remove 对称、initialMarkReadDoneRef 防重复上报（首次 then 因 cancelled 提前 return 未置位，第二次 effect 正常置位，恰好只上报一次）。
+- **B5 发送竞态 ✅** — `client_msg_id = crypto.randomUUID()` 每次唯一（`ChatWindowPage.tsx:354,383`）；占位 `key=local-${clientMsgId}` 一一对应（:333）；ACK 按 `clientMsgId+pending` 双条件匹配落定（:198-206）、ERROR 同款只标红对应一条（:219-225，且要求 conversation_id 相同）；路由内切换会话 `key={conversationId}` 整组件重挂载（:84），乐观状态零残留不串会话。
+- **B6 分页方向 ❌ → B-3** — 首页反转渲染正确（:145 `data.items.slice().reverse()`，最新在底）；`read_at` 更新经 READ_SYNC setMessages 重渲染（:263-272）；但「向上翻页不重不漏」在**窗口期间有新消息到达**时被破坏：`loadEarlier` 按页号 page+1 拉取（:412），新消息使后端 total 增大 → 倒序分页边界右移 → page+1 与已加载头部重叠 → 重复消息 + `key=server-{id}` 冲突（mock 种子仅 4 条 pages=1 不暴露，int4 联调 >20 条会话 + 双账号互发必现，详见二、B-3）。
+- **B7 未读数口径 ❌ → B-4** — 列表页增量：sender 维度过滤（`ConversationListPage.tsx:78-81`）+ 未读 +1 + 置顶 + last_message 装配（:101-116），未知会话 retry() 全量兜底（:82-87），`live.source===data` 引用回落全量（:67）两路最终一致 ✅；导航角标同款 sender 过滤（`UserLayout.tsx:70-73`）+ 全量聚合（:43-55）+ 读完 clearOne ✅；但**空会话进窗 → 我方发首条 → 对端回复**场景：`initialMarkReadDoneRef` 因 `data.items.length===0` 未置位（`ChatWindowPage.tsx:146-150`），NEW 到达时条件上报被拦（:250-253）→ 窗口内已看消息不上报已读 → 角标 +1 永不清零（UserLayout.tsx:69-75 无窗口过滤）、列表 unread 虚高（详见二、B-4）。
+- **B8 入口守卫一致性 ✅** — 商品详情：`on_sale`+非本人+非管理员+seller 存在（`ProductDetailPage.tsx:232-238`）；用户主页：student+非本人（`UserProfilePage.tsx:177`）；导航消息项 isStudent（UserLayout.tsx:131）；跨校/不可发起对端按钮仍可见，点击后 9002 统一文案「无法与该用户发起会话」（ProductDetailPage.tsx:180-181 / UserProfilePage.tsx:71-72），与后端矩阵同构且不泄露他校存在性（mock 端 9002 消息「对方不存在或不可发起会话」对跨校/不存在/管理员/未认证统一，`mock/conversations.ts:346-354`）；unverified 点入口由 `requireVerifiedSession` 引导认证页（mock/users.ts:100-107）。
+- **B9 可达性与令牌 ✅** — 气泡方向色 mine=`--color-primary/on-primary`、peer=`--color-surface-variant`（ChatBubble.css:16-31）；在线点 `--color-success`/`--color-text-disabled`/未知灰底问号（OnlineDot.css）；角标 `--color-primary` 底 + `--color-on-primary` 字（chat.css:107-119、UserLayout.css 增量）——全 tokens；新消息播报 `ol role="log" aria-live="polite"`（可打断不打扰，ChatWindowPage.tsx:520-521）。
+- **B10 渲染安全与长文本 ✅** — 气泡纯文本 `<p>{content}</p>` React 默认转义，全仓 grep 无 `dangerouslySetInnerHTML` 实际使用（仅 ProductDetailPage.tsx:425 注释说明不使用）；`overflow-wrap:anywhere` 双层（body ChatBubble.css:22 + text :46）+ `min-width:0`（.chat-bubble :8、__body :23）+ `white-space:pre-wrap`（:45），2000 字 320px 结构性保证不溢出。
+- **B11 范围核验 ✅** — 25 文件全部在册（见报告头范围核验）；`git diff 168aaa09..HEAD` 无 b1–b3 其余存量触碰；`types.ts` 生成物 hash 与 `pnpm gen:api` 重跑一致（零手改）。
+
+### C. 任务卡验收标准（10 条，含独立复跑）
+
+- **C1 ✅** — 独立复跑：`pnpm build` 零错误（✓ built in 297ms）；`pnpm lint` 0 warnings 0 errors（91 文件 116 规则）；`pnpm gen:api` 幂等：types.ts SHA-256 前后均 `ecf63ef3…3d45`，`git status` 干净零漂移。
+- **C2 ✅** — package.json/pnpm-lock 零变更（diff --stat 无）；请求全出自 `src/api/`（pages/components/layouts 零 http/fetch 导入，代码走读确认）；组件层事件名字面量 grep 零命中（`'(message:|conversation:|presence:)[a-z_]+'` 于 pages/components/layouts/stores/hooks，exit 1），事件名全部出自 `WS_EVENTS`。
+- **C3 ❌ → B-1** — 4 REST 函数 + 全部 WS 事件载荷逐字段比对通过（见 B1/B2），9002/9003 路径齐备；但 9001 路径存在缺口：商品发布 `image_ids` 校验未拒绝 `purpose=image_message` 图片（契约 openapi.yaml:1170 要求 purpose=product），mock 与契约不同构（详见二、B-1）。
+- **C4 ❌ → B-4** — 回环链路本体成立：发送→占位（pending 态）→300ms ACK 落定→800ms 对端回复 NEW→1.6s READ_SYNC 已读勾选（mock/socket.ts:250-292）；`message:error` 就地标红 ✅（超长文本/图片引用无效等 9001 路径可演示，mock/socket.ts:218-240）；但「未读角标」环节在**空会话链路**（商品详情联系卖家→新建会话→首条往来）下角标 +1 不清零，闭环语义破损（详见二、B-4）。
+- **C5 ✅** — `RequireStudent` 路由守卫生效（router/index.tsx:53-68 分支结构核实，guards.tsx 管理员→ForbiddenPage 403）；页面内四态二次拦截（B 条目已列）；游客跳 /login 携 from state。
+- **C6 ✅** — mock uploads 扩展 `purpose=image_message`（mock/uploads.ts diff：五件套同套校验 + 管理员 9003 按用途分文案，与契约 409 example 逐字一致）；发送经 `uploadImage(file,'image_message')` → SEND `image_id` → mock 归属校验（本人+purpose）→ `imageRefOf` 装配 ImageRef → ChatBubble 渲染 `loading="lazy"` + alt + onError 失败占位（ChatBubble.tsx:56-70）。
+- **C7 ❌ → B-2** — 新消息自动滚动 ✅（stick 初始 true，messages effect 滚底 :317-321）；翻更早保持位置 ✅（prevHeight/prevTop 锚定 + rAF 恢复 :420-426）；卸载无悬挂 ✅（B4）；但「**上翻暂停**」失效：滚动监听 effect 依赖 `[]`（:294-307），首挂载时 StateView loading 态不渲染 children（StateView.tsx:26-31 Skeleton 提前 return）→ `listRef.current===null` 直接返回且不再重试 → scroll 监听永不挂载 → `stickToBottomRef` 恒 true → 任意消息状态更新（ACK 300ms/NEW 800ms/READ_SYNC 1.6ms 波次）均强制跳底。mock 演示 100% 可复现：发送一条后立即上翻，1.6s 内三波更新连续拉底（详见二、B-2）。
+- **C8 ✅** — 证据链同 A5（语义结构/label 关联/44px/role="alert"/焦点样式/OnlineDot 文本替代）；另：会话卡片 aria-label 含未读数（ConversationListPage.tsx:151-154）、角标数字 aria-hidden 防重复播报（:181）。
+- **C9 ✅** — 遗留 #6：Select 内联 `style={{minWidth:'10rem'}}` → `className="order-list__status-select"` + order.css 类（OrderListPage.tsx:144、order.css:73-76，同值迁移视觉零回归）；遗留 #7：`.order-card__counterpart` 补 `overflow-wrap:anywhere`（order.css:167-168）；独立 `fix(order-css)` 提交（7be527a1）便于聚焦复审 ✅。
+- **C10 ✅** — 全仓（campus_frontend/src，ts/tsx/css）grep "typing" 仅 2 处命中：`ProductListPage.tsx:161`、`SearchPage.tsx:117`，均为 b2 存量**中文注释**（「用户键入」语境的英文词形），非 WS `typing` 事件引用、非实现、非依赖；b4 新增代码零出现。P2 红线判定见 D1。
+
+### D. 开发上报事项独立判定
+
+- **D1 typing grep 命中 2 处 b2 存量注释 — 结论：不构成 P2 红线违规，处置正确 ✅** — 红线原文（任务卡 §11 / websocket-事件.md:86-88）禁的是「实现或依赖 `typing` 事件」；两处命中为变量命名注释语境的英文词（「与 typing 发生时的 URL 文本签名绑定」指用户键入草稿），与 WS 事件命名空间无关。开发不触碰 b2 存量是正确处置——B11 要求 b1–b3 存量零触碰，为消 grep 命中反而会违反范围纪律；若要清零应由主 agent 决定是否单独立项改注释。
+- **D2 开发观察项 8 条逐条评级**：
+  1. **回环已读时机裁量（1.6s 自动已读）— 认可裁量**。任务卡/决策点 14 只定 ACK 300ms / NEW 800ms，「已读回执随后」为开放项；1.6s 演示节奏合理（mock/socket.ts:31）。
+  2. **WS error 无 fields — 认可（且非裁量，是契约同构）**。websocket-事件.md:190「`message:error` 与 `connect_error` 载荷仅携带 code+message（及可选定位字段）」，mock 实现（mock/socket.ts:94-99）正确。
+  3. **窗口内增量 markRead 失败静默 — 认可裁量**。initial 失败有 notice（ChatWindowPage.tsx:124-126），增量失败静默避免聊天流打扰、下次进入自愈，权衡合理。
+  4. **peer 摘要 / 角标全量 >100 会话降级 — 建议级（S-1）**。两处 `listConversations(1,100)`（ChatWindowPage.tsx:169、UserLayout.tsx:43）；批次计划风险②已按课程量级（<100 会话/人）定边界，联调不触发，登记备查即可。
+  5. **ACK 跨会话竞态丢弃 — 认可裁量**。`key={conversationId}` 重挂载设计下，切窗后旧占位 UI 已销毁，ACK 无处落定；mock 池消息已落库（appendMockMessage 先于调度），重进窗口拉历史自愈，最终一致。
+  6. **角标瞬时 +1−1 — 认可裁量（附条件）**。Layout addOne 与窗口 markRead→clearOne 的竞态在 mock 延迟（250ms）下表现为瞬时闪烁，最终一致；**条件**：B-4 修复前，「空会话窗口内到达」场景会退化为 +1 永不清零，修复 B-4 后本裁量才完整成立。
+  7. **9002 演示路径需造数 — 认可**。mock 种子卖家池（MOCK_SELLERS 3001–3004）全部 A 校；跨校 9002 需注册 B 校学生后发起会话（b2 造数惯例），路径可达非缺陷，属演示准备事项。
+  8. **第 9 个 refine 提交 — 不超范围 ✅**。任务卡「实施顺序」8 步为**建议**提交粒度（原文「建议提交粒度」），非上限约束；refine 提交（8a86dae3）单行去除 generic `<span>` 上的 `aria-label` 反模式（数字可见文本并入 NavLink 可读名），属质量收尾而非新范围；B11 范围核验以文件集为准（通过），提交数不构成违规。
+
+## 二、阻断项汇总
+
+### B-1 mock uploads `isOwnedUpload` 未随 purpose 扩展收窄（A4 / C3）
+
+- **现象**：上传 `purpose=image_message` 聊天图后，将该图片 id 提交商品发布 `image_ids`，mock 归属校验通过（不抛 9001）；真实后端按契约会拒绝。
+- **判定依据**：契约 `openapi.yaml:1170-1171`「`image_ids` 归属（须本人 `purpose=product` 上传）」；mock 实现 `mock/uploads.ts:86-88` `isOwnedUpload` 仅校验 `id+ownerId` 无 purpose 条件（消费方 `mock/products.ts:467`）。b2 单一 purpose 时代该函数天然满足契约，b4 引入 `image_message` 维度后未同步收窄——属本批变更引发的存量契约回归，破坏 A4「mock 与契约一致（联调前置保障）」：联调时前端行为与后端 9001 分歧。
+- **最小修复方向**：`isOwnedUpload` 增加 `item.purpose === 'product'` 条件（`isOwnedChatImage` 已有同款先例，mock/uploads.ts:94-97）。
+
+### B-2 聊天窗口滚动监听永不挂载，「上翻暂停自动滚动」失效（C7 / 任务卡交付物 2）
+
+- **现象**：进入聊天窗口后向上翻阅历史，任何消息状态更新（自己发送的 ACK 落定 300ms、对端回复 NEW 800ms、READ_SYNC 已读勾选 1.6s）都会把视口强制拉回底部。
+- **判定依据**：`ChatWindowPage.tsx:294-307` 滚动监听 effect 依赖 `[]`，首次运行时 `loading=true` → StateView 渲染 Skeleton 不渲染 children（`StateView.tsx:26-31`）→ `listRef.current===null` → 直接 return 且无清理函数，此后不再重试；`stickToBottomRef` 初始 true（:109）永远无人翻转 → `:317-321` messages effect 每次更新均 `scrollToBottom()`。任务卡交付物 2 明确要求「`NEW` 到达自动滚动到底部（用户上翻时暂停，`scrollTop` 阈值判定）」，验收 C7「上翻暂停」未达成；mock 演示链路（发送→回环三波更新）100% 可复现。
+- **最小修复方向**：滚动监听 effect 依赖改为 `[loading]`（loading 翻 false 后重挂一次即取得 listRef），或依赖 `[messages === null]`；挂载后先同步一次贴底判定。
+
+### B-3 「加载更早消息」页码翻页在并发新消息下重复（B6）
+
+- **现象**：会话 >20 条时，窗口停留期间收到新消息后再点「加载更早消息」，prepend 的页与已加载头部出现重叠 id → 消息重复渲染 + React duplicate key（`server-{id}`）警告。
+- **判定依据**：`ChatWindowPage.tsx:412` `listMessages(conversationId, page + 1)` 按页号拉取；新消息使后端倒序分页 total 增大、页边界右移，page+1 首元素与已加载最旧元素重叠（例：初始 page1=[25..6]，期间到达 id26，此时 page2=[6..1]，id 6 重复）；` :416-419` 直接 prepend 无去重。任务卡审查重点 B6 原文「向上翻页不重不漏」。mock 种子仅 4 条（pages=1）不暴露，int4 联调「历史消息分页 >20 条 + 双账号互发」用例下必现。
+- **最小修复方向**：prepend 前按服务端 id 过滤已存在项（`data.items.filter(m => !prevIds.has(m.id))`）；根治可改 before-id 游标翻页（超出本卡范围，联调阶段再议）。
+
+### B-4 空会话首条对端回复不触发增量已读上报，未读角标虚高不清零（B7 / C4 / FR-CHT-05）
+
+- **现象**：商品详情「联系卖家」→ 新建空会话 → 我方发首条 → mock 对端 800ms 自动回复：消息已在窗口内可见，但导航角标 +1 且不再清零；返回会话列表该会话显示 1 条未读（刚看过）；mock 池 `readAt` 保持 null，下次全量拉取仍未读。
+- **判定依据**：`ChatWindowPage.tsx:146-150` 仅 `data.items.length > 0` 时置 `initialMarkReadDoneRef=true` 并上报（空会话跳过）；`:250-253` NEW 到达的增量上报被 `if (initialMarkReadDoneRef.current)` 拦截 → 空会话场景恒不触发；`UserLayout.tsx:69-75` 角标增量无窗口内过滤（依赖窗口 markRead 清零，而清零未发生）。违反 FR-CHT-05「进入会话上报已读，未读数实时清零」语义与 C4「未读角标闭环」、B7「增量与全量最终一致」（在窗口打开场景下两路一致的值均错误）。C4 演示链路（空会话分支）可复现。
+- **最小修复方向**：NEW handler 去除 `initialMarkReadDoneRef` 条件、无条件 `reportRead(false)`（markRead 缺省上报最新消息，幂等无害）；或进窗时无条件置 `initialMarkReadDoneRef=true`（空会话首次 NEW 即走增量路径）。
+
+## 三、建议项汇总
+
+- **S-1 会话全量拉取上限 100 条的降级口径登记**（ChatWindowPage.tsx:169 peer 摘要、UserLayout.tsx:43 角标聚合）：>100 会话时 peer 摘要降级「会话」、角标遗漏——课程量级不触发（批次计划风险②），建议代码注释或看板登记边界，联调/演示前无需改。
+- **S-2 消息区 aria-live 播报粒度可细化**（ChatWindowPage.tsx:520-521）：`role="log"` + `aria-live="polite"` 达标，但 prepend 历史与 ACK 状态更新也可能触发播报；可加 `aria-relevant="additions"` 收窄为新增播报（可选）。
+- **S-3 ACK 落定更换 key 引起气泡 DOM 重建**（ChatWindowPage.tsx:202 `key: server-${message_id}`）：图片消息乐观占位→落定会重挂 `<img>` 闪一次重载；可保留 `local-${clientMsgId}` 为稳定 key（可选）。
+- **S-4 真实路径 socket 重建丢弃既有订阅**（socket.ts:120-125 `removeAllListeners`；:174-176 `socket===null` 时订阅返回 noop）：当前生命周期时序（Layout 先 init 后页面订阅）与 mock 模式不受影响，但 token 变更触发幂等重建时旧监听静默丢失——int4 联调注意，必要时改为订阅表桥接（登记备查）。
+
+## 四、动态验证记录
+
+| 命令（campus_frontend/，pnpm） | 结果 | 关键数字 |
+| --- | --- | --- |
+| `pnpm build`（tsc + vite） | ✅ 零错误 | ✓ built in 297ms；ChatWindowPage/ConversationListPage/conversations 独立 chunk 证实路由分割 |
+| `pnpm lint`（oxlint） | ✅ 0/0 | 91 文件 · 116 规则 · 46ms |
+| `pnpm gen:api` 幂等 | ✅ 零漂移 | types.ts SHA-256 前后一致 `ecf63ef3…3d45`；`git status --porcelain src/api/types.ts` 空 |
+| grep `typing`（src 全仓 ts/tsx/css） | ✅ 无事件引用 | 仅 2 处 b2 存量中文注释（ProductListPage.tsx:161 / SearchPage.tsx:117） |
+| grep 事件名字面量（pages/components/layouts/stores/hooks） | ✅ 零命中 | `'(message:\|conversation:\|presence:)[a-z_]+'` exit 1 |
+| grep `dangerouslySetInnerHTML` | ✅ 无实际使用 | 仅 1 处注释说明不使用 |
+| grep 硬编码色值（4 个新增/改动 CSS） | ✅ 零命中 | #hex / rgb( 均无 |
+| grep `: any \| as any`（b4 新增 9 个 ts/tsx） | ✅ 零命中 | socket.ts:177 为注释 |
+| `git diff --stat 168aaa09..HEAD` | ✅ 范围内 | 25 文件 +3362 −30，逐文件对册无越界 |
+| `git show 8a86dae3` | ✅ 单行 refine | UserLayout.tsx 1 insertion 1 deletion |
+
+## 五、总结论
+
+**本轮 4 阻断 / 4 建议。**
+
+整体质量高：api/socket 封装与 WS_EVENTS 双源一致、mock 回环时序同构、卸载卫生与发送竞态处理扎实、可达性与令牌纪律全绿、动态验证四件套零瑕疵。四处阻断均为局部确定性缺陷：B-1（mock 契约回归，一行修复）、B-2（effect 依赖一行级修复，mock 100% 可复现）、B-3（prepend 去重一行级修复，联调必现）、B-4（条件移除一行级修复，演示链路可复现）——均为最小修复方向明确的小改动，不涉及架构返工。
+
+**结论：不可进入复审**，待开发 agent 修复 B-1～B-4 后提交第 2 轮聚焦复审（建议聚焦复验四项 + 回归 C1 三件套）；建议项 S-1～S-4 可由开发自行裁量或随复审一并处理（均不阻断）。
