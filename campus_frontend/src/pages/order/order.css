@@ -329,6 +329,15 @@
   align-items: center;
 }
 
+/* 头部操作区（b4 发消息入口）：贴右、窄屏可换行 */
+.user-profile__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
 /* 信息列允许收缩：纯西文长词昵称下 break-word 不参与 min-content 计算，防撑破窄视口（G1 R3-1，对齐 b2 卖家卡 seller-info 先例） */
 .user-profile__info {
   min-width: 0;

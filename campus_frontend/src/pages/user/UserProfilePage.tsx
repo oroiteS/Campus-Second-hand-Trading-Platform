@@ -1,13 +1,15 @@
-import { Pagination, Rate, Result } from 'antd'
+import { Button, Pagination, Rate, Result } from 'antd'
 import { useCallback, useState } from 'react'
-import { Navigate, useLocation, useParams } from 'react-router-dom'
+import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { createConversation } from '../../api/conversations'
 import { ApiError } from '../../api/http'
 import { getPublicProfile, listUserReviews } from '../../api/users'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
 import { useQueryList } from '../../hooks/useQueryList'
-import { useAuthPhase } from '../../stores/authStore'
+import { useAuthPhase, useAuthStore } from '../../stores/authStore'
 import type { Paginated, ReviewItem } from '../../types'
+import { errorMessage, isTokenInvalidError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
 import '../order/order.css'
 
@@ -47,9 +49,35 @@ export function UserProfilePage() {
 }
 
 function UserProfile({ userId }: { userId: number }) {
+  const navigate = useNavigate()
+  const me = useAuthStore((s) => s.user)
   const [page, setPage] = useState(1)
   /** 9002（非本校/不存在，防探测）→ 404 语义，与可重试错误区分 */
   const [notFound, setNotFound] = useState(false)
+
+  /** 发消息（b4 聊天域入口）：与商品详情「联系卖家」同口径；9002 就地提示 */
+  const [contactBusy, setContactBusy] = useState(false)
+  const [contactNotice, setContactNotice] = useState<string | null>(null)
+
+  function handleSendMessage(): void {
+    if (contactBusy) return
+    setContactBusy(true)
+    setContactNotice(null)
+    createConversation(userId)
+      .then((conversation) => {
+        navigate(`/chat/${conversation.id}`)
+      })
+      .catch((err: unknown) => {
+        if (err instanceof ApiError && err.code === 9002) {
+          setContactNotice('无法与该用户发起会话')
+        } else if (!isTokenInvalidError(err)) {
+          setContactNotice(errorMessage(err, '发起会话失败，请稍后重试'))
+        }
+      })
+      .finally(() => {
+        setContactBusy(false)
+      })
+  }
 
   const fetchProfile = useCallback(
     () =>
@@ -139,6 +167,25 @@ function UserProfile({ userId }: { userId: number }) {
                     )}
                   </div>
                 </div>
+                {/* 发消息（b4）：认证学生且非本人可见（本人/管理员不渲染；口径同商品详情联系卖家） */}
+                {me != null && me.role === 'student' && me.id !== userId && (
+                  <div className="user-profile__actions">
+                    <Button
+                      type="primary"
+                      ghost
+                      onClick={handleSendMessage}
+                      loading={contactBusy}
+                      aria-busy={contactBusy}
+                    >
+                      发消息
+                    </Button>
+                    {contactNotice && (
+                      <p className="form-field__error" role="alert">
+                        {contactNotice}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             </section>
 
