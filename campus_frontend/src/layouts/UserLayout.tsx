@@ -133,7 +133,7 @@ export function UserLayout() {
                   <NavLink to="/chat">
                     消息
                     {totalUnread > 0 && (
-                      <span className="user-layout__badge" aria-label={`${totalUnread} 条未读消息`}>
+                      <span className="user-layout__badge">
                         {totalUnread > 99 ? '99+' : totalUnread}
                       </span>
                     )}
