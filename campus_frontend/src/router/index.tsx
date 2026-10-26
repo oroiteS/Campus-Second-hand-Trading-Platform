@@ -5,6 +5,8 @@ import { GuestOnly, RequireAdmin, RequireAuth, RequireStudent, RequireVerified }
 import {
   AdminDashboardPage,
   CertificationPage,
+  ChatWindowPage,
+  ConversationListPage,
   ForgotPasswordPage,
   HomePage,
   LoginPage,
@@ -60,6 +62,9 @@ export const router = createBrowserRouter([
           { path: 'orders/:id/review', element: <OrderReviewPage /> },
           { path: 'orders/:id', element: <OrderDetailPage /> },
           { path: 'orders', element: <OrderListPage /> },
+          // 聊天域（b4）：管理员无聊天能力，与订单同级守卫（权限矩阵「实时聊天 ❌ 管理员」）
+          { path: 'chat', element: <ConversationListPage /> },
+          { path: 'chat/:id', element: <ChatWindowPage /> },
         ],
       },
       {
