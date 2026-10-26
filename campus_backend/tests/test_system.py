@@ -106,9 +106,9 @@ class TestOpenApiEndpoints:
         assert res.status_code == 200
         doc = res.get_json()
         assert doc["openapi"] == "3.0.3"
-        # 契约已冻结为 0.4.0（b3 交易域并入；钉死断言随契约更新，
-        # 见 docs/api/CHANGELOG.md 0.4.0 条目）
-        assert doc["info"]["version"] == "0.4.0"
+        # 契约已冻结为 0.5.0（b4 聊天域并入；钉死断言随契约更新，
+        # 见 docs/api/CHANGELOG.md 0.5.0 条目）
+        assert doc["info"]["version"] == "0.5.0"
         assert set(doc["paths"]) == {
             "/health",
             "/openapi.json",
@@ -145,6 +145,10 @@ class TestOpenApiEndpoints:
             "/orders/{id}/review",
             "/users/{id}",
             "/users/{id}/reviews",
+            # b4 聊天域（契约 0.5.0 新增：conversations 4）
+            "/conversations",
+            "/conversations/{id}/messages",
+            "/conversations/{id}/read",
         }
         assert res.content_type.startswith("application/json")
 
