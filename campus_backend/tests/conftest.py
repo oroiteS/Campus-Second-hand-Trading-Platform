@@ -142,10 +142,20 @@ class FakeRedis:
         self.store[key] = str(value)
 
     def delete(self, *keys: str) -> int:
+        """DEL 任意类型键（string/list/hash 三键空间，与 redis-py 同构）。
+
+        b4be 修正：既有实现只清 store——recent LIST 重写（delete + rpush）
+        会因 list 未删而翻倍。返回删除键数（一键跨空间只计一次）。
+        """
         self._maybe_fail()
         removed = 0
         for key in keys:
-            if self.store.pop(key, None) is not None:
+            existed = (
+                self.store.pop(key, None) is not None
+                or self.lists.pop(key, None) is not None
+                or self.hashes.pop(key, None) is not None
+            )
+            if existed:
                 removed += 1
         return removed
 
