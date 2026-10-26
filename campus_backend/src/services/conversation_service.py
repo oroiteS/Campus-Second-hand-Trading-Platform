@@ -251,6 +251,16 @@ def _page(items: list[dict], page: int, page_size: int, total: int) -> dict:
     }
 
 
+def conversation_ids_of(user_id: int) -> list[int]:
+    """该用户全部会话 id（WS connect 自动 join 的一次查询，口径同 list_conversations）。"""
+    rows = (
+        db.session.query(Conversation.id)
+        .filter(or_(Conversation.user_a_id == user_id, Conversation.user_b_id == user_id))
+        .all()
+    )
+    return [row[0] for row in rows]
+
+
 # ---- 历史消息分页（FR-CHT-04）----
 
 

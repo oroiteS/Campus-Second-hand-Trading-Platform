@@ -25,12 +25,11 @@ import logging
 from flask import request
 from flask_jwt_extended import decode_token
 from jwt import ExpiredSignatureError, InvalidTokenError
-from sqlalchemy import or_
 
 from src.common import redis_client
 from src.common.auth import scoped_key
 from src.common.errors import ApiError, ErrorCode
-from src.model import Conversation, User, db
+from src.model import User, db
 from src.services import conversation_service, presence_service
 
 logger = logging.getLogger(__name__)
@@ -48,16 +47,6 @@ _SID_CTX: dict[str, dict] = {}
 
 def _fields_error(fields: dict[str, str]) -> ApiError:
     return ApiError(ErrorCode.VALIDATION_ERROR, data={"fields": fields})
-
-
-def _conversation_ids_of(user_id: int) -> list[int]:
-    """该用户全部会话 id（connect 自动 join 的一次查询，uk 口径同 list）。"""
-    rows = (
-        db.session.query(Conversation.id)
-        .filter(or_(Conversation.user_a_id == user_id, Conversation.user_b_id == user_id))
-        .all()
-    )
-    return [row[0] for row in rows]
 
 
 def _jti_revoked(jti: str | None) -> bool:
@@ -162,7 +151,7 @@ def register_socketio_handlers(socketio) -> None:
             raise ConnectionRefusedError(
                 err.message, {"code": err.error.code, "message": err.message}
             ) from None
-        join_ids = _conversation_ids_of(user.id)
+        join_ids = conversation_service.conversation_ids_of(user.id)
         for cid in join_ids:
             join_room(_room(cid))
         _SID_CTX[request.sid] = {"user_id": user.id, "conversation_ids": join_ids}
