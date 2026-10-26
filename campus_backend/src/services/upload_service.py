@@ -1,8 +1,9 @@
-"""上传域服务：商品图上传（五件套复用）与孤儿清理。
+"""上传域服务：图片上传（商品图 / 聊天图，五件套复用）与孤儿清理。
 
-上传经 ``common/uploads.validate_and_save(file, purpose="product")`` 落
-``uploads/product/<年月>/``；images 记录随本层事务提交。孤儿清理在应用
-启动时执行一次（app.py 装配，TESTING 跳过），日志输出结果。
+上传经 ``common/uploads.validate_and_save(file, purpose=...)`` 落
+``uploads/<purpose>/<年月>/``（商品图与聊天图目录规则同构）；images 记录
+随本层事务提交。孤儿清理在应用启动时执行一次（app.py 装配，TESTING 跳过），
+日志输出结果。
 """
 
 import logging
@@ -21,15 +22,26 @@ logger = logging.getLogger(__name__)
 ORPHAN_DEFAULT_HOURS = 24
 _CST = timezone(timedelta(hours=8))
 
+# 本服务受理的上传用途（与 routes/uploads.py 的 _PURPOSES 同值域；
+# avatar / student_card 经各自域服务直达 validate_and_save）
+SAVEABLE_PURPOSES = ("product", "image_message")
 
-def save_product_image(user, file_storage) -> Image:
-    """五件套校验落盘 + images 入库（owner=本人；发布前即孤儿）。
+# 管理员 9003 文案后缀（契约 uploads 409 example 逐字：管理员无交易
+# 能力，商品图与聊天图同口径——注意不是「无聊天能力」，勿与其他接口族混用）
+_ADMIN_DENY_LABELS = {"product": "商品图片", "image_message": "聊天图片"}
 
-    管理员一律 9003（无交易能力，与发布/编辑/收藏同口径）。
+
+def save_user_image(user, file_storage, purpose: str) -> Image:
+    """五件套校验落盘 + images 入库（owner=本人；purpose=product/image_message）。
+
+    管理员一律 9003（无交易能力，商品图与聊天图同口径，契约 409 examples）。
     """
     if user.role == "admin":
-        raise ApiError(ErrorCode.CONFLICT, message="管理员无交易能力，不能上传商品图片")
-    image = uploads.validate_and_save(file_storage, purpose="product")
+        raise ApiError(
+            ErrorCode.CONFLICT,
+            message=f"管理员无交易能力，不能上传{_ADMIN_DENY_LABELS[purpose]}",
+        )
+    image = uploads.validate_and_save(file_storage, purpose=purpose)
     image.owner_id = user.id
     db.session.add(image)
     db.session.commit()
@@ -37,13 +49,17 @@ def save_product_image(user, file_storage) -> Image:
 
 
 def cleanup_orphan_product_images(older_than_hours: int = ORPHAN_DEFAULT_HOURS) -> int:
-    """清理超龄无引用的商品图记录，返回清理数。
+    """清理超龄无引用的**商品图**记录，返回清理数。
 
     三分支：
     - 无引用且超龄且 path 无其他记录共享 → 删记录 + 删文件；
     - 无引用且超龄但 path 被其他 images 记录共享（哈希改名致内容去重）→
       仅删记录不删文件；
     - 有 product_images 引用或未超龄 → 保留。
+
+    聊天图（purpose=image_message）**不参与**本清理：无商品关联语义，
+    消息即消费方（消息发送后即被 chat_messages.content 引用）；残留
+    上传未发送的聊天图由 b6 种子/清账时统一复核（任务卡交付物 5）。
     """
     cutoff = datetime.now(_CST) - timedelta(hours=older_than_hours)
     referenced_ids = {row[0] for row in db.session.query(ProductImage.image_id).distinct()}
