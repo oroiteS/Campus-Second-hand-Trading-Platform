@@ -158,7 +158,7 @@ tags:
   - name: recommendations
     description: 首页个性化推荐（批次 2 建立）
   - name: uploads
-    description: 通用图片上传（批次 2 建立商品图用途；b4 聊天图复用扩展）
+    description: 通用图片上传（商品图用途批次 2 建立；聊天图用途批次 4 扩展）
   - name: orders
     description: 订单创建、支付、确认、取消与评价（批次 3 建立）
   - name: conversations
@@ -3559,7 +3559,7 @@ paths:
         `409 / 9003`）。当前用户参与的会话分页列表，按
         `last_message_at DESC, id DESC` 排序；**`last_message_at` 为
         NULL 的空会话恒排最后**
-        （`ORDER BY last_message_at IS NULL ASC, last_message_at DESC`）。
+        （`ORDER BY last_message_at IS NULL ASC, last_message_at DESC, id DESC`）。
 
         - `unread_count` 为「我」作为接收方在该会话的未读数：Redis
           聊天库 `chat:conv:{id}:meta` HASH 优先，读失败回源 MySQL

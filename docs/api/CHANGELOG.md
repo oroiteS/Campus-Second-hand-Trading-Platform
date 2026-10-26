@@ -27,6 +27,8 @@ _记录 `docs/api/` 下全部契约变更（[openapi.yaml](openapi.yaml) · [web
   - 新增 `components/schemas` 6 个：请求体 `ConversationCreateInput` / `MarkReadInput`；数据体 `ChatMessagePreview` / `ConversationSummary` / `ChatMessage` / `MarkReadData`；`ChatContentType` 沿用 0.1.0 既有枚举（值域一致，未重写）。
   - 新增 `tags`：`conversations`（会话创建、列表、历史消息与已读上报）。
   - 修订：`POST /uploads` `purpose` enum 扩展 `image_message`（0.3.0 预留兑现，description 改已兑现表述，409 示例补聊天图同口径——管理员无交易能力，不能上传聊天图片）；`components/responses/Forbidden` description 语境中立化（b3 遗留 #8，只动共享组件、不改任何接口错误矩阵）；标签规划行标注批次 4 已建立聊天域部分（`conversations`；`uploads` 的 `image_message` 用途批次 4 扩展）。
+  - 修订 `openapi.yaml` `GET /conversations` description（T1 建议 S-1，用户裁定返工）：排序括号注补全第三键 `id DESC`——完整口径 `ORDER BY last_message_at IS NULL ASC, last_message_at DESC, id DESC`，与批次计划 §3.1 排序口径逐字一致（仅补括号注，前句与接口行为描述未动）。
+  - 修订 `openapi.yaml` tags 段 uploads 行 description（T1 建议 S-2，用户裁定本批顺手修）：预留时态「批次 2 建立商品图用途；b4 聊天图复用扩展」改为已兑现时态「商品图用途批次 2 建立；聊天图用途批次 4 扩展」，对齐同段 tags 批次建立时态风格，语义与 `POST /uploads` description 兑现表述一致。
   - `websocket-事件.md` v0.1.0 → **v0.2.0**：批次 4 定稿清单 6 项全清——①事件字段级 schema 全表（文本 1–2000 字符、`client_msg_id` ≤64 等）；②`message:error` 失败语义（码与 REST 矩阵逐字一致，不落库不推送、无部分成功）；③房间模型（connect 自动 join 全部会话房间 + `conversation:join` 幂等 no-op）；④新增 S→C `conversation:read` 事件（已读同步）；⑤图片消息 `content`(null)+`image`(ImageRef) 双字段定稿（上行 `image_id`）；⑥断线重连 REST 补偿（不做离线汇总推送）；`typing` 维持 P2 预留。
 - 影响说明：
   - 双端共同：本版本即 b4 双端开发基线，契约冻结为 0.5.0（websocket 契约 v0.2.0 同批冻结，记入看板「契约冻结版本」列）；任一端发现契约缺陷 → 停手上报契约修订任务，不得私改。
