@@ -5,12 +5,17 @@
 起 4 库一组——0 聊天 / 1 评价 / 2 商品 / 3 系统。系统库固定 +3：登录
 限流 ``rate:login:{ip}`` 与 jti 黑名单 ``auth:blacklist:{jti}`` 落这里；
 商品库 +2：商品 detail/category 缓存（b2be）；向量重试队列落系统库
-+3（b2be2，任务卡「向量同步」节钉死）。
++3（b2be2，任务卡「向量同步」节钉死）；评价库 +1（b3be：评价列表 /
+统计缓存）；聊天库 +0（b4be：``chat:conv:{id}:recent`` / ``chat:conv:
+{id}:meta`` / ``chat:online:{user_id}`` 三类键，需求键表字面无 school 段
+——会话 id 全局唯一替代 school 前缀，b3 批次审查 S-3 同族备案）。
 """
 
 import redis as redis_lib
 from flask import current_app
 
+# 聊天库相对 REDIS_DB_BASE 的偏移（b4be：recent/meta/online 三类键）
+CHAT_DB_OFFSET = 0
 # 系统库相对 REDIS_DB_BASE 的偏移（既有 b1 调用点 get_redis() 的默认值）
 SYSTEM_DB_OFFSET = 3
 # 商品库相对 REDIS_DB_BASE 的偏移
