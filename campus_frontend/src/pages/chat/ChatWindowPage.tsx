@@ -143,7 +143,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
         setPage(data.page)
         setPages(data.pages)
         setMessages(data.items.slice().reverse().map(toWindowMessage))
-        // 历史就绪后上报已读（缺省 = 最新消息；空会话无需上报）
+        // 历史就绪后上报已读（缺省 = 最新消息；空会话无消息可报，对端首条回复经 NEW 增量路径覆盖）
         if (data.items.length > 0 && !initialMarkReadDoneRef.current) {
           initialMarkReadDoneRef.current = true
           reportRead(true)
@@ -247,10 +247,9 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
             errorText: null,
           },
         ])
-        // 窗口内新到消息立即上报已读（增量路径失败静默，下次进入自愈）
-        if (initialMarkReadDoneRef.current) {
-          reportRead(false)
-        }
+        // 窗口内新到消息立即上报已读（含空会话首条对端回复：进窗时无历史可报，
+        // 此处不设闸门条件，否则空会话场景角标 +1 永不清零；增量失败静默，下次进入自愈）
+        reportRead(false)
       }),
     )
 
@@ -291,6 +290,10 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
   }, [meId, conversationId, peer?.peer.id, reportRead])
 
   // ---- 滚动：贴底判定监听 + 新消息自动滚动（上翻暂停） ----
+  // 消息列表随 StateView 条件渲染（loading / error / 空态期间 children 不挂载，listRef 为 null），
+  // 依赖这些条件：loading 结束或空态解除后重试挂载；依赖 [] 时首挂载拿不到 listRef 且不再重试，
+  // 监听永不挂载 → stick 恒 true → 上翻被强制拉底
+  const listEmpty = messages == null || messages.length === 0
   useEffect(() => {
     const element = listRef.current
     if (!element) {
@@ -304,7 +307,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
     return () => {
       element.removeEventListener('scroll', onScroll)
     }
-  }, [])
+  }, [loading, listEmpty])
 
   const scrollToBottom = () => {
     const element = listRef.current
@@ -413,10 +416,18 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
       .then((data) => {
         setPage(data.page)
         setPages(data.pages)
-        setMessages((prev) => [
-          ...data.items.slice().reverse().map(toWindowMessage),
-          ...(prev ?? []),
-        ])
+        // 窗口期间新到消息会使倒序分页边界右移：prepend 前按服务端 id 去重，避免与已加载头部重叠
+        setMessages((prev) => {
+          const prevIds = new Set(
+            (prev ?? []).map((item) => item.id).filter((id): id is number => id != null),
+          )
+          const earlier = data.items
+            .filter((message) => !prevIds.has(message.id))
+            .slice()
+            .reverse()
+            .map(toWindowMessage)
+          return [...earlier, ...(prev ?? [])]
+        })
         // prepend 后恢复视口锚点（新增内容高度差）
         requestAnimationFrame(() => {
           const el = listRef.current
