@@ -306,21 +306,30 @@ class TestMessageSend:
     def test_text_message_routes_new_and_ack(
         self, ws, pair, conv_id, fake_redis
     ):
-        """message:new → 会话房间（对端）；message:ack → 发送者本人。"""
+        """message:new → 会话房间（发送者自动 join 在房内，含本人）；
+        message:ack → 仅发送者本人 sid。"""
         alice, bob = pair
         alice_client, bob_client = ws(alice), ws(bob)
         _drain(alice_client)
         _drain(bob_client)
         self._send(alice_client, conv_id, content="hi", client_msg_id="cid-42")
 
-        ack = _of(_drain(alice_client), "message:ack")
+        # threading 模式下 client.emit 同步执行 handler、事件在返回前已全部
+        # 入队：负向断言必须基于首次 drain 的完整事件列表过滤（二次 drain
+        # 恒空、无区分力——审查 B-1）
+        sender_events = _drain(alice_client)
+        peer_events = _drain(bob_client)
+
+        ack = _of(sender_events, "message:ack")
         assert len(ack) == 1
         assert ack[0]["client_msg_id"] == "cid-42"
         assert ack[0]["conversation_id"] == conv_id
         assert ack[0]["message_id"] > 0 and ack[0]["created_at"]
-        assert _of(_drain(alice_client), "message:new") == []  # 发送者不重复收 new
+        # 发送者自动 join 在房间内：会收到自己的 message:new（房间模型语义，
+        # emit to=房间含发送者；恰 1 条）
+        assert len(_of(sender_events, "message:new")) == 1
 
-        new = _of(_drain(bob_client), "message:new")
+        new = _of(peer_events, "message:new")
         assert len(new) == 1
         assert new[0] == {
             "conversation_id": conv_id,
@@ -331,7 +340,7 @@ class TestMessageSend:
             "image": None,
             "created_at": ack[0]["created_at"],
         }
-        assert _of(_drain(bob_client), "message:ack") == []  # 对端不收 ack
+        assert _of(peer_events, "message:ack") == []  # 对端不收 ack（首次 drain 实证）
 
         assert db.session.get(ChatMessage, ack[0]["message_id"]).content == "hi"
         assert fake_redis.llen(cs.recent_key(conv_id)) == 1
