@@ -1,0 +1,27 @@
+/* 在线状态点（三态：在线/离线/未知「?」；颜色走 tokens） */
+
+.online-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: var(--radius-full);
+  background-color: var(--color-success);
+}
+
+.online-dot--offline {
+  background-color: var(--color-text-disabled);
+}
+
+.online-dot--unknown {
+  width: auto;
+  min-width: 0.75rem;
+  padding: 0 var(--space-1);
+  color: var(--color-text-secondary);
+  background-color: var(--color-surface-variant);
+  border: 1px solid var(--color-border);
+  font-size: var(--text-xs);
+  line-height: 1;
+}
