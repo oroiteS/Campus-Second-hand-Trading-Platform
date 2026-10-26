@@ -111,3 +111,44 @@ _审查对象：feat/fe/b4-chat-ui @ 8a86dae3（基点 168aaa09，9 提交）· 
 整体质量高：api/socket 封装与 WS_EVENTS 双源一致、mock 回环时序同构、卸载卫生与发送竞态处理扎实、可达性与令牌纪律全绿、动态验证四件套零瑕疵。四处阻断均为局部确定性缺陷：B-1（mock 契约回归，一行修复）、B-2（effect 依赖一行级修复，mock 100% 可复现）、B-3（prepend 去重一行级修复，联调必现）、B-4（条件移除一行级修复，演示链路可复现）——均为最小修复方向明确的小改动，不涉及架构返工。
 
 **结论：不可进入复审**，待开发 agent 修复 B-1～B-4 后提交第 2 轮聚焦复审（建议聚焦复验四项 + 回归 C1 三件套）；建议项 S-1～S-4 可由开发自行裁量或随复审一并处理（均不阻断）。
+
+---
+
+# R2 复审（聚焦复审，同源审查者）
+
+_审查对象：feat/fe/b4-chat-ui `1efa0198..95c403ca`（恰 2 提交：22c94f95 B-1 / 95c403ca B-2+B-3+B-4；恰 2 文件 +25/−12，工作区干净）· 复审 agent：R1 阻断判定者同源实例 · 日期：2026-10-26 · R1 原文不动，本节为追加_
+
+## R2-1 阻断逐条复核（读 diff + 源码上下文，不依赖修复方自述）
+
+- **B-1 ✅ 已消除** — `mock/uploads.ts:89-94`：`isOwnedUpload` 增加 `item.purpose === 'product'` 条件，与 R1 指认点和最小修复方向一致，与 `isOwnedChatImage`（:96-99）口径对齐。缺陷路径封死验证：`purpose=image_message` 上传记录不再通过商品发布 `image_ids` 归属校验（消费方唯一：`mock/products.ts:467` 发布/编辑路径 → 9001 复演恢复，与契约 openapi.yaml:1170 同构）。
+- **B-2 ✅ 已消除** — `ChatWindowPage.tsx:296-310`：`listEmpty = messages == null || messages.length === 0`，滚动监听 deps `[]` → `[loading, listEmpty]`。挂载路径逐态推演：loading 态（children 不渲染，listRef null，提前 return）→ 非空加载成功（loading true→false 触发重跑，ol 已渲染，挂监听 ✅）；**空会话 → 发首条**（listEmpty true→false 触发重跑，恰为 B-4 链路 ✅）；error 态 → 重试成功路径同覆盖 ✅。上翻暂停恢复：scroll 事件实时翻转 `stickToBottomRef`，消息更新仅在贴底时滚底。
+- **B-3 ✅ 已消除** — `ChatWindowPage.tsx:420-430`：prepend 前构建 `prevIds`（`filter((id): id is number => id != null)` 类型谓词，乐观占位 id=null 天然排除），`data.items.filter(m => !prevIds.has(m.id))` 去重后反转 prepend。边界右移 k 条时恰好过滤 k 条重叠，无重无漏（多页推演至最旧端覆盖完整）。
+- **B-4 ✅ 已消除** — `ChatWindowPage.tsx:250-252`：NEW handler 去除闸门，无条件 `reportRead(false)`；初始加载路径不动（ref 仍防 StrictMode 重复首报）。链路闭环验证：空会话 → 我方发首条（B-2 修复保证此时滚动监听已挂）→ 对端回复 NEW → 无条件 markRead（缺省=最新）→ 成功后 `clearUnread` 清导航角标、mock 池 `readAt` 置位（全量口径同步归零）——R1 指认的「角标 +1 永不清零」路径封死。
+
+## R2-2 修复引入新问题核查
+
+- **B-2 重挂载副作用：无** — React effect 语义先 cleanup（上一次闭包 `removeEventListener`）后 setup；上次 `listRef` 为 null 的运行无监听也无 cleanup；挂上后 deps 再变（仅 error→重试的 loading 翻转，`listEmpty` 非空后单调 false）均对称换绑，无重复绑定、无泄漏。
+- **B-3 去重对合法边界：无误伤** — 翻页自身无重叠时（无并发新消息）filter 不删任何项（服务端分页天然不重复）；乐观占位转正后 id 虽入 prevIds，但 loadEarlier 拉取的是更早页、不含最新端消息，无冲突；全部重叠时 earlier 为空数组、prepend 无变化，锚定恢复 `scrollTop = scrollHeight − prevHeight + prevTop` 中高度差为 0，视口不动，无害。
+- **B-4 无条件上报对高频 NEW：行为可接受** — 每条到达消息触发一次 markRead（幂等、缺省=最新，真实后端单事务幂等置已读）；请求量与消息条数线性，聊天量级下无正确性问题，不做批量合并（YAGNI）；markRead 成功方 clearUnread，失败静默下次自愈（R1 已认可的裁量 3）。READ_SYNC 回环 reader_id=me 被 ChatWindowPage:258 过滤，不误更新自己的已读勾选。
+- **B-1 收窄对既有路径：零回归** — `UPLOADS` 为空数组初始化（`mock/uploads.ts:31`），无预置种子记录；全部记录经 `mockUploadImage` 写入且带 purpose 字段（:79），product 上传记录恒满足新条件；消费方仅 products.ts:467 一处，聊天侧走 `isOwnedChatImage` 不受影响。
+
+## R2-3 裁量偏离判定（2 处）
+
+- **偏离 1（B-2 deps 补 `listEmpty`）：合理完备化，采纳 ✅** — R1 方案 `[loading]` 确实不完备：StateView 的 **empty 分支**（`StateView.tsx:47-53` Empty 提前 return）同样不渲染 children，空会话在 loading 结束后 listRef 仍为 null——而「空会话 → 发首条」恰是 B-4 修复链路。修复方补 `listEmpty` 封住该缺口，且不引入新风险（见 R2-2）。此偏离优于 R1 原方案。
+- **偏离 2（不采纳「挂载后先同步一次贴底判定」）：论证成立，采纳 ✅** — 该建议在 R1 即为可选括号项；修复方论证正确：滚动监听 effect 声明先于自动滚动 effect，挂载即同步 onScroll 会以 `scrollTop=0`（编程滚底前）计算，历史消息 `scrollHeight − clientHeight ≥ 80` 时误判 stick=false，破坏「初始加载后首次到底」；`stickToBottomRef` 初始 true（:109）已覆盖首滚需求。不采纳无副作用。
+
+## R2-4 回归复跑记录
+
+| 项 | 结果 | 关键数字 |
+| --- | --- | --- |
+| 范围核验 `git diff 1efa0198..HEAD --stat` | ✅ 恰 2 文件 | uploads.ts +4/−2 · ChatWindowPage.tsx +21/−10，合计 +25/−12；工作区干净 |
+| `pnpm build` | ✅ 零错误 | ✓ built in 197ms |
+| `pnpm lint` | ✅ 0/0 | 91 文件 · 116 规则 |
+| `pnpm gen:api` 幂等 | ✅ 零漂移 | types.ts SHA-256 `ecf63ef3…3d45`，与 R1 基线逐字一致；`git status --porcelain` 空 |
+| 注释措辞核查 | ✅ | B-4 注释无 `initialMarkReadDoneRef` 字样；B-1/B-4 注释仅措辞更新，同 hunk 无逻辑变化 |
+
+## R2-5 结论
+
+**R1 四项阻断（B-1/B-2/B-3/B-4）全部消除，零新增阻断、零新增建议**（S-1～S-4 维持 R1 原状，不阻断、可裁量）。两处裁量偏离均判定为合理（偏离 1 优于 R1 原方案）。回归三件套全绿、契约类型零漂移、范围恰 2 文件无越界。
+
+**b4fe 端可判「零阻断待汇合」。**
