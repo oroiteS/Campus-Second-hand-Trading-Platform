@@ -18,6 +18,23 @@ _记录 `docs/api/` 下全部契约变更（[openapi.yaml](openapi.yaml) · [web
 
 ---
 
+## [0.5.0] - 2026-10-26 · 批次 4 · both
+
+- 操作人：b4api（契约增量任务 agent，分支 `feat/api/b4-chat-domain`，worktree `.worktree/b4api`；规格：[04-聊天域](../plan/04-聊天域.md)「契约增量全案」节）
+- 变更摘要：
+  - 新增 `openapi.yaml` 聊天域接口 4 个（`paths:`）：conversations 4——`GET /conversations`（会话列表，`last_message_at DESC, id DESC` 倒序、空会话恒排最后，`unread_count` 为本人作为接收方的未读数，Redis meta 优先回源 MySQL）、`POST /conversations`（创建或复用会话，`uk_user_pair` 幂等复用返回 200；校验链管理员 `9003` → 对端准入 `404 / 9002`（跨校 / 不存在 / 管理员 / 未认证对端统一，防探测）→ 与自己 `422 / 9001`）、`GET /conversations/{id}/messages`（历史消息分页，`created_at DESC, id DESC` 第一页为最新一页，非双方 / 不存在 `404 / 9002`）、`POST /conversations/{id}/read`（上报已读，body 可省略缺省最新消息；commit 后服务端 emit WS `conversation:read`）。
+  - 40xx 之外**零新增错误码**：50xx 段定性**无专属码**（最小码面口径走到极致），聊天域全部场景复用 `1004`（未认证准入）/ `9001`（字段校验，含与自己会话、消息体校验）/ `9002`（资源不存在或无权访问，含跨校对端、非会话双方）/ `9003`（资源状态冲突，含管理员无聊天能力）；错误码表 50xx 行与分段说明同步处置。
+  - 新增 `components/schemas` 6 个：请求体 `ConversationCreateInput` / `MarkReadInput`；数据体 `ChatMessagePreview` / `ConversationSummary` / `ChatMessage` / `MarkReadData`；`ChatContentType` 沿用 0.1.0 既有枚举（值域一致，未重写）。
+  - 新增 `tags`：`conversations`（会话创建、列表、历史消息与已读上报）。
+  - 修订：`POST /uploads` `purpose` enum 扩展 `image_message`（0.3.0 预留兑现，description 改已兑现表述，409 示例补聊天图同口径——管理员无交易能力，不能上传聊天图片）；`components/responses/Forbidden` description 语境中立化（b3 遗留 #8，只动共享组件、不改任何接口错误矩阵）；标签规划行标注批次 4 已建立聊天域部分（`conversations`；`uploads` 的 `image_message` 用途批次 4 扩展）。
+  - `websocket-事件.md` v0.1.0 → **v0.2.0**：批次 4 定稿清单 6 项全清——①事件字段级 schema 全表（文本 1–2000 字符、`client_msg_id` ≤64 等）；②`message:error` 失败语义（码与 REST 矩阵逐字一致，不落库不推送、无部分成功）；③房间模型（connect 自动 join 全部会话房间 + `conversation:join` 幂等 no-op）；④新增 S→C `conversation:read` 事件（已读同步）；⑤图片消息 `content`(null)+`image`(ImageRef) 双字段定稿（上行 `image_id`）；⑥断线重连 REST 补偿（不做离线汇总推送）；`typing` 维持 P2 预留。
+- 影响说明：
+  - 双端共同：本版本即 b4 双端开发基线，契约冻结为 0.5.0（websocket 契约 v0.2.0 同批冻结，记入看板「契约冻结版本」列）；任一端发现契约缺陷 → 停手上报契约修订任务，不得私改。
+  - 前端：重新生成 `src/api/types.ts`，新增 conversations 契约同构 mock 与 socket mock 回环（`src/api/socket.ts` 封装，本地回环对端支撑全程 `VITE_USE_MOCK=true` 零后端依赖）；`socket.io-client` 事件名与载荷以 websocket-事件.md v0.2.0 为源，不得硬编码散落组件；历史消息第一页为最新一页，前端反转渲染。
+  - 后端：按新段实现聊天域 4 接口（字段校验双端同源独立复验、`uk_user_pair` 规范化与幂等复用、跨校防探测、会话双方门禁）+ flask-socketio 事件层（握手四步校验链、自动 join 房间、`message:error` 失败回执、已读未读实时同步、Redis 聊天库缓存降级 MySQL 权威）+ uploads `purpose=image_message` 扩展。
+
+---
+
 ## [0.4.0] - 2026-10-24 · 批次 3 · both
 
 - 操作人：b3api（契约增量任务 agent，分支 `feat/api/b3-order-domain`，worktree `.worktree/b3api`；规格：[03-交易域](../plan/03-交易域.md)「契约增量全案」节）

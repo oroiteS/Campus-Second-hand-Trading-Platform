@@ -11,7 +11,7 @@ openapi: 3.0.3
 
 info:
   title: 校园二手交易平台 API
-  version: 0.4.0
+  version: 0.5.0
   description: |
     ## 总则
 
@@ -39,8 +39,9 @@ info:
 
     `code = 0` 成功；失败按模块分段。**已定义 10xx / 20xx / 30xx / 40xx /
     90xx 五段**（20xx 用户域段为批次 1 · v0.2.0 新增；30xx 商品域段为
-    批次 2 · v0.3.0 新增；40xx 交易域段为批次 3 · v0.4.0 新增），
-    50xx–60xx 段已预留，具体码随所属批次契约更新补全：
+    批次 2 · v0.3.0 新增；40xx 交易域段为批次 3 · v0.4.0 新增）；
+    50xx 聊天域段定性**无专属码**（批次 4 · v0.5.0：场景全部复用既有
+    码，见下行），60xx 管理域段已预留，具体码随所属批次契约更新补全：
 
     | code | HTTP | 含义 | 说明 |
     | --- | --- | --- | --- |
@@ -60,7 +61,7 @@ info:
     | 3001 | 409 | 商品状态不允许该操作 | 编辑 / 删除 / 上下架 / 收藏的前置状态不满足（如编辑 `trading` 商品、删除 `sold` 商品、收藏非 `on_sale` 商品）；`message` 说明当前状态与允许的操作 |
     | 3002 | 403 | 商品已被管理员强制下架 | 卖家对 `forced_off` 商品请求重新上架（仅管理员可恢复，批次 5 场景前置） |
     | 4001 | 409 | 评价期已过 | 订单完成后超过 30 天提交评价 |
-    | 50xx | — | 聊天域 | 批次 4 定义（会话/消息） |
+    | 50xx | — | 聊天域 | **无专属码**（批次 4 · v0.5.0）：复用 `1004`（未认证准入）/ `9001`（字段校验，含与自己会话、消息体校验）/ `9002`（资源不存在或无权访问，含跨校对端、非会话双方）/ `9003`（资源状态冲突，含管理员无聊天能力） |
     | 60xx | — | 管理域 | 批次 5 定义（审核/处置/统计/导入） |
     | 9001 | 422 | 参数校验失败 | `data` 可携带字段级错误列表 |
     | 9002 | 404 | 资源不存在或无权访问 | 含"非本校资源"场景；**不区分两种情况，防跨校探测** |
@@ -121,8 +122,9 @@ info:
     `auth`/`users`/`certification`/`schools`/`images`(批次1 已建立用户域部分) ·
     `products`/`categories`/`favorites`/`recommendations`(批次2 已建立商品域
     部分；`images` 的商品图用途批次 2 扩展) · `uploads`(批次2 新增通用
-    tag，b4 聊天图复用) · `orders`(批次3 已建立交易域部分) ·
-    `conversations`(批次4) ·
+    tag；`image_message` 聊天图用途批次 4 扩展) · `orders`(批次3 已建立
+    交易域部分) ·
+    `conversations`(批次4 已建立聊天域部分) ·
     `admin`(批次5)
 
 # ============================================================
@@ -159,6 +161,8 @@ tags:
     description: 通用图片上传（批次 2 建立商品图用途；b4 聊天图复用扩展）
   - name: orders
     description: 订单创建、支付、确认、取消与评价（批次 3 建立）
+  - name: conversations
+    description: 会话创建、列表、历史消息与已读上报（批次 4 建立）
 
 # 全局默认鉴权：标注「公开」的接口在路径内以 security: [] 覆盖
 security:
@@ -2129,7 +2133,8 @@ paths:
       description: |
         需登录且已通过校园认证（verified，学生；管理员上传一律
         `409 / 9003`，message 说明管理员无交易能力）。`multipart/form-data`：
-        `file` 单文件 + `purpose` form 字段（本批次仅 `product`）。
+        `file` 单文件 + `purpose` form 字段（`product` 商品图 /
+        `image_message` 聊天图，两种用途同一接口、同一套校验）。
 
         - 五件套校验（见总则「通用格式约定」）：扩展名 + MIME + 大小
           （≤ 5 MB）+ 内容魔数嗅探（PNG 8 字节签名 / JPEG SOI / WEBP
@@ -2137,7 +2142,9 @@ paths:
           `data.fields.file` 携带原因。
         - 实体落 `uploads/product/<年月>/`，文件名改写为内容哈希；
           `owner_id` 记录；**发布前图片无商品关联**（孤儿，见清理策略）。
-        - b4 聊天图复用本接口扩展 `purpose=image_message`。
+        - `purpose=image_message` 聊天图（0.3.0 预留，批次 4 已兑现）：
+          校验与商品图同口径；上传返回的图片 id 即 WS `message:send`
+          （`content_type=image`）的 `image_id`。
       requestBody:
         required: true
         content:
@@ -2152,8 +2159,8 @@ paths:
                   description: 图片文件（jpg/png/webp，≤ 5 MB，五件套校验）。
                 purpose:
                   type: string
-                  enum: [product]
-                  description: 上传用途；本批次仅 product（商品图），b4 扩展 image_message（聊天图）。
+                  enum: [product, image_message]
+                  description: 上传用途：product 商品图（批次 2 起）/ image_message 聊天图（批次 4 起，复用同一上传与五件套校验）。
             encoding:
               file:
                 contentType: image/jpeg, image/png, image/webp
@@ -2180,15 +2187,24 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '409':
-          description: 管理员上传拒绝（code 9003；管理员无交易能力）。
+          description: 管理员上传拒绝（code 9003；管理员无交易能力，商品图与聊天图同口径）。
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-              example:
-                code: 9003
-                message: 管理员无交易能力，不能上传商品图片
-                data: null
+              examples:
+                product:
+                  summary: 管理员上传商品图
+                  value:
+                    code: 9003
+                    message: 管理员无交易能力，不能上传商品图片
+                    data: null
+                image_message:
+                  summary: 管理员上传聊天图
+                  value:
+                    code: 9003
+                    message: 管理员无交易能力，不能上传聊天图片
+                    data: null
         '422':
           description: 文件类型 / 大小 / 魔数不符（code 9001；data.fields.file 携带原因）。
           content:
@@ -3527,6 +3543,427 @@ paths:
                 message: 用户不存在
                 data: null
 
+  # ============================================================
+  # 聊天域（批次 4 · v0.5.0）：conversations
+  # 发消息走 WebSocket（见 docs/api/websocket-事件.md v0.2.0），
+  # REST 仅承担会话管理、历史拉取与已读上报。
+  # ============================================================
+
+  /conversations:
+    get:
+      tags: [conversations]
+      operationId: listConversations
+      summary: 会话列表
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。当前用户参与的会话分页列表，按
+        `last_message_at DESC, id DESC` 排序；**`last_message_at` 为
+        NULL 的空会话恒排最后**
+        （`ORDER BY last_message_at IS NULL ASC, last_message_at DESC`）。
+
+        - `unread_count` 为「我」作为接收方在该会话的未读数：Redis
+          聊天库 `chat:conv:{id}:meta` HASH 优先，读失败回源 MySQL
+          `COUNT(read_at IS NULL AND receiver_id = 我)`（MySQL 权威，
+          缓存降级不影响正确性）。
+        - 重连后的会话与未读数拉取即 WebSocket 离线补偿的 REST 路径
+          （服务端不做离线汇总推送，见 websocket-事件.md v0.2.0）。
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: 会话分页列表（最后消息倒序，空会话恒排最后）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PaginatedData'
+                          - type: object
+                            properties:
+                              items:
+                                type: array
+                                items:
+                                  $ref: '#/components/schemas/ConversationSummary'
+              example:
+                code: 0
+                message: ok
+                data:
+                  items:
+                    - id: 501
+                      peer:
+                        id: 2
+                        display_name: 小明-示例大学(东校区)
+                        nickname: 小明
+                        auth_status: approved
+                        role: student
+                      last_message:
+                        message_id: 9003
+                        sender_id: 2
+                        content_type: text
+                        content: 键盘还在吗？周末可以面交吗
+                        created_at: '2026-10-26T10:05:00+08:00'
+                      unread_count: 1
+                      created_at: '2026-10-25T21:30:00+08:00'
+                    - id: 502
+                      peer:
+                        id: 3
+                        display_name: 小李-示例大学(东校区)
+                        nickname: 小李
+                        auth_status: approved
+                        role: student
+                      last_message: null
+                      unread_count: 0
+                      created_at: '2026-10-26T09:40:00+08:00'
+                  page: 1
+                  page_size: 20
+                  total: 2
+                  pages: 1
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 管理员无聊天能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9003
+                message: 管理员无聊天能力，不能查看会话列表
+                data: null
+        '422':
+          description: 查询参数无效（code 9001；page / page_size 非法等）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9001
+                message: 参数校验失败
+                data:
+                  fields:
+                    page_size: 每页条数不得超过 100
+    post:
+      tags: [conversations]
+      operationId: createConversation
+      summary: 创建或复用会话（幂等）
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。以当前用户与 `peer_id` 对端创建用户对维度单
+        会话；同一对用户全局仅一条会话线（`user_a_id < user_b_id`
+        唯一约束 `uk_user_pair`，FR-CHT-02）。
+
+        - 校验链（顺序对齐 b2 / b3 先例）：管理员 `9003` → 对端存在
+          且为本校 `approved` 学生否则 `404 / 9002`（跨校 / 不存在 /
+          管理员 / 未认证对端统一本码，不可区分，防探测）→ 与自己
+          发起 `422 / 9001`（`data.fields.peer_id`）→ 按
+          `user_a_id < user_b_id` 规范化查 `uk_user_pair`。
+        - 已存在会话**直接复用返回 200**（幂等，FR-CHT-03）；不存在
+          则创建（两表冗余 `school_id` = 双方共同学校）。
+        - 新建会话 `last_message` 为 null、`unread_count` 为 0；商品
+          详情页「联系卖家」与用户主页「发消息」入口即调本接口，取
+          会话 id 后进入聊天窗口。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConversationCreateInput'
+            example:
+              peer_id: 2
+      responses:
+        '200':
+          description: 会话就绪（新建或复用均返回 200；前端据 `last_message` 是否为 null 区分空会话）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ConversationSummary'
+              examples:
+                reused:
+                  summary: 复用已有会话（幂等，会话内已有消息）
+                  value:
+                    code: 0
+                    message: ok
+                    data:
+                      id: 501
+                      peer:
+                        id: 2
+                        display_name: 小明-示例大学(东校区)
+                        nickname: 小明
+                        auth_status: approved
+                        role: student
+                      last_message:
+                        message_id: 9003
+                        sender_id: 2
+                        content_type: text
+                        content: 键盘还在吗？周末可以面交吗
+                        created_at: '2026-10-26T10:05:00+08:00'
+                      unread_count: 1
+                      created_at: '2026-10-25T21:30:00+08:00'
+                created:
+                  summary: 新建空会话（尚未发消息）
+                  value:
+                    code: 0
+                    message: ok
+                    data:
+                      id: 503
+                      peer:
+                        id: 4
+                        display_name: 小王-示例大学(东校区)
+                        nickname: 小王
+                        auth_status: approved
+                        role: student
+                      last_message: null
+                      unread_count: 0
+                      created_at: '2026-10-26T11:20:00+08:00'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 对端不存在 / 跨校 / 管理员 / 未认证对端（code 9002；统一本码不可区分，防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 对方不存在或不可发起会话
+                data: null
+        '409':
+          description: 管理员无聊天能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9003
+                message: 管理员无聊天能力，不能发起会话
+                data: null
+        '422':
+          description: 字段校验失败（code 9001；与自己发起会话等，data.fields.peer_id 携带原因）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9001
+                message: 参数校验失败
+                data:
+                  fields:
+                    peer_id: 不能与自己发起会话
+
+  /conversations/{id}/messages:
+    get:
+      tags: [conversations]
+      operationId: listConversationMessages
+      summary: 历史消息（分页）
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。仅**会话双方**可拉取；非双方 / 不存在一律
+        `404 / 9002`（防探测；会话双方必同校，无跨校分支）。
+
+        - 排序：`created_at DESC, id DESC`（新→旧，**第一页为最新
+          一页**；前端反转渲染，翻更早页 = 下一页，与契约分页惯例
+          一致）。
+        - 第一页（≤ 50 条且无更早消息时）可直读 Redis 聊天库
+          `chat:conv:{id}:recent` LIST 加速（实现裁量），结果与
+          MySQL 全量持久化一致。
+        - 重连后的历史消息补拉即 WebSocket 离线补偿的 REST 路径
+          （服务端不做离线汇总推送）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 会话 id。
+          schema:
+            type: integer
+            format: int64
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: 历史消息分页列表（created_at DESC, id DESC，第一页为最新一页）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PaginatedData'
+                          - type: object
+                            properties:
+                              items:
+                                type: array
+                                items:
+                                  $ref: '#/components/schemas/ChatMessage'
+              example:
+                code: 0
+                message: ok
+                data:
+                  items:
+                    - id: 9003
+                      conversation_id: 501
+                      sender_id: 2
+                      content_type: text
+                      content: 键盘还在吗？周末可以面交吗
+                      created_at: '2026-10-26T10:05:00+08:00'
+                      read_at: null
+                    - id: 9002
+                      conversation_id: 501
+                      sender_id: 1
+                      content_type: image
+                      content: null
+                      image:
+                        id: 88
+                        url: /api/images/88
+                      created_at: '2026-10-26T10:04:20+08:00'
+                      read_at: '2026-10-26T10:05:30+08:00'
+                  page: 1
+                  page_size: 20
+                  total: 2
+                  pages: 1
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 会话不存在或非会话双方（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 会话不存在
+                data: null
+        '409':
+          description: 管理员无聊天能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9003
+                message: 管理员无聊天能力，不能查看聊天记录
+                data: null
+        '422':
+          description: 查询参数无效（code 9001；page / page_size 非法等）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9001
+                message: 参数校验失败
+                data:
+                  fields:
+                    page: 页码须为不小于 1 的整数
+
+  /conversations/{id}/read:
+    post:
+      tags: [conversations]
+      operationId: markConversationRead
+      summary: 上报已读
+      description: |
+        需登录且已通过校园认证（verified，学生；管理员触发一律
+        `409 / 9003`）。仅**会话双方**可调用；非双方 / 不存在一律
+        `404 / 9002`（防探测）。进入会话窗口时上报已读（FR-CHT-05）。
+
+        - 行为：该会话中「对方发给我」且 `id ≤ last_message_id` 且
+          `read_at IS NULL` 的消息置 `read_at = now`（单事务）；Redis
+          聊天库 `chat:conv:{id}:meta` 我的未读字段清零（失败仅日志，
+          MySQL 权威）；commit 后向会话房间 emit S→C
+          `conversation:read`（载荷见 websocket-事件.md v0.2.0），对端
+          据此把「我发给 TA」的消息渲染为已读。
+        - `last_message_id` 缺省 = 该会话最新消息 id（进入窗口整窗
+          已读的常态用法）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: 会话 id。
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarkReadInput'
+            example:
+              last_message_id: 9003
+      responses:
+        '200':
+          description: 上报成功（unread_count 恒为 0）。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/MarkReadData'
+              example:
+                code: 0
+                message: ok
+                data:
+                  conversation_id: 501
+                  unread_count: 0
+                  last_read_message_id: 9003
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: 会话不存在或非会话双方（code 9002；防探测）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9002
+                message: 会话不存在
+                data: null
+        '409':
+          description: 管理员无聊天能力（code 9003）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9003
+                message: 管理员无聊天能力，不能上报已读
+                data: null
+        '422':
+          description: 字段校验失败（code 9001；last_message_id 非该会话内已存在的消息 id 等）。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                code: 9001
+                message: 参数校验失败
+                data:
+                  fields:
+                    last_message_id: 已读截止消息 id 须为该会话内已存在的消息
+
 # ============================================================
 
 components:
@@ -3570,7 +4007,10 @@ components:
             message: 登录已过期，请重新登录
             data: null
     Forbidden:
-      description: 未通过校园认证或无管理员权限（code 1004 / 1005）。
+      description: |
+        鉴权通过后的准入校验未通过（code 1004 / 1005）。具体准入语义
+        （校园认证准入线、角色限制等）随域而异，以各接口 `description`
+        为准，本共享组件不绑定单一语境。
       content:
         application/json:
           schema:
@@ -4556,6 +4996,140 @@ components:
           type: string
           format: date-time
           description: 流转时间（ISO 8601，+08:00）。
+
+    # -- 聊天域数据与请求体（批次 4 · v0.5.0 · 字段校验双端同源：后端独立复验，前端表单预检；失败统一 422 / 9001） --
+    ConversationCreateInput:
+      type: object
+      description: 创建 / 复用会话请求体（幂等：同一对用户已存在会话直接复用返回）。
+      required: [peer_id]
+      properties:
+        peer_id:
+          type: integer
+          format: int64
+          description: |
+            对端用户 id；须存在、本校、`approved` 学生且非本人（服务端
+            校验；跨校 / 不存在 / 管理员 / 未认证对端统一 `404 / 9002`，
+            防探测）。
+
+    ChatMessagePreview:
+      type: object
+      description: |
+        会话列表「最后一条消息」摘要；字段与 WebSocket `message:new`
+        载荷逐一对齐（websocket-事件.md v0.2.0）。
+      required: [message_id, sender_id, content_type, content, created_at]
+      properties:
+        message_id:
+          type: integer
+          format: int64
+        sender_id:
+          type: integer
+          format: int64
+        content_type:
+          $ref: '#/components/schemas/ChatContentType'
+        content:
+          type: string
+          nullable: true
+          description: 文本消息为原文（1–2000 字符）；图片消息为 null（图片走 image 字段）。
+        image:
+          allOf:
+            - $ref: '#/components/schemas/ImageRef'
+          nullable: true
+          description: 图片消息携带的图片引用（`<img>` 经图片 Cookie 通道可渲染）；文本消息为 null。
+        created_at:
+          type: string
+          format: date-time
+          description: 发送时间（ISO 8601，+08:00）。
+
+    ConversationSummary:
+      type: object
+      description: 会话列表条目（创建 / 复用会话的响应同型）。
+      required: [id, peer, unread_count, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        peer:
+          $ref: '#/components/schemas/UserSummary'
+        last_message:
+          allOf:
+            - $ref: '#/components/schemas/ChatMessagePreview'
+          nullable: true
+          description: 尚无消息的空会话为 null（发起后未发消息场景）。
+        unread_count:
+          type: integer
+          minimum: 0
+          description: 查看者本人作为接收方的未读数（Redis 聊天库 meta 优先，回源 MySQL COUNT）。
+        created_at:
+          type: string
+          format: date-time
+          description: 会话创建时间（ISO 8601，+08:00）。
+
+    ChatMessage:
+      type: object
+      description: |
+        历史消息条目（`GET /conversations/{id}/messages` 列表元素）；
+        字段与 WebSocket `message:new` 载荷逐一对齐，另含
+        `conversation_id` 与已读时间 `read_at`。
+      required: [id, conversation_id, sender_id, content_type, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: 消息 id。
+        conversation_id:
+          type: integer
+          format: int64
+        sender_id:
+          type: integer
+          format: int64
+        content_type:
+          $ref: '#/components/schemas/ChatContentType'
+        content:
+          type: string
+          nullable: true
+          description: 文本消息为原文（1–2000 字符）；图片消息为 null（图片走 image 字段）。
+        image:
+          allOf:
+            - $ref: '#/components/schemas/ImageRef'
+          nullable: true
+          description: 图片消息携带的图片引用（`<img>` 经图片 Cookie 通道可渲染）；文本消息为 null。
+        created_at:
+          type: string
+          format: date-time
+          description: 发送时间（ISO 8601，+08:00）。
+        read_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 对方已读时间；未读为 null（发送方据此渲染已读态）。
+
+    MarkReadInput:
+      type: object
+      description: 上报已读请求体（整体可省略：缺省即该会话最新消息）。
+      properties:
+        last_message_id:
+          type: integer
+          format: int64
+          description: |
+            已读截止消息 id：该会话中「对方发给我」且 id ≤ 本值且未读的
+            消息一并置已读；缺省 = 该会话最新消息 id。
+
+    MarkReadData:
+      type: object
+      description: 上报已读数据体。
+      required: [conversation_id, unread_count, last_read_message_id]
+      properties:
+        conversation_id:
+          type: integer
+          format: int64
+        unread_count:
+          type: integer
+          minimum: 0
+          description: 上报后恒为 0。
+        last_read_message_id:
+          type: integer
+          format: int64
+          description: 实际生效的已读截止消息 id（缺省调用时为该会话最新消息 id）。
 
     # -- 业务枚举（值域由需求分析状态机定死，双端不得私改） --
     Role:
