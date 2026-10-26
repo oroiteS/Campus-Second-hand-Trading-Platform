@@ -86,9 +86,11 @@ export function findMockUpload(id: number): MockUpload | undefined {
   return UPLOADS.find((item) => item.id === id)
 }
 
-/** image_ids 归属校验：须为该用户本人上传的图片 */
+/** image_ids 归属校验：须为该用户本人 purpose=product 上传（契约 1170：商品图仅限商品发布引用） */
 export function isOwnedUpload(id: number, ownerId: number): boolean {
-  return UPLOADS.some((item) => item.id === id && item.ownerId === ownerId)
+  return UPLOADS.some(
+    (item) => item.id === id && item.ownerId === ownerId && item.purpose === 'product',
+  )
 }
 
 /** 聊天图片引用校验：须为该用户本人 purpose=image_message 上传（WS message:send 9001 复演） */
