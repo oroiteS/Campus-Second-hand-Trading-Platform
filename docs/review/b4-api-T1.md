@@ -138,3 +138,43 @@ WS 侧同源约束（`client_msg_id` ≤64、文本 1–2000、`content_type ∈
 **零阻断 · 2 建议（S-1/S-2 均为措辞级，不要求本批返工）。**
 
 b93618df 与规格「契约增量全案」§1–§7 及 15 项定稿决策点逐条相符：范围恰三文件单提交、4 接口逐字段合规、6 schema required 零漂移、305 处 `$ref` 零悬空、111 个 example 与 schema 全量自洽、双契约交叉一致、`typing` P2 红线干净、类型生成可复现。**本报告零阻断，可按流程汇报用户（G1）。** 建议两项移交主 agent 记录，供后续契约修订顺手清账。
+
+---
+
+## 五、聚焦复审 R2（S-1/S-2 建议修复 · 追加于 2026-10-26）
+
+_审查对象：修复提交 `b2cac9ca`（`fix(api): b4api T1 建议修复（S-1 排序三键补全 + S-2 uploads tag 时态兑现）`，父提交 `c87f81d4` 即本报告 T1 提交）· 聚焦理由：两处措辞级微改、无行为语义，T1 全量重跑于同日完成，本次仅做定点核验 + 全量快检（引用/operationId/类型生成）。_
+
+### R2-1 范围核验 —— ✅ 通过
+
+- 修复提交本身（`git show b2cac9ca --numstat`，父 `c87f81d4`）：**恰两文件 +4/−2**——`docs/api/openapi.yaml +2/−2`、`docs/api/CHANGELOG.md +2/−0`，与上报一致。
+- 口径澄清：`b93618df..b2cac9ca` 区间 numstat 多出 `docs/review/b4-api-T1.md +140`，系区间内含本报告的 T1 提交 `c87f81d4`（审查链正常组成），**非修复提交越界**；websocket-事件.md 在区间内逐提交核验**零触碰**（`git diff b93618df..b2cac9ca -- "docs/api/websocket-事件.md"` 空输出）；批次计划 `docs/plan/04-聊天域.md` 同样零触碰。
+- 未 rebase/amend：`git merge-base --is-ancestor b93618df b2cac9ca` 成立，`b93618df` tree hash 未变（`dfedc1111fe7…`），工作区干净。
+
+### R2-2 [S-1] 排序括号注三键补全 —— ✅ 通过
+
+- openapi.yaml:3562 现为完整三键：`（ORDER BY last_message_at IS NULL ASC, last_message_at DESC, id DESC）`（diff 单 hunk 单行，`@@ -3559,7 +3559,7 @@`，行号未漂移）。
+- 前句「按 `last_message_at DESC, id DESC` 排序」与 `unread_count` 行为描述零改动（diff 上下文逐行核实，sed L3555-3564 在证）；YAML 断言脚本证实 description 含三键串。
+
+### R2-3 [S-2] uploads tag 时态兑现 —— ✅ 通过
+
+- openapi.yaml:161 现为「通用图片上传（商品图用途批次 2 建立；聊天图用途批次 4 扩展）」——已兑现时态，无「b4 聊天图复用」预留字样（YAML 断言在证）。
+- 与同段时态风格一致：orders 行「（批次 3 建立）」、conversations 行「（批次 4 建立）」（L162-165）；与 `POST /uploads` description「0.3.0 预留，批次 4 已兑现」表述无矛盾；未引入新用途/新承诺（purpose enum 仍 `[product, image_message]`，diff 未触）。
+
+### R2-4 CHANGELOG 恰补两行 —— ✅ 通过
+
+- L30/L31 恰两行，分别标注「T1 建议 S-1，用户裁定返工」「T1 建议 S-2，用户裁定本批顺手修」，内容与实际 diff 逐字对应。
+- 版本不 bump：`info.version` 仍 0.5.0（L14，diff 0 处 version 变更），条目头仍 `[0.5.0] - 2026-10-26 · 批次 4 · both`；hunk `@@ -27,6 +27,8 @@` 落在 0.5.0 条目内，**0.4.0 及更早条目零触碰**。
+
+### R2-5 复跑 —— ✅ 通过
+
+- `python3 yaml.safe_load` 解析通过，version 0.5.0；快检 operationId 43 全唯一。
+- 主仓 `pnpm exec openapi-typescript ../.worktree/b4api/docs/api/openapi.yaml -o /tmp/b4api-t1-r2-types.ts` → **exit 0**（7.13.0），产物含全部新类型名。
+
+### R2 独立表态：修复后契约与批次计划 §3.1 的字面偏差
+
+开发备注属实：批次计划 §3.1（04-聊天域.md:133）括号注本身即两键 `（ORDER BY last_message_at IS NULL ASC, last_message_at DESC）`，完整三键在同句前半「按 `last_message_at DESC`、`id DESC` 排序」。**我的判定：本修复属「规格措辞收严」，偏差可接受，且不需要主 agent 修订批次计划原文（可选加一行勘误注记）。** 理由：① 计划原文同句前半已含第三键口径，括号注只是该句的 SQL 示意——契约修复是把同句既有口径显式并入括号注，语义零变化，且使契约单句自洽（T1 的 S-1 正是指出照抄会带来两处皆不完整的实现歧义风险）；② 计划「并发要点」明定**冻结后的契约是双端唯一事实源**，计划文档是编写期工件，冻结版契约的措辞收严不构成契约-规格冲突；③ 流程合法：用户裁定 + CHANGELOG 双行留痕 + T1/R2 双审留痕，可追溯。若主 agent 愿意消除字面差异，建议以看板/计划文档**一行勘误注记**（「§3.1 括号注两键系省写，完整三键以 0.5.0 契约 L3562 为准，见 b2cac9ca」）替代修订原文——成本更低且不重开已定稿文档；不加亦可，R2 本节即留痕。
+
+### R2 结论
+
+**零阻断 · 0 新建议。** S-1/S-2 修复与上报完全一致、范围恰两文件 +4/−2、CHANGELOG 留痕合规、复跑全绿；R2 后本报告累计结论不变：**零阻断，可汇报用户（G1）**。
