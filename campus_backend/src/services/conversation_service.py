@@ -1,0 +1,568 @@
+"""聊天域服务（b4be）：会话创建复用 / 列表 / 历史消息 / 已读 / 发送 / 成员校验。
+
+事务与缓存口径（任务卡「内部行为契约」，签名不得偏离）：
+
+- **消息权威序**（FR-CHT-04）：MySQL 单事务（INSERT chat_messages +
+  UPDATE conversations.last_message_id/at）→ **commit 成功后**才 Redis
+  （recent LPUSH+LTRIM 0 49、meta 对端未读 HINCRBY 与 last_message 覆写，
+  失败仅日志）→ emit（WS 层先 message:new 后 message:ack）；
+- **会话规范化唯一**（FR-CHT-02）：读写两侧统一 ``user_a_id=min(我,对端)``、
+  ``user_b_id=max``，``uk_user_pair`` 兜底并发双开（IntegrityError 回滚后
+  转复用 200）；
+- **mark_read**：单事务批量置 ``read_at`` + Redis meta 我的未读清零与
+  recent 已读态同步（失败仅日志，MySQL 权威）；``conversation:read`` 的
+  emit 由调用方（REST 路由 / WS handler）负责；
+- **unread**：Redis meta 优先（按视角选 unread_a/unread_b 字段），读失败或
+  字段缺失回源 MySQL COUNT（降级不影响正确性，决策点 11）；
+- 防探测：非双方 / 不存在 / 跨校对端一律 404/9002；管理员 9003
+  （无聊天能力，契约 0.5.0）。
+"""
+
+import json
+import logging
+
+from flask import current_app
+from sqlalchemy import func, or_
+from sqlalchemy import update as sa_update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
+
+from src.common import redis_client
+from src.common.auth import scoped_key
+from src.common.errors import ApiError, ErrorCode
+from src.common.redis_client import CHAT_DB_OFFSET
+from src.common.scope import scoped_query
+from src.model import (
+    CHAT_CONTENT_TYPES,
+    ChatMessage,
+    Conversation,
+    Image,
+    User,
+    cst_now,
+    db,
+    iso8,
+)
+
+logger = logging.getLogger(__name__)
+
+# ---- 契约常量（决策点 13 / §链.2）----
+# 文本消息 content 上限（1–2000 字符）
+CONTENT_MAX_CHARS = 2000
+# client_msg_id 上限（UUID 字符串 ≤64）
+CLIENT_MSG_ID_MAX = 64
+# recent LIST 保留条数（LPUSH + LTRIM 0 49，需求键表字面）
+RECENT_MAX_ITEMS = 50
+
+# 列表预载（peer 两侧头像 + last_message；peer 序列化走 User.to_summary_dict）
+SUMMARY_LOADS = (
+    selectinload(Conversation.user_a).selectinload(User.avatar),
+    selectinload(Conversation.user_b).selectinload(User.avatar),
+    selectinload(Conversation.last_message),
+)
+
+
+# ---- 错误助手 ----
+
+
+def _fields_error(fields: dict[str, str]) -> ApiError:
+    return ApiError(ErrorCode.VALIDATION_ERROR, data={"fields": fields})
+
+
+def conversation_not_found() -> ApiError:
+    """防探测统一口径：会话不存在 / 非双方一律 404/9002。"""
+    return ApiError(ErrorCode.NOT_FOUND, message="会话不存在")
+
+
+def peer_not_found() -> ApiError:
+    """对端不可发起（不存在 / 跨校 / 管理员 / 未认证，不可区分防探测）。"""
+    return ApiError(ErrorCode.NOT_FOUND, message="对方不存在或不可发起会话")
+
+
+def admin_rejected(action: str) -> ApiError:
+    """管理员无聊天能力（契约 conversations 各接口 9003 示例文案）。"""
+    return ApiError(ErrorCode.CONFLICT, message=f"管理员无聊天能力，不能{action}")
+
+
+# ---- Redis 键（聊天库；需求键表字面，无 school 段——会话 id 全局唯一）----
+
+
+def recent_key(conversation_id: int) -> str:
+    return scoped_key("chat:conv", conversation_id, "recent")
+
+
+def meta_key(conversation_id: int) -> str:
+    return scoped_key("chat:conv", conversation_id, "meta")
+
+
+def _unread_field(conversation: Conversation, viewer_id: int) -> str:
+    """视角 → meta 未读字段名（unread_a = user_a 作为接收方的未读数）。"""
+    return "unread_a" if viewer_id == conversation.user_a_id else "unread_b"
+
+
+def _chat_redis():
+    return redis_client.get_redis(CHAT_DB_OFFSET)
+
+
+# ---- unread（meta 优先，回源 MySQL）----
+
+
+def unread_count(conversation: Conversation, viewer_id: int) -> int:
+    """「我」作为接收方在该会话的未读数（契约 ConversationSummary.unread_count）。
+
+    Redis meta HASH 优先；读失败 / 键或字段缺失回源 MySQL COUNT（权威，
+    降级不影响正确性）。值域防御负数（缓存脏值不透出）。
+    """
+    try:
+        meta = _chat_redis().hgetall(meta_key(conversation.id))
+        raw = meta.get(_unread_field(conversation, viewer_id))
+        if raw is not None:
+            return max(int(raw), 0)
+    except Exception as exc:  # noqa: BLE001 - 降级回源（决策点 11）
+        current_app.logger.warning(
+            "未读数缓存读取失败（回源 MySQL）conversation_id=%s: %s", conversation.id, exc
+        )
+    count = (
+        db.session.query(func.count(ChatMessage.id))
+        .filter(
+            ChatMessage.conversation_id == conversation.id,
+            ChatMessage.receiver_id == viewer_id,
+            ChatMessage.read_at.is_(None),
+        )
+        .scalar()
+    )
+    return int(count or 0)
+
+
+# ---- 成员校验（REST / WS 共用）----
+
+
+def check_membership(user: User, conversation_id: int) -> Conversation:
+    """取会话并校验双方身份；非双方 / 不存在一律 404/9002（防探测）。"""
+    if isinstance(conversation_id, bool) or not isinstance(conversation_id, int):
+        raise _fields_error({"conversation_id": "会话 id 必须为整数"})
+    conversation = db.session.get(Conversation, conversation_id)
+    if conversation is None or user.id not in (conversation.user_a_id, conversation.user_b_id):
+        raise conversation_not_found()
+    return conversation
+
+
+# ---- 创建 / 复用（幂等，FR-CHT-03）----
+
+
+def _find_pair(user_a_id: int, user_b_id: int) -> Conversation | None:
+    """按规范化用户对查会话（读写两侧同一 min/max 口径）。"""
+    return (
+        db.session.query(Conversation)
+        .filter(Conversation.user_a_id == user_a_id, Conversation.user_b_id == user_b_id)
+        .first()
+    )
+
+
+def get_or_create(user: User, payload: dict) -> dict:
+    """创建或复用会话（幂等）：校验链 → 规范化查复用 → uk 撞库转复用。
+
+    校验链（契约顺序对齐 b2/b3 先例）：管理员 9003 → 对端存在且本校
+    ``approved`` 学生否则 404/9002（跨校 / 不存在 / 管理员 / 未认证对端
+    统一不可区分）→ 与自己 9001（``data.fields.peer_id``）。创建时冗余
+    ``school_id``（双方共同学校）；返回 ConversationSummary 组装。
+    """
+    if user.role == "admin":
+        raise admin_rejected("发起会话")
+    if not isinstance(payload, dict):
+        raise _fields_error({"body": "请求体必须为 JSON 对象"})
+    peer_id = payload.get("peer_id")
+    if isinstance(peer_id, bool) or not isinstance(peer_id, int):
+        raise _fields_error({"peer_id": "对端用户 id 必须为整数"})
+    peer = db.session.get(User, peer_id)
+    if (
+        peer is None
+        or peer.role != "student"
+        or peer.auth_status != "approved"
+        or peer.school_id is None
+        or peer.school_id != user.school_id
+    ):
+        raise peer_not_found()
+    if peer.id == user.id:
+        raise _fields_error({"peer_id": "不能与自己发起会话"})
+    user_a_id, user_b_id = min(user.id, peer.id), max(user.id, peer.id)
+    conversation = _find_pair(user_a_id, user_b_id)
+    if conversation is None:
+        conversation = Conversation(
+            user_a_id=user_a_id,
+            user_b_id=user_b_id,
+            school_id=user.school_id,
+        )
+        db.session.add(conversation)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            # uk_user_pair 并发双开撞库：整体回滚后按同一规范化口径转复用
+            db.session.rollback()
+            conversation = _find_pair(user_a_id, user_b_id)
+            if conversation is None:
+                raise
+    return conversation.to_summary_dict(
+        user, unread_count=unread_count(conversation, user.id)
+    )
+
+
+# ---- 会话列表（FR-CHT-07）----
+
+
+def list_conversations(user: User, page: int, page_size: int) -> dict:
+    """我参与的会话分页：``last_message_at DESC, id DESC``，空会话恒排最后。
+
+    查询经 ``scoped_query``（会话冗余 school_id，隔离三件套同口径）；
+    ``(user_a_id=me OR user_b_id=me)`` 命中 idx_user_a / idx_user_b。
+    unread 逐条 meta 优先回源（课程演示量级无压力，答辩按规模边界讲）。
+    """
+    if user.role == "admin":
+        raise admin_rejected("查看会话列表")
+    query = (
+        scoped_query(Conversation)
+        .filter(or_(Conversation.user_a_id == user.id, Conversation.user_b_id == user.id))
+        .order_by(
+            Conversation.last_message_at.is_(None),  # ASC：NULL（空会话）恒排最后
+            Conversation.last_message_at.desc(),
+            Conversation.id.desc(),
+        )
+    )
+    total = query.count()
+    rows = (
+        query.options(*SUMMARY_LOADS)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    items = [
+        conv.to_summary_dict(user, unread_count=unread_count(conv, user.id)) for conv in rows
+    ]
+    return _page(items, page, page_size, total)
+
+
+def _page(items: list[dict], page: int, page_size: int, total: int) -> dict:
+    """契约 PaginatedData 容器。"""
+    return {
+        "items": items,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "pages": (total + page_size - 1) // page_size,
+    }
+
+
+# ---- 历史消息分页（FR-CHT-04）----
+
+
+def _read_recent(conversation_id: int) -> list[dict] | None:
+    """读 recent 缓存（新→旧全量）；故障 / 脏数据返回 None 回源 MySQL。"""
+    try:
+        raw = _chat_redis().lrange(recent_key(conversation_id), 0, -1)
+    except Exception as exc:  # noqa: BLE001 - 缓存降级回源
+        current_app.logger.warning(
+            "recent 缓存读取失败（回源 MySQL）conversation_id=%s: %s", conversation_id, exc
+        )
+        return None
+    try:
+        return [json.loads(item) for item in raw]
+    except (TypeError, ValueError):
+        current_app.logger.warning(
+            "recent 缓存脏数据（回源 MySQL）conversation_id=%s", conversation_id
+        )
+        return None
+
+
+def _image_refs_for_image_ids(image_ids: set[int]) -> dict[int, dict]:
+    """批量取图片 ImageRef（一次 in 查询，防逐条 N+1）。"""
+    if not image_ids:
+        return {}
+    rows = db.session.query(Image).filter(Image.id.in_(image_ids)).all()
+    return {img.id: img.ref_dict() for img in rows}
+
+
+def _recent_to_item(
+    entry: dict, conversation_id: int, image_refs: dict[int, dict]
+) -> dict:
+    """recent 缓存条目 → 契约 ChatMessage 形态（与 MySQL 路径逐字段一致）。"""
+    is_image = entry.get("content_type") == "image"
+    image_id = entry.get("image_id")
+    return {
+        "id": entry["message_id"],
+        "conversation_id": conversation_id,
+        "sender_id": entry["sender_id"],
+        "content_type": entry["content_type"],
+        "content": None if is_image else entry.get("content"),
+        "image": image_refs.get(int(image_id)) if is_image and image_id is not None else None,
+        "created_at": entry.get("created_at"),
+        "read_at": entry.get("read_at"),
+    }
+
+
+def list_messages(user: User, conversation_id: int, page: int, page_size: int) -> dict:
+    """历史消息分页（``created_at DESC, id DESC``，第一页为最新一页）。
+
+    第一页尝试 recent 缓存直读（实现裁量）：缓存条数 ≥ page_size、或已
+    覆盖会话全部消息（条数 ≥ total）时直读组装，否则回源 MySQL——recent
+    条目含 ``read_at`` 且 mark_read 时同步改写，保证两路径口径一致（测试
+    钉住）。图片 ImageRef 批量预载防 N+1。
+    """
+    if user.role == "admin":
+        raise admin_rejected("查看聊天记录")
+    conversation = check_membership(user, conversation_id)
+    base = (
+        db.session.query(ChatMessage)
+        .filter(ChatMessage.conversation_id == conversation.id)
+        .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+    )
+    total = base.count()
+    if page == 1 and total > 0:
+        cached = _read_recent(conversation.id)
+        if cached is not None and (len(cached) >= page_size or len(cached) >= total):
+            page_entries = cached[:page_size]
+            refs = _image_refs_for_image_ids(
+                {
+                    int(e["image_id"])
+                    for e in page_entries
+                    if e.get("content_type") == "image" and e.get("image_id") is not None
+                }
+            )
+            items = [_recent_to_item(e, conversation.id, refs) for e in page_entries]
+            return _page(items, page, page_size, total)
+    rows = base.offset((page - 1) * page_size).limit(page_size).all()
+    refs = _image_refs_for_image_ids(
+        {int(m.content) for m in rows if m.content_type == "image" and m.content}
+    )
+    items = [
+        m.to_dict(
+            image_ref=refs.get(int(m.content)) if m.content_type == "image" else None
+        )
+        for m in rows
+    ]
+    return _page(items, page, page_size, total)
+
+
+# ---- 已读上报（FR-CHT-05）----
+
+
+def mark_read(user: User, conversation_id: int, payload: dict) -> tuple[dict, Conversation]:
+    """上报已读：单事务批量置 read_at + Redis meta 清零（失败仅日志）。
+
+    置已读范围：该会话中「对方发给我」（``receiver_id = me``）且
+    ``id <= last_message_id`` 且 ``read_at IS NULL`` 的消息；``last_message_id``
+    缺省 = 该会话最新消息 id（空会话无消息则生效 0，幂等无害）。非整数 /
+    非本会话消息 id → 9001（``data.fields.last_message_id``）。
+
+    返回 ``(MarkReadData 组装, conversation)``——data 额外携带 ``read_at``
+    （置已读时间，供两条调用路径组装 ``conversation:read`` 载荷，REST 响应
+    只输出契约三字段）；emit 由调用方负责（REST 路由 / WS handler）。
+    """
+    if user.role == "admin":
+        raise admin_rejected("上报已读")
+    conversation = check_membership(user, conversation_id)
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise _fields_error({"body": "请求体必须为 JSON 对象"})
+    last_message_id = payload.get("last_message_id")
+    if last_message_id is not None:
+        if isinstance(last_message_id, bool) or not isinstance(last_message_id, int):
+            raise _fields_error({"last_message_id": "已读截止消息 id 必须为整数"})
+        exists = (
+            db.session.query(ChatMessage.id)
+            .filter(
+                ChatMessage.conversation_id == conversation.id,
+                ChatMessage.id == last_message_id,
+            )
+            .first()
+            is not None
+        )
+        if not exists:
+            raise _fields_error(
+                {"last_message_id": "已读截止消息 id 须为该会话内已存在的消息"}
+            )
+    now = cst_now()
+    if last_message_id is None:
+        latest = (
+            db.session.query(ChatMessage.id)
+            .filter(ChatMessage.conversation_id == conversation.id)
+            .order_by(ChatMessage.id.desc())
+            .first()
+        )
+        effective = latest[0] if latest is not None else 0
+    else:
+        effective = last_message_id
+    if effective > 0:
+        db.session.execute(
+            sa_update(ChatMessage)
+            .where(
+                ChatMessage.conversation_id == conversation.id,
+                ChatMessage.receiver_id == user.id,
+                ChatMessage.id <= effective,
+                ChatMessage.read_at.is_(None),
+            )
+            .values(read_at=now)
+        )
+        db.session.commit()
+    # Redis：meta 我的未读字段清零 + recent 已读态同步（失败仅日志，MySQL 权威）
+    _clear_unread_cache(conversation, user.id, effective, now)
+    data = {
+        "conversation_id": conversation.id,
+        "unread_count": 0,  # 契约：上报后恒为 0
+        "last_read_message_id": effective,
+        "read_at": iso8(now),
+    }
+    return data, conversation
+
+
+def _clear_unread_cache(
+    conversation: Conversation, viewer_id: int, effective: int, read_at
+) -> None:
+    """Redis meta 未读清零 + recent 内受影响消息 read_at 同步。
+
+    recent 同步是「缓存直读路径与 MySQL 输出一致」的关键：mark_read 改写
+    后缓存条目携带真实 read_at（发送时恒 null）。任何失败仅日志（降级窗口
+    内允许陈旧、下一次 mark_read / 新消息 LPUSH 恢复自愈，审查重点 6）。
+    """
+    key_recent = recent_key(conversation.id)
+    key_meta = meta_key(conversation.id)
+    try:
+        client = _chat_redis()
+        entries = client.lrange(key_recent, 0, -1)
+        changed = False
+        parsed = []
+        for raw in entries:
+            item = json.loads(raw)
+            if (
+                item.get("sender_id") != viewer_id
+                and item.get("message_id", 0) <= effective
+                and item.get("read_at") is None
+            ):
+                item["read_at"] = iso8(read_at)
+                changed = True
+            parsed.append(item)
+        if changed:
+            # 整表重写（≤50 条）：delete + rpush 逐条保持新→旧顺序
+            client.delete(key_recent)
+            for item in parsed:
+                client.rpush(key_recent, json.dumps(item, ensure_ascii=False))
+        client.hset(key_meta, key=_unread_field(conversation, viewer_id), value=0)
+    except Exception as exc:  # noqa: BLE001 - 缓存降级（MySQL 已权威置值）
+        current_app.logger.warning(
+            "已读缓存清零失败（仅日志，MySQL 权威）conversation_id=%s: %s",
+            conversation.id,
+            exc,
+        )
+
+
+# ---- 发送（WS 专用，FR-CHT-04 权威序）----
+
+
+def send_message(user_id: int, conversation_id: int, payload: dict) -> dict:
+    """发消息（WS 专用：``user_id`` 而非 User，handler 已验连接身份）。
+
+    权威序：会话成员校验（9002）→ 消息体校验（9001，含 image_id 归属：
+    须为本人 ``purpose=image_message`` 上传，防引用他人图片）→ MySQL 单
+    事务（INSERT chat_messages + UPDATE conversations.last_message_*）→
+    commit 成功后 Redis recent/meta（失败仅日志）→ 返回 ``{"message": 组装,
+    "peer_id": 对端, "client_msg_id": 回带}``（emit 路由用；message:new 与
+    message:ack 的组装和发射在 WS handler）。
+    """
+    if not isinstance(payload, dict):
+        raise _fields_error({"body": "消息体必须为 JSON 对象"})
+    if isinstance(conversation_id, bool) or not isinstance(conversation_id, int):
+        raise _fields_error({"conversation_id": "会话 id 必须为整数"})
+    conversation = db.session.get(Conversation, conversation_id)
+    if conversation is None or user_id not in (conversation.user_a_id, conversation.user_b_id):
+        raise conversation_not_found()
+    client_msg_id = payload.get("client_msg_id")
+    content_type = payload.get("content_type")
+    content = payload.get("content")
+    image_id = payload.get("image_id")
+    fields: dict[str, str] = {}
+    if (
+        not isinstance(client_msg_id, str)
+        or not 1 <= len(client_msg_id) <= CLIENT_MSG_ID_MAX
+    ):
+        fields["client_msg_id"] = f"去重标识必须为 1-{CLIENT_MSG_ID_MAX} 字符的字符串"
+    if content_type not in CHAT_CONTENT_TYPES:
+        fields["content_type"] = "消息类型必须为 text 或 image"
+    if content_type == "text":
+        if not isinstance(content, str) or not 1 <= len(content) <= CONTENT_MAX_CHARS:
+            fields["content"] = f"消息内容必须为 1-{CONTENT_MAX_CHARS} 字符"
+        if image_id is not None:
+            fields["image_id"] = "文本消息不得携带 image_id"
+    elif content_type == "image":
+        if content is not None:
+            fields["content"] = "图片消息的 content 必须为 null"
+        if isinstance(image_id, bool) or not isinstance(image_id, int):
+            fields["image_id"] = "图片消息必须携带 image_id"
+    if fields:
+        raise _fields_error(fields)
+    stored_content = content
+    image = None
+    if content_type == "image":
+        image = db.session.get(Image, image_id)
+        if image is None or image.owner_id != user_id or image.purpose != "image_message":
+            raise _fields_error({"image_id": "图片引用无效或不属于本人"})
+        stored_content = str(image_id)
+    receiver_id = (
+        conversation.user_b_id if user_id == conversation.user_a_id else conversation.user_a_id
+    )
+    now = cst_now()
+    message = ChatMessage(
+        conversation_id=conversation.id,
+        sender_id=user_id,
+        receiver_id=receiver_id,
+        content_type=content_type,
+        content=stored_content,
+        created_at=now,
+    )
+    db.session.add(message)
+    db.session.flush()  # 取 message.id 供会话冗余列更新
+    conversation.last_message_id = message.id
+    conversation.last_message_at = now
+    db.session.commit()
+    # ---- commit 成功后才碰 Redis（权威序：失败仅日志，不回滚不重发）----
+    _cache_message(conversation, message, image_id if content_type == "image" else None,
+                   receiver_id)
+    image_ref = image.ref_dict() if image is not None else None
+    return {
+        "message": message.to_dict(image_ref=image_ref),
+        "peer_id": receiver_id,
+        "client_msg_id": client_msg_id,
+    }
+
+
+def _cache_message(
+    conversation: Conversation, message: ChatMessage, image_id: int | None, receiver_id: int
+) -> None:
+    """Redis recent（LPUSH + LTRIM 0 49）与 meta（对端未读 +1、last_message 覆写）。
+
+    recent 条目字段：message_id / sender_id / content / content_type /
+    image_id / created_at / read_at（发送时恒 null；read_at 供 mark_read
+    同步改写，保证缓存直读与 MySQL 输出一致）。meta 未读字段按 receiver
+    视角选（unread_a = user_a 作为接收方的未读数）。
+    """
+    entry = {
+        "message_id": message.id,
+        "sender_id": message.sender_id,
+        "content_type": message.content_type,
+        "content": message.content if message.content_type == "text" else None,
+        "image_id": image_id,
+        "created_at": iso8(message.created_at),
+        "read_at": None,
+    }
+    unread_field = "unread_a" if receiver_id == conversation.user_a_id else "unread_b"
+    key_recent = recent_key(conversation.id)
+    key_meta = meta_key(conversation.id)
+    try:
+        client = _chat_redis()
+        client.lpush(key_recent, json.dumps(entry, ensure_ascii=False))
+        client.ltrim(key_recent, 0, RECENT_MAX_ITEMS - 1)
+        client.hincrby(key_meta, unread_field, 1)
+        client.hset(key_meta, key="last_message_id", value=message.id)
+        client.hset(key_meta, key="last_message_at", value=iso8(message.created_at))
+    except Exception as exc:  # noqa: BLE001 - 缓存降级（消息已持久化，决策点 11）
+        current_app.logger.warning(
+            "消息缓存写入失败（仅日志，MySQL 权威）message_id=%s: %s", message.id, exc
+        )
