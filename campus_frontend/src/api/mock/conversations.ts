@@ -170,6 +170,12 @@ function conversationsOf(userId: number): MockConversation[] {
   return CONVERSATIONS.filter((conv) => isParticipant(conv, userId))
 }
 
+/** 我全部会话的对端用户 id 去重列表（socket mock 的 presence 推送范围同构） */
+export function peerIdsOfUser(userId: number): number[] {
+  const ids = conversationsOf(userId).map((conv) => peerIdOf(conv, userId))
+  return [...new Set(ids)]
+}
+
 /** 对端用户 id */
 function peerIdOf(conv: MockConversation, viewerId: number): number {
   return conv.userAId === viewerId ? conv.userBId : conv.userAId
