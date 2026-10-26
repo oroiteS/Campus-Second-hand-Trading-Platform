@@ -121,3 +121,168 @@
 .chat-list__pagination {
   margin-top: var(--space-4);
 }
+
+/* ---- 聊天窗口 ---- */
+
+.chat-window__header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.chat-window__back {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-target);
+  padding: 0 var(--space-2);
+  color: var(--color-text-secondary);
+  border-radius: var(--radius-md);
+  transition: color var(--transition-fast);
+  white-space: nowrap;
+}
+
+.chat-window__back:hover,
+.chat-window__back:focus-visible {
+  color: var(--color-primary);
+}
+
+.chat-window__peer {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.chat-window__peer-avatar,
+.chat-window__peer-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: var(--radius-full);
+  object-fit: cover;
+}
+
+.chat-window__peer-fallback {
+  color: var(--color-on-primary);
+  background-color: var(--color-primary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.chat-window__peer-name {
+  font-size: var(--text-lg);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-window {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.chat-window__earlier {
+  display: flex;
+  justify-content: center;
+}
+
+.chat-window__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0;
+  padding: var(--space-2);
+  min-height: 15rem;
+  max-height: min(60vh, 30rem);
+  overflow-y: auto;
+  list-style: none;
+  background-color: var(--color-page-bg);
+  border-radius: var(--radius-md);
+  overscroll-behavior: contain;
+}
+
+.chat-window__composer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.chat-window__input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.chat-window__input {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  min-height: var(--touch-target);
+  color: var(--color-text);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  resize: vertical;
+}
+
+.chat-window__input:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
+.chat-window__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 0 0 auto;
+}
+
+/* 触控目标 ≥44px（发送/图片按钮） */
+.chat-window__actions > * {
+  min-height: var(--touch-target);
+}
+
+.chat-window__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.chat-window__counter {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  text-align: right;
+}
+
+/* 窄屏（< 768px）：输入区按钮换行、列表占满高度 */
+@media (max-width: 767px) {
+  .chat-window__input-row {
+    flex-wrap: wrap;
+  }
+
+  .chat-window__input {
+    flex-basis: 100%;
+  }
+
+  .chat-window__actions {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+}
