@@ -70,6 +70,11 @@
   margin-bottom: var(--space-3);
 }
 
+/* 状态筛选下拉宽度（遗留 #6 收敛：宽度走 CSS 类，对齐 b3 R3-1 先例） */
+.order-list__status-select {
+  min-width: 10rem;
+}
+
 .order-list__list {
   display: flex;
   flex-direction: column;
@@ -159,6 +164,8 @@
   margin: 0;
   color: var(--color-text-secondary);
   font-size: var(--text-xs);
+  /* 遗留 #7：纯西文长词（学号/用户名类）在窄屏不撑破卡片 */
+  overflow-wrap: anywhere;
 }
 
 .order-card__amount {
