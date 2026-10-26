@@ -642,7 +642,8 @@ export interface paths {
          * 通用图片上传
          * @description 需登录且已通过校园认证（verified，学生；管理员上传一律
          *     `409 / 9003`，message 说明管理员无交易能力）。`multipart/form-data`：
-         *     `file` 单文件 + `purpose` form 字段（本批次仅 `product`）。
+         *     `file` 单文件 + `purpose` form 字段（`product` 商品图 /
+         *     `image_message` 聊天图，两种用途同一接口、同一套校验）。
          *
          *     - 五件套校验（见总则「通用格式约定」）：扩展名 + MIME + 大小
          *       （≤ 5 MB）+ 内容魔数嗅探（PNG 8 字节签名 / JPEG SOI / WEBP
@@ -650,7 +651,9 @@ export interface paths {
          *       `data.fields.file` 携带原因。
          *     - 实体落 `uploads/product/<年月>/`，文件名改写为内容哈希；
          *       `owner_id` 记录；**发布前图片无商品关联**（孤儿，见清理策略）。
-         *     - b4 聊天图复用本接口扩展 `purpose=image_message`。
+         *     - `purpose=image_message` 聊天图（0.3.0 预留，批次 4 已兑现）：
+         *       校验与商品图同口径；上传返回的图片 id 即 WS `message:send`
+         *       （`content_type=image`）的 `image_id`。
          */
         post: operations["uploadImage"];
         delete?: never;
@@ -959,6 +962,117 @@ export interface paths {
         get: operations["listUserReviews"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/conversations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 会话列表
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。当前用户参与的会话分页列表，按
+         *     `last_message_at DESC, id DESC` 排序；**`last_message_at` 为
+         *     NULL 的空会话恒排最后**
+         *     （`ORDER BY last_message_at IS NULL ASC, last_message_at DESC, id DESC`）。
+         *
+         *     - `unread_count` 为「我」作为接收方在该会话的未读数：Redis
+         *       聊天库 `chat:conv:{id}:meta` HASH 优先，读失败回源 MySQL
+         *       `COUNT(read_at IS NULL AND receiver_id = 我)`（MySQL 权威，
+         *       缓存降级不影响正确性）。
+         *     - 重连后的会话与未读数拉取即 WebSocket 离线补偿的 REST 路径
+         *       （服务端不做离线汇总推送，见 websocket-事件.md v0.2.0）。
+         */
+        get: operations["listConversations"];
+        put?: never;
+        /**
+         * 创建或复用会话（幂等）
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。以当前用户与 `peer_id` 对端创建用户对维度单
+         *     会话；同一对用户全局仅一条会话线（`user_a_id < user_b_id`
+         *     唯一约束 `uk_user_pair`，FR-CHT-02）。
+         *
+         *     - 校验链（顺序对齐 b2 / b3 先例）：管理员 `9003` → 对端存在
+         *       且为本校 `approved` 学生否则 `404 / 9002`（跨校 / 不存在 /
+         *       管理员 / 未认证对端统一本码，不可区分，防探测）→ 与自己
+         *       发起 `422 / 9001`（`data.fields.peer_id`）→ 按
+         *       `user_a_id < user_b_id` 规范化查 `uk_user_pair`。
+         *     - 已存在会话**直接复用返回 200**（幂等，FR-CHT-03）；不存在
+         *       则创建（两表冗余 `school_id` = 双方共同学校）。
+         *     - 新建会话 `last_message` 为 null、`unread_count` 为 0；商品
+         *       详情页「联系卖家」与用户主页「发消息」入口即调本接口，取
+         *       会话 id 后进入聊天窗口。
+         */
+        post: operations["createConversation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/conversations/{id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 历史消息（分页）
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。仅**会话双方**可拉取；非双方 / 不存在一律
+         *     `404 / 9002`（防探测；会话双方必同校，无跨校分支）。
+         *
+         *     - 排序：`created_at DESC, id DESC`（新→旧，**第一页为最新
+         *       一页**；前端反转渲染，翻更早页 = 下一页，与契约分页惯例
+         *       一致）。
+         *     - 第一页（≤ 50 条且无更早消息时）可直读 Redis 聊天库
+         *       `chat:conv:{id}:recent` LIST 加速（实现裁量），结果与
+         *       MySQL 全量持久化一致。
+         *     - 重连后的历史消息补拉即 WebSocket 离线补偿的 REST 路径
+         *       （服务端不做离线汇总推送）。
+         */
+        get: operations["listConversationMessages"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/conversations/{id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 上报已读
+         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
+         *     `409 / 9003`）。仅**会话双方**可调用；非双方 / 不存在一律
+         *     `404 / 9002`（防探测）。进入会话窗口时上报已读（FR-CHT-05）。
+         *
+         *     - 行为：该会话中「对方发给我」且 `id ≤ last_message_id` 且
+         *       `read_at IS NULL` 的消息置 `read_at = now`（单事务）；Redis
+         *       聊天库 `chat:conv:{id}:meta` 我的未读字段清零（失败仅日志，
+         *       MySQL 权威）；commit 后向会话房间 emit S→C
+         *       `conversation:read`（载荷见 websocket-事件.md v0.2.0），对端
+         *       据此把「我发给 TA」的消息渲染为已读。
+         *     - `last_message_id` 缺省 = 该会话最新消息 id（进入窗口整窗
+         *       已读的常态用法）。
+         */
+        post: operations["markConversationRead"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1563,6 +1677,103 @@ export interface components {
              */
             created_at: string;
         };
+        /** @description 创建 / 复用会话请求体（幂等：同一对用户已存在会话直接复用返回）。 */
+        ConversationCreateInput: {
+            /**
+             * Format: int64
+             * @description 对端用户 id；须存在、本校、`approved` 学生且非本人（服务端
+             *     校验；跨校 / 不存在 / 管理员 / 未认证对端统一 `404 / 9002`，
+             *     防探测）。
+             */
+            peer_id: number;
+        };
+        /**
+         * @description 会话列表「最后一条消息」摘要；字段与 WebSocket `message:new`
+         *     载荷逐一对齐（websocket-事件.md v0.2.0）。
+         */
+        ChatMessagePreview: {
+            /** Format: int64 */
+            message_id: number;
+            /** Format: int64 */
+            sender_id: number;
+            content_type: components["schemas"]["ChatContentType"];
+            /** @description 文本消息为原文（1–2000 字符）；图片消息为 null（图片走 image 字段）。 */
+            content: string | null;
+            /** @description 图片消息携带的图片引用（`<img>` 经图片 Cookie 通道可渲染）；文本消息为 null。 */
+            image?: components["schemas"]["ImageRef"] | null;
+            /**
+             * Format: date-time
+             * @description 发送时间（ISO 8601，+08:00）。
+             */
+            created_at: string;
+        };
+        /** @description 会话列表条目（创建 / 复用会话的响应同型）。 */
+        ConversationSummary: {
+            /** Format: int64 */
+            id: number;
+            peer: components["schemas"]["UserSummary"];
+            /** @description 尚无消息的空会话为 null（发起后未发消息场景）。 */
+            last_message?: components["schemas"]["ChatMessagePreview"] | null;
+            /** @description 查看者本人作为接收方的未读数（Redis 聊天库 meta 优先，回源 MySQL COUNT）。 */
+            unread_count: number;
+            /**
+             * Format: date-time
+             * @description 会话创建时间（ISO 8601，+08:00）。
+             */
+            created_at: string;
+        };
+        /**
+         * @description 历史消息条目（`GET /conversations/{id}/messages` 列表元素）；
+         *     字段与 WebSocket `message:new` 载荷逐一对齐，另含
+         *     `conversation_id` 与已读时间 `read_at`。
+         */
+        ChatMessage: {
+            /**
+             * Format: int64
+             * @description 消息 id。
+             */
+            id: number;
+            /** Format: int64 */
+            conversation_id: number;
+            /** Format: int64 */
+            sender_id: number;
+            content_type: components["schemas"]["ChatContentType"];
+            /** @description 文本消息为原文（1–2000 字符）；图片消息为 null（图片走 image 字段）。 */
+            content?: string | null;
+            /** @description 图片消息携带的图片引用（`<img>` 经图片 Cookie 通道可渲染）；文本消息为 null。 */
+            image?: components["schemas"]["ImageRef"] | null;
+            /**
+             * Format: date-time
+             * @description 发送时间（ISO 8601，+08:00）。
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description 对方已读时间；未读为 null（发送方据此渲染已读态）。
+             */
+            read_at?: string | null;
+        };
+        /** @description 上报已读请求体（整体可省略：缺省即该会话最新消息）。 */
+        MarkReadInput: {
+            /**
+             * Format: int64
+             * @description 已读截止消息 id：该会话中「对方发给我」且 id ≤ 本值且未读的
+             *     消息一并置已读；缺省 = 该会话最新消息 id。
+             */
+            last_message_id?: number;
+        };
+        /** @description 上报已读数据体。 */
+        MarkReadData: {
+            /** Format: int64 */
+            conversation_id: number;
+            /** @description 上报后恒为 0。 */
+            unread_count: number;
+            /**
+             * Format: int64
+             * @description 实际生效的已读截止消息 id（缺省调用时为该会话最新消息 id）。
+             */
+            last_read_message_id: number;
+        };
         /**
          * @description 角色：student 学生 / admin 管理员（管理员不能发布商品或下单）。
          * @enum {string}
@@ -1627,7 +1838,11 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /** @description 未通过校园认证或无管理员权限（code 1004 / 1005）。 */
+        /**
+         * @description 鉴权通过后的准入校验未通过（code 1004 / 1005）。具体准入语义
+         *     （校园认证准入线、角色限制等）随域而异，以各接口 `description`
+         *     为准，本共享组件不绑定单一语境。
+         */
         Forbidden: {
             headers: {
                 [name: string]: unknown;
@@ -3546,10 +3761,10 @@ export interface operations {
                      */
                     file: string;
                     /**
-                     * @description 上传用途；本批次仅 product（商品图），b4 扩展 image_message（聊天图）。
+                     * @description 上传用途：product 商品图（批次 2 起）/ image_message 聊天图（批次 4 起，复用同一上传与五件套校验）。
                      * @enum {string}
                      */
-                    purpose: "product";
+                    purpose: "product" | "image_message";
                 };
             };
         };
@@ -3577,19 +3792,12 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
-            /** @description 管理员上传拒绝（code 9003；管理员无交易能力）。 */
+            /** @description 管理员上传拒绝（code 9003；管理员无交易能力，商品图与聊天图同口径）。 */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    /**
-                     * @example {
-                     *       "code": 9003,
-                     *       "message": "管理员无交易能力，不能上传商品图片",
-                     *       "data": null
-                     *     }
-                     */
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
@@ -4822,6 +5030,425 @@ export interface operations {
                      *       "code": 9002,
                      *       "message": "用户不存在",
                      *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listConversations: {
+        parameters: {
+            query?: {
+                /** @description 页码，从 1 起。 */
+                page?: components["parameters"]["PageParam"];
+                /** @description 每页条数，默认 20，上限 100。 */
+                page_size?: components["parameters"]["PageSizeParam"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 会话分页列表（最后消息倒序，空会话恒排最后）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "items": [
+                     *           {
+                     *             "id": 501,
+                     *             "peer": {
+                     *               "id": 2,
+                     *               "display_name": "小明-示例大学(东校区)",
+                     *               "nickname": "小明",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "last_message": {
+                     *               "message_id": 9003,
+                     *               "sender_id": 2,
+                     *               "content_type": "text",
+                     *               "content": "键盘还在吗？周末可以面交吗",
+                     *               "created_at": "2026-10-26T10:05:00+08:00"
+                     *             },
+                     *             "unread_count": 1,
+                     *             "created_at": "2026-10-25T21:30:00+08:00"
+                     *           },
+                     *           {
+                     *             "id": 502,
+                     *             "peer": {
+                     *               "id": 3,
+                     *               "display_name": "小李-示例大学(东校区)",
+                     *               "nickname": "小李",
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "last_message": null,
+                     *             "unread_count": 0,
+                     *             "created_at": "2026-10-26T09:40:00+08:00"
+                     *           }
+                     *         ],
+                     *         "page": 1,
+                     *         "page_size": 20,
+                     *         "total": 2,
+                     *         "pages": 1
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PaginatedData"] & {
+                            items?: components["schemas"]["ConversationSummary"][];
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 管理员无聊天能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9003,
+                     *       "message": "管理员无聊天能力，不能查看会话列表",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 查询参数无效（code 9001；page / page_size 非法等）。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "page_size": "每页条数不得超过 100"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    createConversation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "peer_id": 2
+                 *     }
+                 */
+                "application/json": components["schemas"]["ConversationCreateInput"];
+            };
+        };
+        responses: {
+            /** @description 会话就绪（新建或复用均返回 200；前端据 `last_message` 是否为 null 区分空会话）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["ConversationSummary"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 对端不存在 / 跨校 / 管理员 / 未认证对端（code 9002；统一本码不可区分，防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "对方不存在或不可发起会话",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 管理员无聊天能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9003,
+                     *       "message": "管理员无聊天能力，不能发起会话",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（code 9001；与自己发起会话等，data.fields.peer_id 携带原因）。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "peer_id": "不能与自己发起会话"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listConversationMessages: {
+        parameters: {
+            query?: {
+                /** @description 页码，从 1 起。 */
+                page?: components["parameters"]["PageParam"];
+                /** @description 每页条数，默认 20，上限 100。 */
+                page_size?: components["parameters"]["PageSizeParam"];
+            };
+            header?: never;
+            path: {
+                /** @description 会话 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 历史消息分页列表（created_at DESC, id DESC，第一页为最新一页）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "items": [
+                     *           {
+                     *             "id": 9003,
+                     *             "conversation_id": 501,
+                     *             "sender_id": 2,
+                     *             "content_type": "text",
+                     *             "content": "键盘还在吗？周末可以面交吗",
+                     *             "created_at": "2026-10-26T10:05:00+08:00",
+                     *             "read_at": null
+                     *           },
+                     *           {
+                     *             "id": 9002,
+                     *             "conversation_id": 501,
+                     *             "sender_id": 1,
+                     *             "content_type": "image",
+                     *             "content": null,
+                     *             "image": {
+                     *               "id": 88,
+                     *               "url": "/api/images/88"
+                     *             },
+                     *             "created_at": "2026-10-26T10:04:20+08:00",
+                     *             "read_at": "2026-10-26T10:05:30+08:00"
+                     *           }
+                     *         ],
+                     *         "page": 1,
+                     *         "page_size": 20,
+                     *         "total": 2,
+                     *         "pages": 1
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PaginatedData"] & {
+                            items?: components["schemas"]["ChatMessage"][];
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 会话不存在或非会话双方（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "会话不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 管理员无聊天能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9003,
+                     *       "message": "管理员无聊天能力，不能查看聊天记录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 查询参数无效（code 9001；page / page_size 非法等）。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "page": "页码须为不小于 1 的整数"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    markConversationRead: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 会话 id。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                /**
+                 * @example {
+                 *       "last_message_id": 9003
+                 *     }
+                 */
+                "application/json": components["schemas"]["MarkReadInput"];
+            };
+        };
+        responses: {
+            /** @description 上报成功（unread_count 恒为 0）。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "conversation_id": 501,
+                     *         "unread_count": 0,
+                     *         "last_read_message_id": 9003
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["MarkReadData"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description 会话不存在或非会话双方（code 9002；防探测）。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "会话不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 管理员无聊天能力（code 9003）。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9003,
+                     *       "message": "管理员无聊天能力，不能上报已读",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（code 9001；last_message_id 非该会话内已存在的消息 id 等）。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "last_message_id": "已读截止消息 id 须为该会话内已存在的消息"
+                     *         }
+                     *       }
                      *     }
                      */
                     "application/json": components["schemas"]["ErrorEnvelope"];
