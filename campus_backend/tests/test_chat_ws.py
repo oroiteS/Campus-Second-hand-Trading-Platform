@@ -622,3 +622,140 @@ class TestConnectEstablishGuard:
         assert _of(_drain(alice_client), "presence:update") == []
         records = [r for r in caplog.records if "disconnect" in r.getMessage()]
         assert records and records[0].exc_info is not None
+
+
+def _rest_create_conversation(client, make_auth_header, initiator_id: int, peer_id: int) -> int:
+    """经 REST 创建会话（b4 联调 F1 场景同款主入口），返回会话 id。"""
+    res = client.post(
+        "/api/conversations",
+        json={"peer_id": peer_id},
+        headers=make_auth_header(initiator_id),
+    )
+    assert res.status_code == 200
+    return res.get_json()["data"]["id"]
+
+
+def _emit_send(client, conv_id: int, client_msg_id: str = "cmid-1", content: str = "hello") -> None:
+    """emit message:send（text 最小合法载荷，联调首条消息形态）。"""
+    client.emit("message:send", {
+        "client_msg_id": client_msg_id,
+        "conversation_id": conv_id,
+        "content": content,
+        "content_type": "text",
+        "image_id": None,
+    })
+
+
+class TestNewConversationRoomAttach:
+    """b4 联调 F1：connect 快照后新建的会话，在线对端补挂进房间。
+
+    connect 自动 join 是时点快照；REST（POST /api/conversations）新建会话
+    后，双方在线连接须已被补挂进 ``conv:{id}``，首条 ``message:new`` 才能实时
+    到达未显式 join 的对端（websocket-事件.md §5.4「前端任意页面可实时收
+    message:new」）。事件名 / 载荷 / emit 顺序与既有矩阵逐字一致——本类只
+    验证房间成员管理效果，非协议变更。
+    """
+
+    def test_rest_created_first_message_reaches_online_peer(
+        self, ws, client, pair, make_auth_header
+    ):
+        """联调场景 1:1 复现：双方在线 → REST 创建 → 首条 → 对端实时收。"""
+        alice, bob = pair
+        alice_client, bob_client = ws(alice), ws(bob)
+        _drain(alice_client)
+        _drain(bob_client)  # 双方此刻均未 join 任何房间（会话尚不存在）
+        conv_id = _rest_create_conversation(client, make_auth_header, alice["id"], bob["id"])
+        _emit_send(alice_client, conv_id, client_msg_id="cid-first", content="在吗")
+
+        sender_events = _drain(alice_client)
+        peer_events = _drain(bob_client)
+
+        ack = _of(sender_events, "message:ack")
+        assert len(ack) == 1 and ack[0]["client_msg_id"] == "cid-first"
+        # 发送者本人同样在房间内（创建路径已补挂）：收到自己的 message:new
+        mine = _of(sender_events, "message:new")
+        assert len(mine) == 1
+        # 对端（未显式 join、停会话列表页）实时收到首条 message:new
+        new = _of(peer_events, "message:new")
+        assert len(new) == 1
+        assert new[0] == {
+            "conversation_id": conv_id,
+            "message_id": ack[0]["message_id"],
+            "sender_id": alice["id"],
+            "content": "在吗",
+            "content_type": "text",
+            "image": None,
+            "created_at": ack[0]["created_at"],
+        }
+        assert _of(peer_events, "message:ack") == []  # ack 仍只达发送者
+
+    def test_repeated_creation_no_duplicate_delivery(
+        self, ws, client, pair, make_auth_header
+    ):
+        """复用路径再次补挂幂等：对端对每条消息只收一次 message:new。"""
+        alice, bob = pair
+        alice_client, bob_client = ws(alice), ws(bob)
+        _drain(alice_client)
+        _drain(bob_client)
+        conv_id = _rest_create_conversation(client, make_auth_header, alice["id"], bob["id"])
+        _rest_create_conversation(client, make_auth_header, alice["id"], bob["id"])  # 复用
+        _emit_send(alice_client, conv_id, content="1")
+        _emit_send(alice_client, conv_id, client_msg_id="cmid-2", content="2")
+        news = _of(_drain(bob_client), "message:new")
+        assert [n["content"] for n in news] == ["1", "2"]  # 各恰一次，无重复推送
+
+    def test_offline_peer_covered_by_auto_join_on_reconnect(
+        self, ws, client, pair, make_auth_header
+    ):
+        """对端离线创建 → 首条仅落库；重连自动 join 后实时收第二条（路径不回退）。"""
+        alice, bob = pair
+        alice_client = ws(alice)
+        _drain(alice_client)
+        conv_id = _rest_create_conversation(client, make_auth_header, alice["id"], bob["id"])
+        _emit_send(alice_client, conv_id, content="首条（对端离线）")
+        assert len(_of(_drain(alice_client), "message:new")) == 1  # 仅发送者本人在房内
+
+        bob_client = ws(bob)  # B 重连：connect 自动 join（快照内已含新会话）
+        _drain(bob_client)
+        _emit_send(alice_client, conv_id, client_msg_id="cmid-2", content="第二条")
+        news = _of(_drain(bob_client), "message:new")
+        assert [n["content"] for n in news] == ["第二条"]  # 无需显式 join 即实时达
+
+    def test_reuse_path_also_attaches_online_peer(
+        self, ws, client, pair, make_auth_header, monkeypatch
+    ):
+        """复用出口同样触发补挂：首轮补挂被注入停用时，复用调用收口。"""
+        alice, bob = pair
+        alice_client, bob_client = ws(alice), ws(bob)
+        _drain(alice_client)
+        _drain(bob_client)
+        # 注入停用补挂钩子：创建成功但双方不在房间（模拟快照盲区残留态）
+        monkeypatch.setattr(cs, "_room_attacher", None)
+        conv_id = _rest_create_conversation(client, make_auth_header, alice["id"], bob["id"])
+        _emit_send(alice_client, conv_id, content="无人收的一条")
+        assert _of(_drain(alice_client), "message:new") == []  # 房间内无人（含发送者）
+        assert _of(_drain(bob_client), "message:new") == []
+        monkeypatch.undo()  # 恢复真实补挂钩子
+        _rest_create_conversation(client, make_auth_header, alice["id"], bob["id"])  # 复用
+        _emit_send(alice_client, conv_id, client_msg_id="cmid-2", content="恢复后一条")
+        assert [n["content"] for n in _of(_drain(bob_client), "message:new")] == ["恢复后一条"]
+
+    def test_attach_extends_disconnect_presence_scope(self, ws, client, pair, make_auth_header):
+        """补挂同步登记 ctx 房间清单：新会话断开时对端照常收 presence:false。"""
+        alice, bob = pair
+        alice_client, bob_client = ws(alice), ws(bob)
+        _drain(alice_client)
+        _drain(bob_client)
+        conv_id = _rest_create_conversation(client, make_auth_header, alice["id"], bob["id"])
+        ctx = next(c for c in chat_ws._SID_CTX.values() if c["user_id"] == bob["id"])
+        assert conv_id in ctx["conversation_ids"]  # 补挂已登记（conversation:join 同款）
+        bob_client.disconnect()
+        presence = _of(_drain(alice_client), "presence:update")
+        assert presence == [{"user_id": bob["id"], "online": False}]
+
+    def test_attach_returns_joined_count_and_noop_without_connections(self, pair, app, conv_id):
+        """直测补挂函数：按活跃连接计数；无连接时安全 no-op 返回 0。"""
+        alice, bob = pair
+        with app.test_request_context("/"):  # join_room 需要 app 上下文即可
+            assert chat_ws.attach_room_to_online_sids(conv_id, (alice["id"], bob["id"])) == 0
+            assert chat_ws.attach_room_to_online_sids(conv_id, ()) == 0

@@ -45,6 +45,43 @@ from src.model import (
 
 logger = logging.getLogger(__name__)
 
+# ---- WS 房间补挂钩子（b4 联调 F1；依赖倒置，见 register_room_attacher）----
+# 实现由 routes/chat_ws 在事件 handler 接线时注册（routes → services 方向
+# 合法）；services 层不反向 import routes，未注册（纯 REST 场景 / 早期
+# 初始化）时恒为 None，调用点 no-op。
+_room_attacher = None
+
+
+def register_room_attacher(fn) -> None:
+    """注册「会话房间补挂」实现（WS 层接线时调用一次，重复注册覆盖）。
+
+    实现职责（见 chat_ws.attach_room_to_online_sids）：把指定用户的当前
+    活跃连接服务端 join 进房间 ``conv:{conversation_id}``。经此倒置，
+    ``get_or_create`` 的全部调用方（REST 路由 / 未来任何 WS 创建路径）
+    无差别获得房间补挂，hook 本身保持对服务层零侵入。
+    """
+    global _room_attacher
+    _room_attacher = fn
+
+
+def _attach_room_to_online(conversation_id: int, user_ids: tuple[int, ...]) -> None:
+    """会话创建/复用成功后把双方在线连接补挂进房间（F1，失败仅日志）。
+
+    房间成员管理属连接层附属操作：任何失败不阻断会话创建主流程（消息
+    本身 MySQL 权威 + REST 补偿兜底；对端离线场景由其下次 connect 的
+    自动 join 覆盖，见 chat_ws.on_connect）。
+    """
+    fn = _room_attacher
+    if fn is None:
+        return
+    try:
+        fn(conversation_id, user_ids)
+    except Exception as exc:  # noqa: BLE001 - 补挂失败不阻断创建
+        logger.warning(
+            "会话房间补挂失败（不影响创建）conversation_id=%s: %s", conversation_id, exc
+        )
+
+
 # ---- 契约常量（决策点 13 / §链.2）----
 # 文本消息 content 上限（1–2000 字符）
 CONTENT_MAX_CHARS = 2000
@@ -165,6 +202,11 @@ def get_or_create(user: User, payload: dict) -> dict:
     ``approved`` 学生否则 404/9002（跨校 / 不存在 / 管理员 / 未认证对端
     统一不可区分）→ 与自己 9001（``data.fields.peer_id``）。创建时冗余
     ``school_id``（双方共同学校）；返回 ConversationSummary 组装。
+
+    b4 联调 F1：创建/复用出口统一补挂双方当前在线连接进房间 ``conv:{id}``
+    （connect 自动 join 是时点快照，之后新建的会话在线对端不在房间，
+    首条 ``message:new`` 将无人收）。补挂幂等无害（房间成员为集合），
+    覆盖创建与复用两条出口（复用同样触发，见 _attach_room_to_online）。
     """
     if user.role == "admin":
         raise admin_rejected("发起会话")
@@ -201,6 +243,7 @@ def get_or_create(user: User, payload: dict) -> dict:
             conversation = _find_pair(user_a_id, user_b_id)
             if conversation is None:
                 raise
+    _attach_room_to_online(conversation.id, (user.id, peer.id))
     return conversation.to_summary_dict(
         user, unread_count=unread_count(conversation, user.id)
     )
