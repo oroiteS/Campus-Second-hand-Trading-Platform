@@ -1,6 +1,7 @@
 import { Button, Carousel, Result, Tag } from 'antd'
 import { useEffect, useState } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { createConversation } from '../../api/conversations'
 import { changeProductStatus, getProduct } from '../../api/products'
 import { favoriteProduct, unfavoriteProduct } from '../../api/favorites'
 import { ApiError } from '../../api/http'
@@ -63,6 +64,10 @@ function ProductDetail({ productId }: { productId: number }) {
     null,
   )
   const [statusBusy, setStatusBusy] = useState(false)
+
+  /** 联系卖家（b4 聊天域入口）：发起/复用会话后进入聊天窗口；9002 就地提示（防探测口径） */
+  const [contactBusy, setContactBusy] = useState(false)
+  const [contactNotice, setContactNotice] = useState<string | null>(null)
 
   // 首次加载：初始 loading 已为 true，effect 内仅异步落盘（组件按 productId 重挂载）
   useEffect(() => {
@@ -156,6 +161,27 @@ function ProductDetail({ productId }: { productId: number }) {
       })
   }
 
+  /** 联系卖家：创建或复用会话（幂等）→ 进入聊天窗口；9002 统一就地提示不泄露原因 */
+  function handleContactSeller(): void {
+    if (!detail?.seller || contactBusy) return
+    setContactBusy(true)
+    setContactNotice(null)
+    createConversation(detail.seller.id)
+      .then((conversation) => {
+        navigate(`/chat/${conversation.id}`)
+      })
+      .catch((err: unknown) => {
+        if (err instanceof ApiError && err.code === 9002) {
+          setContactNotice('无法与该用户发起会话')
+        } else if (!isTokenInvalidError(err)) {
+          setContactNotice(errorMessage(err, '发起会话失败，请稍后重试'))
+        }
+      })
+      .finally(() => {
+        setContactBusy(false)
+      })
+  }
+
   function retryLoad(): void {
     setLoading(true)
     setNotFound(false)
@@ -203,6 +229,13 @@ function ProductDetail({ productId }: { productId: number }) {
   // 管理员无交易能力不渲染）；下单确认页对 3001/9003 另有错误态兜底
   const showBuy =
     currentUser != null && currentUser.role !== 'admin' && !isOwner && detail?.status === 'on_sale'
+  // 联系卖家（b4）：仅 on_sale 且非本人可见（本人/管理员不渲染；跨校对端由接口 9002 防探测）
+  const showContact =
+    currentUser != null &&
+    currentUser.role !== 'admin' &&
+    !isOwner &&
+    detail?.status === 'on_sale' &&
+    detail.seller != null
 
   return (
     <div className="page-container">
@@ -365,6 +398,25 @@ function ProductDetail({ productId }: { productId: number }) {
                     <p className="product-detail__seller-sub">查看主页 →</p>
                   </div>
                 </Link>
+              )}
+
+              {showContact && detail.seller && (
+                <div className="product-detail__actions">
+                  <Button
+                    type="primary"
+                    ghost
+                    onClick={handleContactSeller}
+                    loading={contactBusy}
+                    aria-busy={contactBusy}
+                  >
+                    联系卖家
+                  </Button>
+                  {contactNotice && (
+                    <p className="form-field__error" role="alert">
+                      {contactNotice}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
 

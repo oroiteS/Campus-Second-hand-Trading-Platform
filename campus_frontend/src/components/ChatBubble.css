@@ -1,0 +1,94 @@
+/* 聊天气泡（pages/chat 两页共用；颜色/间距/圆角全部走 tokens） */
+
+.chat-bubble {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  max-width: min(78%, 34rem);
+  min-width: 0;
+  list-style: none;
+}
+
+.chat-bubble--mine {
+  align-items: flex-end;
+}
+
+.chat-bubble__body {
+  padding: var(--space-2) var(--space-3);
+  background-color: var(--color-surface-variant);
+  color: var(--color-text);
+  border-radius: var(--radius-lg);
+  border-top-left-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.chat-bubble--mine .chat-bubble__body {
+  background-color: var(--color-primary);
+  color: var(--color-on-primary);
+  border-top-left-radius: var(--radius-lg);
+  border-top-right-radius: var(--radius-sm);
+}
+
+/* 发送中：半透明占位（乐观 UI） */
+.chat-bubble--pending .chat-bubble__body {
+  opacity: 0.6;
+}
+
+/* 发送失败：就地标红（提示文字见 meta 行 role="alert"） */
+.chat-bubble--failed .chat-bubble__body {
+  border: 1px solid var(--color-error);
+}
+
+.chat-bubble__text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+
+/* 图片消息：尺寸上限 + 等比缩放（URL 失败占位见组件内 state） */
+.chat-bubble__image {
+  display: block;
+  max-width: 100%;
+  width: auto;
+  max-height: 14rem;
+  object-fit: contain;
+  border-radius: var(--radius-md);
+}
+
+.chat-bubble__image-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--touch-target);
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  background-color: var(--color-surface-variant);
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius-md);
+}
+
+.chat-bubble__meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: var(--space-1) var(--space-1) 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+
+.chat-bubble__state--pending {
+  color: var(--color-text-secondary);
+}
+
+.chat-bubble__state--failed {
+  color: var(--color-error);
+  font-weight: 600;
+}
+
+.chat-bubble__state--read {
+  color: var(--color-primary);
+}

@@ -64,6 +64,17 @@ export type ReviewCreateInput = components['schemas']['ReviewCreateInput']
 export type OrderListQuery = NonNullable<operations['listOrders']['parameters']['query']>
 export type UserReviewsQuery = NonNullable<operations['listUserReviews']['parameters']['query']>
 
+// ---- 聊天域数据（b4 · 契约 0.5.0） ----
+export type ChatContentType = components['schemas']['ChatContentType']
+export type ChatMessagePreview = components['schemas']['ChatMessagePreview']
+export type ConversationSummary = components['schemas']['ConversationSummary']
+export type ChatMessage = components['schemas']['ChatMessage']
+export type MarkReadData = components['schemas']['MarkReadData']
+
+// ---- 聊天域请求体（b4 · 契约 0.5.0） ----
+export type ConversationCreateInput = components['schemas']['ConversationCreateInput']
+export type MarkReadInput = components['schemas']['MarkReadInput']
+
 // ---- 分页 / 降级容器（由生成物组合，非手写契约结构） ----
 /** 分页容器：契约 PaginatedData 的 items 元素类型由各列表接口具化 */
 export type Paginated<T> = Omit<components['schemas']['PaginatedData'], 'items'> & {
