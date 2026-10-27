@@ -14,6 +14,7 @@
 
 
 import contextlib
+import logging
 
 import pytest
 from flask_jwt_extended import create_access_token, decode_token
@@ -23,6 +24,7 @@ from src.common.errors import ApiError
 from src.model import ChatMessage, User, db
 from src.routes import chat_ws
 from src.services import conversation_service as cs
+from src.services import presence_service as ps
 
 
 @pytest.fixture()
@@ -545,3 +547,78 @@ class TestMessageRead:
         client = ws(alice)
         client.emit("message:read", {"conversation_id": "x"})
         assert _of(_drain(client), "message:error")[0]["code"] == 9001
+
+
+class TestConnectEstablishGuard:
+    """审查 S-1：connect 建立段 / disconnect 的未预期异常兜底。
+
+    注入点选 mock（不依赖真实故障）：建立段异常 → 9005 ``message:error``
+    回执 + 安全拒连 + 半建立状态零残留，进程不崩；disconnect 异常 → 仅
+    结构化日志不抛出（连接已断无回执通道）。
+    """
+
+    def test_connect_establish_error_9005_refuse_and_recover(
+        self, ws, pair, fake_redis, monkeypatch
+    ):
+        """自动 join 查询注入异常：9005 可达、拒连、零残留、可恢复。"""
+        alice, bob = pair
+
+        def _boom(user_id):
+            raise RuntimeError("注入异常：自动 join 查询失败")
+
+        monkeypatch.setattr(cs, "conversation_ids_of", _boom)
+        client = ws(alice)
+        # 安全断开（拒连）：连接未建立，get_received 不可用，直读 queue
+        # （args 形态与 _of 取值一致：payload 在 args[0]）
+        assert not client.is_connected()
+        errors = [e["args"][0] for e in client.queue if e["name"] == "message:error"]
+        assert errors == [{"code": 9005, "message": "服务开小差了，请稍后重试"}]
+        # 半建立状态零残留：sid 映射未登记、在线键未写（presence 未执行）
+        assert not any(ctx["user_id"] == alice["id"] for ctx in chat_ws._SID_CTX.values())
+        assert fake_redis.get(f"chat:online:{alice['id']}") is None
+        # 进程不崩：异常仅断当前连接，服务与同用户重连均正常
+        monkeypatch.undo()
+        assert ws(bob).is_connected()
+        assert ws(alice).is_connected()
+
+    def test_connect_establish_error_after_registration_cleans_ctx(
+        self, ws, pair, conv_id, fake_redis, monkeypatch
+    ):
+        """sid 登记后（presence 段）注入异常：拒连且映射自清。
+
+        拒连路径由 python-socketio 直接 manager.disconnect、不再触发
+        disconnect handler，半建立映射必须由建立段兜底自清（S-1）。
+        """
+
+        def _boom(user_id):
+            raise RuntimeError("注入异常：presence 登记失败")
+
+        monkeypatch.setattr(ps, "on_connect", _boom)
+        client = ws(pair[0])
+        assert not client.is_connected()
+        assert not any(
+            ctx["user_id"] == pair[0]["id"] for ctx in chat_ws._SID_CTX.values()
+        )
+
+    def test_disconnect_error_logs_only_without_raise(
+        self, ws, pair, conv_id, fake_redis, monkeypatch, caplog
+    ):
+        """disconnect 清理异常：仅结构化日志（带栈），不向调用方抛出。"""
+        alice, bob = pair
+        alice_client = ws(alice)
+        _drain(alice_client)
+        bob_client = ws(bob)
+        _drain(alice_client)
+
+        def _boom(user_id):
+            raise RuntimeError("注入异常：在线键删除失败")
+
+        monkeypatch.setattr(ps, "on_disconnect", _boom)
+        with caplog.at_level(logging.ERROR, logger="src.routes.chat_ws"):
+            bob_client.disconnect()  # 异常就地吞掉，不抛
+        # 无回执通道：映射已清、DEL 与 presence:false 均未发出（仅日志）
+        assert not any(ctx["user_id"] == bob["id"] for ctx in chat_ws._SID_CTX.values())
+        assert fake_redis.get(f"chat:online:{bob['id']}") == "1"
+        assert _of(_drain(alice_client), "presence:update") == []
+        records = [r for r in caplog.records if "disconnect" in r.getMessage()]
+        assert records and records[0].exc_info is not None

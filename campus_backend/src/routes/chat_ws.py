@@ -7,7 +7,8 @@
 
 - **WS 不走 ``app.errorhandler``**：逐 handler try/except 转 ``message:error``
   （``code``/``message`` 与 REST 复用矩阵逐字一致；未预期异常兜底 9005，
-  只断当前连接不崩进程）；
+  只断当前连接不崩进程）——含 connect 建立段（清半建立状态后 9005 回执
+  并拒连）与 disconnect（连接已断无回执通道，仅结构化日志）；
 - **握手校验链顺序**（§5.1）：JWT(1001/1002/1003) → banned(2006) →
   role=student(9003) → approved(1004)；拒绝连接 ``ConnectionRefusedError``
   → 客户端 ``connect_error`` 载荷 ``{code, message}``；
@@ -151,33 +152,51 @@ def register_socketio_handlers(socketio) -> None:
             raise ConnectionRefusedError(
                 err.message, {"code": err.error.code, "message": err.message}
             ) from None
-        join_ids = conversation_service.conversation_ids_of(user.id)
-        for cid in join_ids:
-            join_room(_room(cid))
-        _SID_CTX[request.sid] = {"user_id": user.id, "conversation_ids": join_ids}
-        presence_service.on_connect(user.id)
-        # presence 推送定稿口径：emit 点恰为 connect/disconnect 各一次
-        for cid in join_ids:
-            socketio.emit(
-                "presence:update",
-                {"user_id": user.id, "online": True},
-                to=_room(cid),
-            )
+        try:
+            join_ids = conversation_service.conversation_ids_of(user.id)
+            for cid in join_ids:
+                join_room(_room(cid))
+            _SID_CTX[request.sid] = {"user_id": user.id, "conversation_ids": join_ids}
+            presence_service.on_connect(user.id)
+            # presence 推送定稿口径：emit 点恰为 connect/disconnect 各一次
+            for cid in join_ids:
+                socketio.emit(
+                    "presence:update",
+                    {"user_id": user.id, "online": True},
+                    to=_room(cid),
+                )
+        except Exception:  # noqa: BLE001 - 未预期异常：清半建立状态 + 拒连不崩进程
+            # python-socketio 已在触发 connect handler 前登记 sid（回执可达
+            # 本人）；拒连路径直接 manager.disconnect、不再触发 disconnect
+            # handler，故半建立的 sid 映射须在此自清（S-1）
+            logger.exception("connect 建立段异常 sid=%s", request.sid)
+            _SID_CTX.pop(request.sid, None)
+            fallback = ApiError(ErrorCode.INTERNAL_ERROR)
+            _emit_error(socketio, fallback)
+            from flask_socketio import ConnectionRefusedError
+
+            raise ConnectionRefusedError(
+                fallback.message,
+                {"code": fallback.error.code, "message": fallback.message},
+            ) from None
         return True
 
     # ---- disconnect：在线键 DEL + presence:false（各房间一次）----
     @socketio.on("disconnect")
     def on_disconnect():
-        ctx = _SID_CTX.pop(request.sid, None)
-        if ctx is None:
-            return
-        presence_service.on_disconnect(ctx["user_id"])
-        for cid in ctx["conversation_ids"]:
-            socketio.emit(
-                "presence:update",
-                {"user_id": ctx["user_id"], "online": False},
-                to=_room(cid),
-            )
+        try:
+            ctx = _SID_CTX.pop(request.sid, None)
+            if ctx is None:
+                return
+            presence_service.on_disconnect(ctx["user_id"])
+            for cid in ctx["conversation_ids"]:
+                socketio.emit(
+                    "presence:update",
+                    {"user_id": ctx["user_id"], "online": False},
+                    to=_room(cid),
+                )
+        except Exception:  # noqa: BLE001 - 连接已断无回执通道，仅结构化留痕
+            logger.exception("disconnect 清理异常 sid=%s", request.sid)
 
     # ---- conversation:join：check_membership → join_room；幂等 no-op ----
     @socketio.on("conversation:join")
