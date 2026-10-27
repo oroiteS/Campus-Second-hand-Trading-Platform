@@ -205,7 +205,9 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
             item.clientMsgId === payload.client_msg_id && item.status === 'pending'
               ? {
                   ...item,
-                  key: `server-${payload.message_id}`,
+                  // key 保持 local-${clientMsgId} 不随落定更换（client_msg_id 发送即存在、
+                  // 全生命周期不变）：落定只更新数据不换 key，气泡组件不卸载重建
+                  // （图片消息 <img> 不闪重载）；UUID 天然唯一，连续发送 key 不冲突
                   id: payload.message_id,
                   createdAt: payload.created_at,
                   status: 'confirmed',
@@ -536,6 +538,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
             ref={listRef}
             role="log"
             aria-live="polite"
+            aria-relevant="additions"
             aria-label={`与 ${peer?.peer.display_name ?? '对方'} 的消息记录`}
           >
             {items.map((item) => (
