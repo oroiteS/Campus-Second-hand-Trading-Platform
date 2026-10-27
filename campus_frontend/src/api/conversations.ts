@@ -19,6 +19,15 @@ import {
  * VITE_USE_MOCK=true 时切换契约同构 mock。
  */
 
+/**
+ * 「近似全量」会话拉取页容量（审查建议项 S-1 登记口径）：
+ * 契约无会话详情单接口，跨会话取数（聊天窗口 peer 摘要定位、布局未读角标聚合）
+ * 只能以首页大页容量一次拉取近似全量。>100 会话时降级：peer 摘要头部退化为「会话」，
+ * 第 101+ 会话的未读不进角标全量基线（message:new 增量路径仍会补齐）。
+ * 依据：课程量级单人会话数 <100（批次计划风险提示②同口径），联调/演示不触发。
+ */
+export const CONVERSATIONS_FULL_SCAN_PAGE_SIZE = 100
+
 /** GET /api/conversations：会话列表（最后消息倒序，空会话恒排最后） */
 export function listConversations(page = 1, pageSize = 20): Promise<Paginated<ConversationSummary>> {
   if (USE_MOCK) {

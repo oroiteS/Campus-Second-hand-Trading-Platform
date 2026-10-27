@@ -1,7 +1,12 @@
 import { Button, Result } from 'antd'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { listConversations, listMessages, markRead } from '../../api/conversations'
+import {
+  listConversations,
+  listMessages,
+  markRead,
+  CONVERSATIONS_FULL_SCAN_PAGE_SIZE,
+} from '../../api/conversations'
 import { ApiError } from '../../api/http'
 import {
   emitSocketEvent,
@@ -165,8 +170,9 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
         }
       })
 
-    // peer 摘要（头部展示名/头像/在线点）：会话列表一次定位，失败不阻塞窗口主功能
-    listConversations(1, 100)
+    // peer 摘要（头部展示名/头像/在线点）：契约无会话详情单接口，以「近似全量」首页一次定位
+    // （CONVERSATIONS_FULL_SCAN_PAGE_SIZE 登记降级口径：>100 会话时头部降级「会话」，收发不受影响）
+    listConversations(1, CONVERSATIONS_FULL_SCAN_PAGE_SIZE)
       .then((data) => {
         if (cancelled) {
           return

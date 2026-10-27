@@ -1,6 +1,9 @@
 import { Suspense, useEffect } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
-import { listConversations } from '../api/conversations'
+import {
+  listConversations,
+  CONVERSATIONS_FULL_SCAN_PAGE_SIZE,
+} from '../api/conversations'
 import { initSocketLifecycle, onSocketEvent, WS_EVENTS } from '../api/socket'
 import { RouteLoading } from '../components/RouteLoading'
 import { useAuthPhase, useAuthStore } from '../stores/authStore'
@@ -40,7 +43,9 @@ export function UserLayout() {
       return
     }
     let cancelled = false
-    listConversations(1, 100)
+    // 「近似全量」首页聚合（CONVERSATIONS_FULL_SCAN_PAGE_SIZE 登记降级口径：
+    // >100 会话时第 101+ 会话未读不进全量基线，message:new 增量路径仍会补齐）
+    listConversations(1, CONVERSATIONS_FULL_SCAN_PAGE_SIZE)
       .then((data) => {
         if (cancelled) {
           return
