@@ -16,7 +16,8 @@
   信任 sid 绑定身份，每事件不重复解码 JWT（§链.5）；
 - **房间模型**（§5.4）：connect 成功自动 join 该用户全部会话房间（一次
   查询）；``conversation:join`` 保留且幂等 no-op；``message:new`` 只达会话
-  房间、``message:ack`` 只达发送者本人 sid；
+  房间、``message:ack`` 只达发送者本人 sid；会话创建/复用成功后由 service
+  挂钩补挂双方在线连接进新房间（F1：快照盲区收口，纯房间成员管理）；
 - **presence 推送定稿口径**：emit 点恰为 connect / disconnect 各一次，
   在线键过期不做服务端主动推送（v0.2.0 定稿，加严即契约变更）。
 """
@@ -131,6 +132,44 @@ def _int_or_none(value: object) -> int | None:
     return value
 
 
+def attach_room_to_online_sids(conversation_id: int, user_ids) -> int:
+    """把 user_ids 的当前活跃连接服务端 join 进房间 ``conv:{id}``（F1）。
+
+    connect 自动 join 是**时点快照**：之后新建的会话，在线对端的既有连接
+    不在房间内，``message:new`` emit 到房间将无人收（b4 联调 F1，恰为
+    「联系卖家 → 首条消息」主场景）。本函数在会话创建/复用成功后由
+    service 层挂钩子调用（``conversation_service.register_room_attacher``，
+    routes → services 方向合法），把双方当前在线连接补挂进新房间：
+
+    - **幂等**：房间成员是集合，重复 join / 补挂既有会话房间均为 no-op；
+    - **离线对端**：本函数只处理在线连接；离线场景由其下次 connect 的
+      自动 join 覆盖（on_connect 每次重查 ``conversation_ids_of``，不回退）；
+    - **取舍**：直接遍历 ``_SID_CTX``（O(n)，课程量级 <100 连接/进程，
+      且补挂只发生在低频的会话创建路径），不另维护 user→sids 反向表——
+      单一事实源，避免 connect/disconnect/建立段异常三处再同步一份状态；
+    - 同步把新会话登记进 ctx 的 ``conversation_ids``（与 conversation:join
+      同款）：disconnect 的 presence:false 按该清单逐房间推送，保证对端
+      收到新会话的离线通知。
+
+    返回实际补挂的连接数（测试断言用，对推送行为无影响）。
+    """
+    from flask_socketio import join_room
+
+    room = _room(conversation_id)
+    wanted = set(user_ids)
+    joined = 0
+    # list() 拷贝：遍历中只改 ctx 内 list，不改 _SID_CTX 本身（防御性）
+    for sid, ctx in list(_SID_CTX.items()):
+        if ctx["user_id"] not in wanted:
+            continue
+        # 显式 sid + 默认命名空间（handler 均注册在 "/"）：不依赖请求上下文
+        join_room(room, sid=sid, namespace="/")
+        if conversation_id not in ctx["conversation_ids"]:
+            ctx["conversation_ids"].append(conversation_id)
+        joined += 1
+    return joined
+
+
 def register_socketio_handlers(socketio) -> None:
     """注册聊天域全部 Socket.IO 事件 handler（router 接线一行调用）。
 
@@ -138,6 +177,11 @@ def register_socketio_handlers(socketio) -> None:
     测试场景安全）。
     """
     from flask_socketio import join_room
+
+    # F1：把房间补挂实现注册给 service 层（依赖倒置：routes → services
+    # 合法方向）。此后 conversation_service.get_or_create 的创建/复用出口
+    # 统一触发双方在线连接补挂，REST 与未来任何 WS 创建路径无差别生效。
+    conversation_service.register_room_attacher(attach_room_to_online_sids)
 
     # ---- connect：握手校验链 + 自动 join + presence:true ----
     @socketio.on("connect")

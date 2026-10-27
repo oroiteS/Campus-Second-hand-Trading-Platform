@@ -368,3 +368,94 @@ class TestConversationIdsOfConsistency:
         assert set(ids) == list_ids
         # 过滤条件非摆设：换他校 school 口径确能命中该行（正向对照证参数有效）
         assert cs.conversation_ids_of(alice["id"], school_fixtures.single.id) == [dirty.id]
+
+
+class TestUnreadSelfHeal:
+    """b4 联调 F2：meta 写失败自愈——DEL 作废 → 读 miss → 回源 COUNT 重建。
+
+    联调实测场景：降级窗口 hincrby 漏记 1 条未读（meta 30 vs MySQL 权威
+    31），恢复后缓存优先永久返回错值、无 TTL 无自愈。修复口径：写失败即
+    DEL 作废半写 meta；恢复后 unread 读取 miss 回源 COUNT 并回填重建；
+    meta 成功写顺续期 TTL（DEL 也失败时的兜底，裁量强化）。
+    """
+
+    def _send_n(self, sender_id: int, conv_id: int, ids: range) -> None:
+        for i in ids:
+            cs.send_message(sender_id, conv_id, {
+                "client_msg_id": f"cmid-{i}", "content": str(i), "content_type": "text",
+                "image_id": None,
+            })
+
+    def test_degraded_miss_self_heals_30_to_31(self, pair, fake_redis, list_as):
+        """30 条正常入账 + 降级窗口漏记 1 条 → 恢复后读数 31（对齐联调场景）。"""
+        alice, bob = pair
+        conv_id = cs.get_or_create(_user(alice), {"peer_id": bob["id"]})["id"]
+        self._send_n(alice["id"], conv_id, range(30))
+        assert fake_redis.hgetall(cs.meta_key(conv_id))["unread_b"] == "30"
+
+        # 降级窗口：仅 hincrby 失败（半写，联调 REDIS 断连期间漏记同型）
+        real_hincrby = fake_redis.hincrby
+
+        def _fail_hincrby(*args, **kwargs):
+            raise ConnectionError("模拟降级窗口 hincrby 失败")
+
+        fake_redis.hincrby = _fail_hincrby
+        cs.send_message(alice["id"], conv_id, {
+            "client_msg_id": "cmid-degraded", "content": "degraded",
+            "content_type": "text", "image_id": None,
+        })
+        fake_redis.hincrby = real_hincrby  # Redis 恢复
+
+        # MySQL 权威 31；半写 meta 已被写失败自愈 DEL 作废（不残留 30 带病服务）
+        assert (
+            db.session.query(ChatMessage).filter_by(conversation_id=conv_id).count() == 31
+        )
+        assert fake_redis.hashes.get(cs.meta_key(conv_id)) in (None, {})
+
+        # 恢复后读取：miss → 回源 COUNT → 回填重建，读数与 MySQL 最终一致
+        result = list_as(bob)
+        assert result["items"][0]["unread_count"] == 31
+        assert fake_redis.hgetall(cs.meta_key(conv_id))["unread_b"] == "31"
+
+    def test_mark_read_failure_invalidates_and_rebuilds_zero(
+        self, pair, fake_redis, list_as
+    ):
+        """已读清零写失败同样自愈：DEL 作废 → 读回源 COUNT=0 → 重建 0。"""
+        alice, bob = pair
+        conv_id = cs.get_or_create(_user(alice), {"peer_id": bob["id"]})["id"]
+        self._send_n(alice["id"], conv_id, range(3))
+        real_hset = fake_redis.hset
+
+        def _fail_hset(*args, **kwargs):
+            raise ConnectionError("模拟已读清零 hset 失败")
+
+        fake_redis.hset = _fail_hset
+        cs.mark_read(_user(bob), conv_id, {})
+        fake_redis.hset = real_hset
+        assert fake_redis.hashes.get(cs.meta_key(conv_id)) in (None, {})  # 已作废
+        result = list_as(bob)
+        assert result["items"][0]["unread_count"] == 0  # 回源 COUNT（MySQL 已置已读）
+        assert fake_redis.hgetall(cs.meta_key(conv_id))["unread_b"] == "0"  # 已重建
+
+    def test_rebuild_only_when_cache_readable(self, pair, fake_redis, list_as):
+        """读取本身故障（Redis 仍不可用）只回源不回填（写必失败，零写放大）。"""
+        alice, bob = pair
+        conv_id = cs.get_or_create(_user(alice), {"peer_id": bob["id"]})["id"]
+        self._send_n(alice["id"], conv_id, range(2))
+        meta_before = dict(fake_redis.hashes[cs.meta_key(conv_id)])
+        fake_redis.fail = True
+        result = list_as(bob)
+        assert result["items"][0]["unread_count"] == 2  # 回源正确
+        # 无回填尝试：meta 恰为降级前内容（未新增字段，写放大为零）
+        assert fake_redis.hashes.get(cs.meta_key(conv_id)) == meta_before
+
+    def test_meta_write_sets_ttl(self, pair, fake_redis, list_as):
+        """裁量强化：meta 成功写顺续期 TTL（DEL 也失败的降级窗口兜底）。"""
+        alice, bob = pair
+        conv_id = cs.get_or_create(_user(alice), {"peer_id": bob["id"]})["id"]
+        self._send_n(alice["id"], conv_id, range(1))
+        assert fake_redis.ttls.get(cs.meta_key(conv_id)) == cs.CHAT_META_TTL_SECONDS
+        # 读 miss 重建路径同样续期
+        fake_redis.hashes[cs.meta_key(conv_id)].pop("unread_b")
+        list_as(bob)
+        assert fake_redis.ttls.get(cs.meta_key(conv_id)) == cs.CHAT_META_TTL_SECONDS
