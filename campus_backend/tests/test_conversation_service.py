@@ -459,3 +459,99 @@ class TestUnreadSelfHeal:
         fake_redis.hashes[cs.meta_key(conv_id)].pop("unread_b")
         list_as(bob)
         assert fake_redis.ttls.get(cs.meta_key(conv_id)) == cs.CHAT_META_TTL_SECONDS
+
+
+class TestUnreadDirtyKeyDefense:
+    """b4 联调 R2 F5：命中侧 last_message_id 便宜比对防脏键 HIT。
+
+    R1 时代遗留的无 TTL meta 键在恢复后被 HIT，unread 与 MySQL 永久偏差
+    （联调实测 31 vs 34 形态）。修复口径：命中时比对会话权威行（已加载
+    列属性，零额外查询）与 meta 的 last_message_id 水位——不一致（含行
+    为 None 而 meta 带水印的边缘）视同 miss → 回源 COUNT + 重建（顺带
+    水位归一 + TTL）；一致键零行为变化。
+    """
+
+    def _send_n(self, sender_id: int, conv_id: int, ids: range) -> None:
+        for i in ids:
+            cs.send_message(sender_id, conv_id, {
+                "client_msg_id": f"cmid-{i}", "content": str(i), "content_type": "text",
+                "image_id": None,
+            })
+
+    def _legacy_advance_row(self, conv_id: int, sender: dict, receiver: dict, n: int) -> int:
+        """绕开 Redis 直插 n 条消息并推进行水位（模拟 R1 降级窗 MySQL 推进而 meta 卡旧）。"""
+        from src.model import cst_now
+
+        conversation = db.session.get(Conversation, conv_id)
+        last_id = conversation.last_message_id or 0
+        for _ in range(n):
+            row = ChatMessage(
+                conversation_id=conv_id, sender_id=sender["id"],
+                receiver_id=receiver["id"], content_type="text",
+                content="legacy", created_at=cst_now(),
+            )
+            db.session.add(row)
+            db.session.flush()
+            last_id = row.id
+        conversation.last_message_id = last_id
+        conversation.last_message_at = cst_now()
+        db.session.commit()
+        return last_id
+
+    def test_dirty_watermark_hit_falls_back_and_rebuilds(
+        self, pair, fake_redis, list_as
+    ):
+        """脏键 HIT（meta 卡旧）→ 回源 COUNT 重建：读数对齐 MySQL 且水位归一。"""
+        alice, bob = pair
+        conv_id = cs.get_or_create(_user(alice), {"peer_id": bob["id"]})["id"]
+        self._send_n(alice["id"], conv_id, range(3))
+        meta = fake_redis.hgetall(cs.meta_key(conv_id))
+        assert meta["unread_b"] == "3" and meta["last_message_id"].isdigit()
+
+        new_watermark = self._legacy_advance_row(conv_id, alice, bob, 2)  # MySQL 3→5，meta 未动
+
+        result = list_as(bob)  # HIT raw=3，但水印 id3 ≠ 行 id5 → 视同 miss
+        assert result["items"][0]["unread_count"] == 5  # 回源 COUNT（联调 31 vs 34 同形态）
+        healed = fake_redis.hgetall(cs.meta_key(conv_id))
+        assert healed["unread_b"] == "5"  # 重建
+        assert healed["last_message_id"] == str(new_watermark)  # 水位归一
+        assert fake_redis.ttls.get(cs.meta_key(conv_id)) == cs.CHAT_META_TTL_SECONDS
+
+    def test_consistent_hit_served_without_fallback(self, pair, fake_redis, list_as):
+        """一致键零行为变化：缓存值照读（哪怕与 MySQL 不同）、meta 零改写。"""
+        alice, bob = pair
+        conv_id = cs.get_or_create(_user(alice), {"peer_id": bob["id"]})["id"]
+        self._send_n(alice["id"], conv_id, range(1))
+        # 水印一致、unread 人为置 7（≠ MySQL COUNT=1）：缓存照常服务
+        fake_redis.hset(cs.meta_key(conv_id), key="unread_b", value=7)
+        meta_before = dict(fake_redis.hashes[cs.meta_key(conv_id)])
+        result = list_as(bob)
+        assert result["items"][0]["unread_count"] == 7  # 命中缓存而非回源 COUNT
+        assert fake_redis.hashes.get(cs.meta_key(conv_id)) == meta_before  # 零改写
+
+    def test_empty_conversation_meta_watermark_edge(self, pair, fake_redis, list_as):
+        """空会话边缘：行无消息而 meta 带水印 → 不一致 → 回源 0 + 清水印。"""
+        alice, bob = pair
+        conv_id = cs.get_or_create(_user(alice), {"peer_id": bob["id"]})["id"]
+        # 干净空会话 meta（无水印）= 一致 HIT（零行为变化对照；get_or_create
+        # 的 alice 视角回填 unread_a、bob 首读 miss 回填 unread_b）
+        cs.unread_count(db.session.get(Conversation, conv_id), bob["id"])
+        assert fake_redis.hgetall(cs.meta_key(conv_id)) == {"unread_a": "0", "unread_b": "0"}
+        # 脏水印注入（R1 遗留形态）→ 视同 miss
+        fake_redis.hset(cs.meta_key(conv_id), key="last_message_id", value=999)
+        result = list_as(bob)
+        assert result["items"][0]["unread_count"] == 0  # 回源 COUNT=0
+        healed = fake_redis.hgetall(cs.meta_key(conv_id))
+        assert healed == {"unread_a": "0", "unread_b": "0"}  # 脏水印已清、未再回填水印
+        assert fake_redis.ttls.get(cs.meta_key(conv_id)) == cs.CHAT_META_TTL_SECONDS
+
+    def test_read_failure_keeps_no_rebuild_semantics(self, pair, fake_redis, list_as):
+        """读取本身故障维持既有口径：只回源不回填（F2 语义不被 F5 改动）。"""
+        alice, bob = pair
+        conv_id = cs.get_or_create(_user(alice), {"peer_id": bob["id"]})["id"]
+        self._send_n(alice["id"], conv_id, range(2))
+        meta_before = dict(fake_redis.hashes[cs.meta_key(conv_id)])
+        fake_redis.fail = True
+        result = list_as(bob)
+        assert result["items"][0]["unread_count"] == 2
+        assert fake_redis.hashes.get(cs.meta_key(conv_id)) == meta_before
