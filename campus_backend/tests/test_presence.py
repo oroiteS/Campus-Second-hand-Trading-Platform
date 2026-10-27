@@ -4,6 +4,7 @@
 monkeypatch 计数器验证（不依赖真实等待时长）。
 """
 
+import threading
 import time
 
 import pytest
@@ -118,5 +119,49 @@ class TestRenewLoop:
             ps.on_connect(student["id"])
         assert first_stop.is_set()  # 旧任务停止
         assert ps._renew_stops[student["id"]] is not first_stop
+        with app.test_request_context():
+            ps.on_disconnect(student["id"])
+
+
+class TestRenewThreadDaemon:
+    """审查 S-2：续期线程 daemon 化（SIGINT 立即退出，功能零回归）。"""
+
+    def _renew_thread(self, user_id: int) -> threading.Thread:
+        threads = [
+            t for t in threading.enumerate()
+            if t.name == f"chat-presence-renew-{user_id}"
+        ]
+        assert len(threads) == 1  # 连接级单任务（具名可寻址）
+        return threads[0]
+
+    def test_renew_thread_is_daemon(self, app, student, fake_redis, monkeypatch):
+        """续期线程 daemon=True：SIGINT 优雅退出不再等待活跃连接续期周期。"""
+        monkeypatch.setitem(app.config, "CHAT_ONLINE_RENEW_INTERVAL_SECONDS", 60)
+        with app.test_request_context():
+            ps.on_connect(student["id"])
+        try:
+            thread = self._renew_thread(student["id"])
+            assert thread.daemon is True
+        finally:
+            with app.test_request_context():
+                ps.on_disconnect(student["id"])
+        # 断开后任务被 stop.set 精确取消（非靠 daemon 随进程退出兜底）
+        time.sleep(0.05)
+        assert all(
+            t.name != f"chat-presence-renew-{student['id']}"
+            for t in threading.enumerate()
+        )
+
+    def test_stop_event_exits_thread(self, app, student, fake_redis, monkeypatch):
+        """stop Event 置位后循环退出：join 级断言取消机制未被 daemon 化破坏。"""
+        monkeypatch.setitem(app.config, "CHAT_ONLINE_RENEW_INTERVAL_SECONDS", 60)
+        with app.test_request_context():
+            ps.on_connect(student["id"])
+            thread = self._renew_thread(student["id"])
+            stop = ps._renew_stops[student["id"]]
+        assert thread.is_alive()
+        stop.set()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
         with app.test_request_context():
             ps.on_disconnect(student["id"])

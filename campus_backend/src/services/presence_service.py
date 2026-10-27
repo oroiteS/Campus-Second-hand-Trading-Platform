@@ -55,20 +55,25 @@ def on_connect(user_id: int) -> None:
 def _start_renew_task(
     user_id: int, stop: threading.Event, interval: int, app
 ) -> None:
-    """经 ``socketio.start_background_task`` 启动续期循环（连接级任务）。
+    """以 daemon 线程启动续期循环（连接级任务）。
 
+    不走 ``socketio.start_background_task``：threading 模式下其为普通
+    非 daemon 线程，SIGINT 优雅退出会等待活跃连接的续期周期醒来；
+    daemon 线程随进程立即退出（审查 S-2）。``stop`` Event 取消机制不变：
+    正常 disconnect 仍经 set 精确停任务，daemon 属性只改变进程退出语义。
     循环体 ``stop.wait(interval)`` 周期醒来续期（False=超时继续 / True=已
     停止退出）；线程无请求上下文，续期前显式进入自持 app 上下文
     （``renew`` 内读 ``current_app.config``）。
     """
-    from src.common.socketio import socketio
 
     def _loop() -> None:
         while not stop.wait(interval):
             with app.app_context():
                 renew(user_id)
 
-    socketio.start_background_task(_loop)
+    threading.Thread(
+        target=_loop, name=f"chat-presence-renew-{user_id}", daemon=True
+    ).start()
 
 
 def on_disconnect(user_id: int) -> None:
