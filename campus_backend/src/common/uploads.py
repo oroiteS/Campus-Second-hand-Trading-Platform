@@ -26,8 +26,9 @@ _EXT_MIME = {
     "png": "image/png",
     "webp": "image/webp",
 }
-# 值域随批次扩展（b2 起商品图 product；b4 聊天图复用再扩展），与模型 purpose 注释一致
-_PURPOSES = ("avatar", "student_card", "product")
+# 值域随批次扩展（b2 商品图 product；b4 聊天图 image_message，复用同一
+# 五件套校验），与模型 purpose 注释一致
+_PURPOSES = ("avatar", "student_card", "product", "image_message")
 
 
 # ---- 内容魔数嗅探（联调 P2 修复）----

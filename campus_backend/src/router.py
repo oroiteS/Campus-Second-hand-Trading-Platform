@@ -2,11 +2,13 @@
 
 from flask import Flask
 
+from src.common.socketio import socketio
 from src.common.swagger import SWAGGER_URL, create_swagger_ui_blueprint
 from src.routes import (
     auth,
     categories,
     certification,
+    conversations,
     favorites,
     images,
     orders,
@@ -38,6 +40,8 @@ def register_routes(app: Flask) -> None:
     app.register_blueprint(recommendations.bp, url_prefix="/api/recommendations")
     # b3 交易域（订单 8 接口）
     app.register_blueprint(orders.bp, url_prefix="/api/orders")
+    # b4 聊天域（conversations 4 接口）
+    app.register_blueprint(conversations.bp, url_prefix="/api/conversations")
     # Swagger UI 蓝图自带 url_prefix=/api/docs（静态资源路由挂在其下）
     app.register_blueprint(create_swagger_ui_blueprint())
     # flask-swagger-ui 首页路由注册为 /api/docs/（尾斜杠）；契约路径是
@@ -54,3 +58,8 @@ def register_routes(app: Flask) -> None:
 
     with app.app_context():
         register_all()
+    # b4be：Socket.IO 事件 handler 接线（幂等；socketio 实例 init_app 在
+    # app.py，同名事件覆盖语义保证多次 create_app 安全）
+    from src.routes.chat_ws import register_socketio_handlers
+
+    register_socketio_handlers(socketio)

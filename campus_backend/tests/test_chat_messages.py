@@ -1,0 +1,505 @@
+"""聊天域 REST 4 接口与消息链路测试（b4be）。
+
+覆盖任务卡 §交付物 6 第二项：4 REST 接口 API 级（分页方向 / 非双方 9002 /
+read 幂等与范围 ``id<=last`` / image 消息组装 ImageRef）+ 消息权威序
+（commit 失败注入：无 Redis 写；Redis 失败：消息仍落库）+ recent 缓存
+直读与 MySQL 回源两路径口径一致。
+"""
+
+import json
+
+import pytest
+
+from src.common.errors import ApiError
+from src.model import ChatMessage, Conversation, Image, User, db
+from src.services import conversation_service as cs
+
+
+@pytest.fixture()
+def pair(school_fixtures, user_factory):
+    alice = user_factory(
+        username="alice", student_no="2024020101", nickname="爱丽丝",
+        school_id=school_fixtures.multi.id, campus_id=school_fixtures.east.id,
+        auth_status="approved",
+    )
+    bob = user_factory(
+        username="bob", student_no="2024020102", nickname="鲍勃",
+        school_id=school_fixtures.multi.id, campus_id=school_fixtures.east.id,
+        auth_status="approved",
+    )
+    return alice, bob
+
+
+@pytest.fixture()
+def outsider(school_fixtures, user_factory):
+    """同校第三人（非会话双方，9002 防探测用）。"""
+    return user_factory(
+        username="carol", student_no="2024020103", nickname="卡罗尔",
+        school_id=school_fixtures.multi.id, auth_status="approved",
+    )
+
+
+@pytest.fixture()
+def admin_user(school_fixtures, user_factory):
+    return user_factory(
+        username="chatadmin", student_no="2024020199", nickname="管理员乙",
+        school_id=school_fixtures.multi.id, auth_status="approved", role="admin",
+    )
+
+
+@pytest.fixture()
+def conv_id(client, pair, make_auth_header):
+    alice, bob = pair
+    res = client.post(
+        "/api/conversations", json={"peer_id": bob["id"]}, headers=make_auth_header(alice["id"])
+    )
+    assert res.status_code == 200
+    return res.get_json()["data"]["id"]
+
+
+def _service_send(alice_id, conv_id, content="你好", content_type="text", image_id=None,
+                  client_msg_id="cmid-1"):
+    """REST 契约无发送接口（决策点 2）：API 级用例经 service 造消息。"""
+    return cs.send_message(
+        alice_id,
+        conv_id,
+        {
+            "client_msg_id": client_msg_id,
+            "content": None if content_type == "image" else content,
+            "content_type": content_type,
+            "image_id": image_id,
+        },
+    )
+
+
+class TestListConversationsAPI:
+    def test_200_shape(self, client, pair, conv_id, make_auth_header):
+        alice, _ = pair
+        res = client.get("/api/conversations", headers=make_auth_header(alice["id"]))
+        assert res.status_code == 200
+        body = res.get_json()
+        assert body["code"] == 0
+        assert body["data"]["total"] == 1
+        item = body["data"]["items"][0]
+        assert set(item) >= {"id", "peer", "last_message", "unread_count", "created_at"}
+
+    def test_unauthenticated_401(self, client, conv_id):
+        res = client.get("/api/conversations")
+        assert res.status_code == 401 and res.get_json()["code"] == 1001
+
+    def test_unverified_403_1004(self, client, user_factory, school_fixtures):
+        unverified = user_factory(
+            username="unverified", student_no="2024020190", nickname="未认证",
+            school_id=school_fixtures.multi.id, auth_status="unverified",
+        )
+        # make_auth_header 需要 app fixture；直接借用 client 所属 app
+        from types import SimpleNamespace
+
+        from src.common import security
+
+        with client.application.app_context():
+            token, _ = security.issue_token(SimpleNamespace(id=unverified["id"]))
+        res = client.get("/api/conversations", headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 403 and res.get_json()["code"] == 1004
+
+    def test_admin_409_9003(self, client, admin_user, make_auth_header):
+        res = client.get("/api/conversations", headers=make_auth_header(admin_user["id"]))
+        assert res.status_code == 409
+        body = res.get_json()
+        assert body["code"] == 9003
+        assert body["message"] == "管理员无聊天能力，不能查看会话列表"
+
+    @pytest.mark.parametrize("qs", ["page=0", "page_size=101", "page=abc"])
+    def test_bad_pagination_422_9001(self, client, pair, make_auth_header, qs):
+        alice, _ = pair
+        res = client.get(f"/api/conversations?{qs}", headers=make_auth_header(alice["id"]))
+        assert res.status_code == 422 and res.get_json()["code"] == 9001
+
+
+class TestCreateConversationAPI:
+    def test_create_and_reuse_200(self, client, pair, make_auth_header):
+        alice, bob = pair
+        headers = make_auth_header(alice["id"])
+        first = client.post("/api/conversations", json={"peer_id": bob["id"]}, headers=headers)
+        second = client.post(
+            "/api/conversations", json={"peer_id": alice["id"]}, headers=make_auth_header(bob["id"])
+        )
+        assert first.status_code == second.status_code == 200
+        assert first.get_json()["data"]["id"] == second.get_json()["data"]["id"]
+
+    def test_self_422_9001(self, client, pair, make_auth_header):
+        alice, _ = pair
+        res = client.post(
+            "/api/conversations",
+            json={"peer_id": alice["id"]},
+            headers=make_auth_header(alice["id"]),
+        )
+        assert res.status_code == 422
+        body = res.get_json()
+        assert body["code"] == 9001
+        assert body["data"]["fields"]["peer_id"] == "不能与自己发起会话"
+
+    def test_cross_school_404_9002(self, client, pair, school_fixtures, user_factory,
+                                   make_auth_header):
+        alice, _ = pair
+        other = user_factory(
+            username="b_school", student_no="2024030301", nickname="B校生",
+            school_id=school_fixtures.single.id, auth_status="approved",
+        )
+        res = client.post(
+            "/api/conversations",
+            json={"peer_id": other["id"]},
+            headers=make_auth_header(alice["id"]),
+        )
+        assert res.status_code == 404 and res.get_json()["code"] == 9002
+
+    def test_admin_409_9003(self, client, pair, admin_user, make_auth_header):
+        _, bob = pair
+        res = client.post(
+            "/api/conversations",
+            json={"peer_id": bob["id"]},
+            headers=make_auth_header(admin_user["id"]),
+        )
+        assert res.status_code == 409
+        assert res.get_json()["message"] == "管理员无聊天能力，不能发起会话"
+
+    def test_missing_peer_id_422(self, client, pair, make_auth_header):
+        alice, _ = pair
+        res = client.post("/api/conversations", json={}, headers=make_auth_header(alice["id"]))
+        assert res.status_code == 422 and "peer_id" in res.get_json()["data"]["fields"]
+
+
+class TestListMessagesAPI:
+    def test_order_newest_first(self, client, pair, conv_id, make_auth_header):
+        alice, _ = pair
+        for i in range(3):
+            _service_send(alice["id"], conv_id, content=f"msg-{i}", client_msg_id=f"c{i}")
+        res = client.get(
+            f"/api/conversations/{conv_id}/messages", headers=make_auth_header(alice["id"])
+        )
+        assert res.status_code == 200
+        items = res.get_json()["data"]["items"]
+        assert [m["content"] for m in items] == ["msg-2", "msg-1", "msg-0"]
+        for m in items:
+            assert m["conversation_id"] == conv_id
+            assert m["sender_id"] == alice["id"]
+            assert "read_at" in m
+
+    def test_pagination_next_page_is_older(self, client, pair, conv_id, make_auth_header):
+        alice, _ = pair
+        for i in range(5):
+            _service_send(alice["id"], conv_id, content=f"m{i}", client_msg_id=f"c{i}")
+        page1 = client.get(
+            f"/api/conversations/{conv_id}/messages?page_size=3",
+            headers=make_auth_header(alice["id"]),
+        ).get_json()["data"]
+        page2 = client.get(
+            f"/api/conversations/{conv_id}/messages?page=2&page_size=3",
+            headers=make_auth_header(alice["id"]),
+        ).get_json()["data"]
+        assert page1["total"] == 5 and page1["pages"] == 2
+        ids1 = {m["id"] for m in page1["items"]}
+        ids2 = {m["id"] for m in page2["items"]}
+        assert not ids1 & ids2
+        assert max(ids2) < min(ids1)  # 翻更早页 = id 更小（更旧）
+
+    def test_not_member_404_9002(self, client, outsider, conv_id, make_auth_header):
+        res = client.get(
+            f"/api/conversations/{conv_id}/messages", headers=make_auth_header(outsider["id"])
+        )
+        assert res.status_code == 404 and res.get_json()["code"] == 9002
+
+    def test_not_exists_404_9002(self, client, pair, make_auth_header):
+        alice, _ = pair
+        res = client.get(
+            "/api/conversations/999999/messages", headers=make_auth_header(alice["id"])
+        )
+        assert res.status_code == 404
+        assert res.get_json()["message"] == "会话不存在"
+
+    def test_admin_409_9003(self, client, admin_user, conv_id, make_auth_header):
+        res = client.get(
+            f"/api/conversations/{conv_id}/messages", headers=make_auth_header(admin_user["id"])
+        )
+        assert res.status_code == 409
+        assert res.get_json()["message"] == "管理员无聊天能力，不能查看聊天记录"
+
+    def test_image_message_assembles_image_ref(
+        self, client, pair, conv_id, make_auth_header, db_create_all
+    ):
+        alice, _ = pair
+        image = Image(
+            owner_id=alice["id"], path="image_message/2026-10/x.png",
+            mime="image/png", size_bytes=10, sha256="a" * 64, purpose="image_message",
+        )
+        db.session.add(image)
+        db.session.commit()
+        _service_send(alice["id"], conv_id, content_type="image", image_id=image.id)
+        res = client.get(
+            f"/api/conversations/{conv_id}/messages", headers=make_auth_header(alice["id"])
+        )
+        item = res.get_json()["data"]["items"][0]
+        assert item["content_type"] == "image"
+        assert item["content"] is None
+        assert item["image"] == {"id": image.id, "url": f"/api/images/{image.id}"}
+
+    def test_cache_and_mysql_paths_consistent(
+        self, client, pair, conv_id, make_auth_header, fake_redis
+    ):
+        """第一页缓存直读与 Redis 故障回源 MySQL 输出逐字段一致（含 read_at）。"""
+        alice, bob = pair
+        _service_send(alice["id"], conv_id, content="a", client_msg_id="c0")
+        _service_send(bob["id"], conv_id, content="b", client_msg_id="c1")
+        cs.mark_read(db.session.get(User, alice["id"]), conv_id, {})  # alice 读掉 b
+        cached = client.get(
+            f"/api/conversations/{conv_id}/messages", headers=make_auth_header(alice["id"])
+        ).get_json()["data"]["items"]
+        fake_redis.fail = True  # 强制回源 MySQL
+        from_mysql = client.get(
+            f"/api/conversations/{conv_id}/messages", headers=make_auth_header(alice["id"])
+        ).get_json()["data"]["items"]
+        assert cached == from_mysql  # 两路径口径一致（read_at 同步是关键）
+        # b 是 bob 发给 alice 的，alice 已读 → read_at 非空
+        b_item = next(m for m in cached if m["content"] == "b")
+        assert b_item["read_at"] is not None
+
+    def test_first_page_falls_back_when_cache_short(
+        self, client, pair, conv_id, make_auth_header, fake_redis
+    ):
+        """缓存条数 < page_size 且未覆盖全部消息（被 mark_read 清写过）→ 回源。
+
+        recent 恒覆盖最近 50 条：构造缓存不足的方式为直接缩短桩内列表，
+        验证「条数不足回源 MySQL」分支。
+        """
+        alice, _ = pair
+        for i in range(3):
+            _service_send(alice["id"], conv_id, content=f"m{i}", client_msg_id=f"c{i}")
+        key = cs.recent_key(conv_id)
+        fake_redis.lists[key] = fake_redis.lists[key][:1]  # 破坏缓存完整性
+        res = client.get(
+            f"/api/conversations/{conv_id}/messages?page_size=3",
+            headers=make_auth_header(alice["id"]),
+        )
+        items = res.get_json()["data"]["items"]
+        assert len(items) == 3  # 回源补齐，不丢消息
+
+
+class TestMarkReadAPI:
+    def test_read_default_marks_all(self, client, pair, conv_id, make_auth_header):
+        alice, bob = pair
+        for i in range(3):
+            _service_send(alice["id"], conv_id, content=f"m{i}", client_msg_id=f"c{i}")
+        res = client.post(
+            f"/api/conversations/{conv_id}/read", headers=make_auth_header(bob["id"])
+        )
+        assert res.status_code == 200
+        data = res.get_json()["data"]
+        assert set(data) == {"conversation_id", "unread_count", "last_read_message_id"}
+        assert data["unread_count"] == 0
+        unread = (
+            db.session.query(ChatMessage)
+            .filter(ChatMessage.conversation_id == conv_id, ChatMessage.read_at.is_(None))
+            .count()
+        )
+        assert unread == 0
+
+    def test_read_idempotent(self, client, pair, conv_id, make_auth_header):
+        alice, bob = pair
+        _service_send(alice["id"], conv_id, content="x", client_msg_id="c0")
+        headers = make_auth_header(bob["id"])
+        first = client.post(f"/api/conversations/{conv_id}/read", headers=headers)
+        second = client.post(f"/api/conversations/{conv_id}/read", headers=headers)
+        assert first.status_code == second.status_code == 200
+        # 响应体只含契约三字段（read_at 是 emit 素材，不进 REST 响应）
+        assert set(first.get_json()["data"]) == {
+            "conversation_id", "unread_count", "last_read_message_id",
+        }
+
+    def test_read_scope_limited_by_last_id(self, client, pair, conv_id, make_auth_header):
+        """``id <= last_message_id`` 范围：旧截止点之后的消息保持未读。"""
+        alice, bob = pair
+        ids = []
+        for i in range(3):
+            result = _service_send(alice["id"], conv_id, content=f"m{i}", client_msg_id=f"c{i}")
+            ids.append(result["message"]["id"])
+        res = client.post(
+            f"/api/conversations/{conv_id}/read",
+            json={"last_message_id": ids[0]},
+            headers=make_auth_header(bob["id"]),
+        )
+        assert res.get_json()["data"]["last_read_message_id"] == ids[0]
+        rows = {m.id: m.read_at for m in db.session.query(ChatMessage).all()}
+        assert rows[ids[0]] is not None
+        assert rows[ids[1]] is None and rows[ids[2]] is None
+
+    def test_read_only_marks_incoming_messages(self, client, pair, conv_id, make_auth_header):
+        """receiver 维度：read 不动「我发给对方」的消息（审查重点 6）。"""
+        alice, bob = pair
+        sent = _service_send(alice["id"], conv_id, content="from-alice", client_msg_id="c0")
+        client.post(f"/api/conversations/{conv_id}/read", headers=make_auth_header(alice["id"]))
+        row = db.session.get(ChatMessage, sent["message"]["id"])
+        assert row.read_at is None  # alice 自己发的（receiver=bob）不被置已读
+
+    def test_read_meta_cleared(self, client, pair, conv_id, make_auth_header, fake_redis):
+        alice, bob = pair
+        _service_send(alice["id"], conv_id, content="x", client_msg_id="c0")
+        client.post(f"/api/conversations/{conv_id}/read", headers=make_auth_header(bob["id"]))
+        meta = fake_redis.hgetall(cs.meta_key(conv_id))
+        assert meta["unread_b"] == "0"  # bob = user_b 视角字段清零
+
+    def test_read_last_message_id_not_in_conversation_422(
+        self, client, pair, school_fixtures, user_factory, conv_id, make_auth_header
+    ):
+        """截止 id 须为该会话内已存在的消息（他处消息 id 也不行）。"""
+        _, bob = pair
+        other = user_factory(
+            username="dave", student_no="2024020104", nickname="戴夫",
+            school_id=school_fixtures.multi.id, auth_status="approved",
+        )
+        other_conv = cs.get_or_create(db.session.get(User, other["id"]), {"peer_id": bob["id"]})
+        result = _service_send(
+            other["id"], other_conv["id"], content="elsewhere", client_msg_id="cx"
+        )
+        res = client.post(
+            f"/api/conversations/{conv_id}/read",
+            json={"last_message_id": result["message"]["id"]},
+            headers=make_auth_header(bob["id"]),
+        )
+        assert res.status_code == 422
+        assert "last_message_id" in res.get_json()["data"]["fields"]
+
+    def test_read_bad_last_id_type_422(self, client, pair, conv_id, make_auth_header):
+        _, bob = pair
+        res = client.post(
+            f"/api/conversations/{conv_id}/read",
+            json={"last_message_id": "abc"},
+            headers=make_auth_header(bob["id"]),
+        )
+        assert res.status_code == 422
+
+    def test_not_member_404_9002(self, client, outsider, conv_id, make_auth_header):
+        res = client.post(
+            f"/api/conversations/{conv_id}/read", headers=make_auth_header(outsider["id"])
+        )
+        assert res.status_code == 404 and res.get_json()["code"] == 9002
+
+    def test_admin_409_9003(self, client, admin_user, conv_id, make_auth_header):
+        res = client.post(
+            f"/api/conversations/{conv_id}/read", headers=make_auth_header(admin_user["id"])
+        )
+        assert res.status_code == 409
+        assert res.get_json()["message"] == "管理员无聊天能力，不能上报已读"
+
+    def test_read_empty_conversation_ok(self, client, pair, conv_id, make_auth_header):
+        """空会话 read：幂等无害，last_read_message_id = 0。"""
+        _, bob = pair
+        res = client.post(f"/api/conversations/{conv_id}/read", headers=make_auth_header(bob["id"]))
+        assert res.status_code == 200
+        assert res.get_json()["data"]["last_read_message_id"] == 0
+
+
+class TestSendMessageService:
+    """权威序（FR-CHT-04）：commit 失败 → 无 Redis 写；Redis 失败 → 消息仍落库。"""
+
+    def test_send_text_persists_and_caches(self, pair, conv_id, fake_redis):
+        alice, bob = pair
+        result = _service_send(alice["id"], conv_id, content="hello")
+        message = result["message"]
+        assert message["content"] == "hello" and message["image"] is None
+        assert result["peer_id"] == bob["id"]
+        row = db.session.get(ChatMessage, message["id"])
+        assert row.receiver_id == bob["id"]
+        conv = db.session.get(Conversation, conv_id)
+        assert conv.last_message_id == message["id"]
+        assert conv.last_message_at is not None
+        recent = fake_redis.lrange(cs.recent_key(conv_id), 0, -1)
+        assert len(recent) == 1
+        entry = json.loads(recent[0])
+        assert entry["message_id"] == message["id"] and entry["read_at"] is None
+        meta = fake_redis.hgetall(cs.meta_key(conv_id))
+        assert meta["unread_b"] == "1" and meta["last_message_id"] == str(message["id"])
+
+    def test_commit_failure_no_redis_write(self, pair, conv_id, fake_redis, monkeypatch):
+        """注入 commit 失败：无 Redis 写入、无消息行（权威序第一道）。
+
+        b4 F2 后 get_or_create 的 unread 读 miss 会在创建时预建 meta
+        （未读 0 回填），故「无写入」改为快照对照：发送路径不得新增任何
+        meta 字段 / recent 条目。
+        """
+        alice, _ = pair
+        from src.model import db as _db
+
+        real_commit = _db.session.commit
+
+        def _boom():
+            raise RuntimeError("模拟 MySQL commit 失败")
+
+        meta_before = dict(fake_redis.hashes.get(cs.meta_key(conv_id)) or {})
+        monkeypatch.setattr(_db.session, "commit", _boom)
+        with pytest.raises(RuntimeError):
+            _service_send(alice["id"], conv_id, content="lost")
+        monkeypatch.setattr(_db.session, "commit", real_commit)
+        _db.session.rollback()
+        assert db.session.query(ChatMessage).count() == 0
+        assert fake_redis.lists.get(cs.recent_key(conv_id)) in (None, [])
+        assert fake_redis.hashes.get(cs.meta_key(conv_id)) == meta_before
+
+    def test_redis_failure_message_still_persisted(self, pair, conv_id, fake_redis):
+        """Redis 故障：消息仍 200 落库、会话冗余列更新（降级仅日志）。"""
+        alice, _ = pair
+        fake_redis.fail = True
+        result = _service_send(alice["id"], conv_id, content="degraded")
+        fake_redis.fail = False
+        row = db.session.get(ChatMessage, result["message"]["id"])
+        assert row is not None and row.content == "degraded"
+        conv = db.session.get(Conversation, conv_id)
+        assert conv.last_message_id == row.id
+
+    @pytest.mark.parametrize(
+        "payload,field",
+        [
+            ({"content": "", "content_type": "text"}, "content"),
+            ({"content": "x" * 2001, "content_type": "text"}, "content"),
+            ({"content": "ok", "content_type": "voice"}, "content_type"),
+            ({"content": "ok", "content_type": "text", "image_id": 5}, "image_id"),
+            ({"content": "ok", "content_type": "image"}, "image_id"),
+            ({"content": "not-null", "content_type": "image", "image_id": 5}, "content"),
+            ({"client_msg_id": "", "content": "ok", "content_type": "text"}, "client_msg_id"),
+            ({"client_msg_id": "x" * 65, "content": "ok", "content_type": "text"},
+             "client_msg_id"),
+        ],
+    )
+    def test_field_validation_9001(self, pair, conv_id, payload, field):
+        alice, _ = pair
+        base = {"client_msg_id": "cmid", "image_id": None}
+        base.update(payload)
+
+        with pytest.raises(ApiError) as ei:
+            cs.send_message(alice["id"], conv_id, base)
+        assert ei.value.error.code == 9001
+        assert field in ei.value.data["fields"]
+
+    def test_not_member_9002(self, pair, outsider, conv_id):
+
+        with pytest.raises(ApiError) as ei:
+            cs.send_message(outsider["id"], conv_id, {
+                "client_msg_id": "c", "content": "x", "content_type": "text", "image_id": None,
+            })
+        assert ei.value.error.code == 9002
+
+    def test_conversation_not_exists_9002(self, pair):
+        alice, _ = pair
+
+        with pytest.raises(ApiError) as ei:
+            cs.send_message(alice["id"], 999999, {
+                "client_msg_id": "c", "content": "x", "content_type": "text", "image_id": None,
+            })
+        assert ei.value.error.code == 9002
+
+    def test_recent_trim_keeps_50(self, pair, conv_id, fake_redis):
+        alice, _ = pair
+        for i in range(55):
+            _service_send(alice["id"], conv_id, content=f"m{i}", client_msg_id=f"c{i}")
+        assert fake_redis.llen(cs.recent_key(conv_id)) == 50
+        newest = json.loads(fake_redis.lrange(cs.recent_key(conv_id), 0, 0)[0])
+        assert newest["content"] == "m54"  # 最新在头

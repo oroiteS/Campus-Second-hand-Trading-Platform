@@ -203,6 +203,12 @@ class Config:
     # 评价窗口（订单完成后 N 天内可评价，超窗 4001）
     REVIEW_WINDOW_DAYS = _env_int("REVIEW_WINDOW_DAYS", 30)
 
+    # ---- b4be 聊天域 ----
+    # 在线键 TTL（秒）：连接 SET EX + 断开 DEL，键过期即离线（FR-CHT-06）
+    CHAT_ONLINE_TTL_SECONDS = _env_int("CHAT_ONLINE_TTL_SECONDS", 60)
+    # 在线键续期间隔（秒）：连接级后台任务周期 EXPIRE（< TTL，联调演练可调）
+    CHAT_ONLINE_RENEW_INTERVAL_SECONDS = _env_int("CHAT_ONLINE_RENEW_INTERVAL_SECONDS", 45)
+
     # ---- 上传 ----
     UPLOAD_DIR = str(_UPLOAD_PATH if _UPLOAD_PATH.is_absolute() else BASE_DIR / _UPLOAD_PATH)
     MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 5)

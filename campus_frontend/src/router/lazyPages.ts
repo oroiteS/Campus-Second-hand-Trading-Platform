@@ -59,6 +59,14 @@ export const OrderReviewPage = lazy(() =>
 export const UserProfilePage = lazy(() =>
   import('../pages/user/UserProfilePage').then((m) => ({ default: m.UserProfilePage })),
 )
+export const ConversationListPage = lazy(() =>
+  import('../pages/chat/ConversationListPage').then((m) => ({
+    default: m.ConversationListPage,
+  })),
+)
+export const ChatWindowPage = lazy(() =>
+  import('../pages/chat/ChatWindowPage').then((m) => ({ default: m.ChatWindowPage })),
+)
 export const NotFoundPage = lazy(() =>
   import('../pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })),
 )

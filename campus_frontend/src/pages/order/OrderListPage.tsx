@@ -141,7 +141,7 @@ function OrderList() {
         <Select
           id="order-list-status"
           aria-label="按状态筛选"
-          style={{ minWidth: '10rem' }}
+          className="order-list__status-select"
           placeholder="全部状态"
           allowClear
           options={STATUS_OPTIONS}
