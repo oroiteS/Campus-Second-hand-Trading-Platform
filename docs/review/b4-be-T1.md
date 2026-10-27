@@ -234,3 +234,72 @@ _复审对象：`feat/be/b4-chat` `e1730b96..c09bea15`（恰 3 提交、恰 6 �
 - **G1 建议修复（含本审查 R1 的 S-1/S-2/S-3）全部落地合格**：S-1 源码行为断言经复审方直读 python-socketio 源码独立证实、自清逻辑必要正确；S-2 与既有 daemon 先例同构、stop 语义 join 级验证；S-3 共享构造两处同构、隔离约定未回退、脏数据边界正向对照钉住。
 - **无新阻断、无新建议**；B-1/B-2 成果零回退；回归 719/0 + ruff 零错。
 - **该端维持「零阻断待汇合」**，可进入 G1 用户确认与双端汇合。
+
+---
+
+# R4 复审（int4 联调分诊修复 F1/F2/F3 后端聚焦复审，2026-10-27）
+
+_复审对象：`integration/b4-chat` `5875a2fa..a51fbdc0` 的后端部分（恰 3 源文件 + 5 测试文件 +500/−10，工作区干净）· 复审 agent：R1 阻断判定者同源实例 · 复审场地：`.worktree/int4`（内容与被审提交逐字一致）· 修复提交：`a2c75106`（F1）+ `7bae15e5`（F2）+ `a2dee088`（F3）· F4（前端代理）由另一同源实例复审，不在本节范围_
+
+## 一、范围核验
+
+`git diff 5875a2fa..a51fbdc0 --stat -- campus_backend/`：恰 8 文件（redis_client.py / chat_ws.py / conversation_service.py + conftest.py / test_chat_messages.py / test_chat_ws.py / test_conversation_service.py / test_redis_client.py 新建），+500/−10 ✅；工作区干净。
+
+## 二、F1 复核：会话创建/复用出口补挂双方在线连接 → 落地合格（✅）
+
+按派单六项重点逐条：
+
+1. **补挂时序**：`_attach_room_to_online(conversation.id, (user.id, peer.id))` 位于 `get_or_create` 统一出口（conversation_service.py:246）——创建路径 commit 成功 / uk 撞库复用确定**之后**、return 之前；补挂失败仅日志不回滚不阻断主流程（:76-83）✅。竞态窗口分析：join_room 幂等（房间成员集合）× 对端 connect 每次重查 `conversation_ids_of`（已 commit 的会话必入快照）→ 两侧任意交错均收敛（对端先连先 join + 补挂重复 join = no-op；对端后连自动 join 含新会话）；仅存的毫秒级理论盲区（connect 快照查询在 commit 前 ∧ attach 拷贝在 sid 登记前）由客户端进聊天窗的 `conversation:join` 幂等补挂兜底 ✅。
+2. **复用路径幂等**：统一出口复用同样触发；join 集合语义 + ctx 清单 `if conversation_id not in` 防重 append；测试双证（重复创建各消息恰一次、注入停用后复用调用收口）✅。
+3. **回调注册分层**：services 层定义注册点（`register_room_attacher` / 模块级 `_room_attacher=None` 缺省 no-op，conversation_service.py:50-66），routes/chat_ws.py:184 接线注册——routes→services 正向依赖，services 零 routes import（grep 空），依赖倒置合规 ✅；多次 create_app 重复注册为引用覆盖，无累计 ✅。
+4. **`_SID_CTX` 遍历并发安全**：`list(_SID_CTX.items())` 拷贝遍历（chat_ws.py:169 注释明示防御性），遍历中只改 ctx 内 list（GIL 下 append 原子），不改 dict 本身 ✅。
+5. **presence 语义不回退**（R1 B11 口径）：补挂同步登记 ctx 房间清单（与 conversation:join 同款）→ disconnect 的 presence:false 覆盖新会话（测试在场）；**F1 全程零新增 presence:update emit**——"emit 点恰 connect/disconnect 两处"定稿口径保持 ✅。
+6. **emit 纪律未变**：F1 纯房间成员管理零新增业务 emit；F2/F3 只动缓存层；`send_message` 权威序（commit→cache→先 new 后 ack）结构零触碰 ✅。
+
+## 三、F2 复核：meta 写失败自愈 → 落地合格（✅）
+
+1. **事务边界与失败次序**：写失败（`_cache_message` / `_clear_unread_cache` 的 except）→ 原 warning 日志 → `_invalidate_meta`（DEL 作废）；DEL 自身失败仅内层日志（等待 TTL 过期兜底）——次序清晰、半写不残留 ✅（测试实证 DEL 后 meta 为空、恢复读回源重建）。
+2. **TTL 与 miss 回填相互作用**：`HSET` 单字段不覆盖其他字段（无互踩）；成功写顺续期（活跃键不过期）+ 键过期后读 miss 重建 + 重建再续期——无"回填即过期"抖动环；hincrby 与回填的理论交错偏差上界 = TTL 1h（修复 docstring 诚实声明；较修复前联调实测的"永久偏差 30 vs 31"为质变改善）✅。读 miss 判据（`cache_ok`）与"读取故障只回源不回填"分支（零写放大）由测试快照对照钉住 ✅。
+3. **b3 评价缓存互不串扰**：DEL/重建仅触 `chat:conv:{id}:meta`（聊天库 `CHAT_DB_OFFSET=0` → int4 db12）；评价 stats 在 `REVIEW_DB_OFFSET=1`（db13）且键名 `review:*`——库与键名双隔离；b3 stats 键无 TTL 的既有语义不受影响 ✅。
+4. **桩一致性**：FakeRedis 增量 `self.ttls` 记录 expire 调用与参数（+3 行，TTL 断言用）；expire 返回值仍仅查 string 键空间——经 grep 核实生产代码三处 `client.expire(...)` 均**不消费返回值**（presence renew 与 b1 限流同），桩返回值偏差无影响 ✅。
+5. 既有测试适配（test_commit_failure_no_redis_write 改快照对照）：F2 后 get_or_create 出口的 unread 读 miss 会预建 meta（未读 0 回填），原"meta 为空"断言不再成立——改为发送前后快照对照（仍验证发送路径零新增写），适配理由成立非削弱 ✅。
+
+## 四、F3 复核：显式 NoBackoff 快速失败 → 落地合格（✅）
+
+1. **机制独立证实**（复审方直读 .venv redis 8.1.0 源码）：`client.py:285-290` 默认 `Retry(ExponentialWithJitterBackoff, DEFAULT_RETRY_COUNT)`（修复注释"默认指数退避、refused 单命令实测 3.7–4.5s"与源码一致）；`connection.py:900-905` 显式传入的 retry 被 deepcopy 采用；`Retry(NoBackoff(), 0)` 的 retries=0 → 任何错误零重试立即抛 ✅。
+2. **b1–b3 降级语义零变化**：retry 仅参与失败路径（成功命令不进 retry 分支，正常路径零变化）；调用方捕获的异常类型不变（ConnectionError 族），黑名单 fail-open / 限流放行 / 评价商品缓存降级口径全部不变——只是失败得更快 ✅。
+3. **最坏耗时上界**：本机 refused 亚毫秒（计时测试 <1s 宽松阈值区分两档）；网络黑洞由 `socket_connect_timeout=1.0` 上界 → 单命令 ≤ ~1s；多命令线性累计的残留成本已在"不加短熔"裁量声明中量化（docstring：每次调用一次立即被拒的 TCP 尝试；熔断的模块级状态与测试隔离复杂度相对收益不成比例）——取舍有声明有依据，与看板既有 b3 遗留 #9/#10（Redis 重试收敛备案 b6）口径相容 ✅。
+4. **桩一致性**：全部既有用例走 fake 桩不受 retry 影响；test_redis_client 经顶层 from-import 绑定原函数绕过桩（模块属性替换不影响既有绑定，docstring 说明正当）+ `_isolated_client_cache` 快照还原连接缓存 + `bind(0)` 即关即用取未监听端口 ✅。
+
+## 五、新增 13 用例质量（A4 标准）
+
+| 组 | 用例 | 关键断言 | 有效性 |
+| --- | --- | --- | --- |
+| F1（6） | 联调 1:1 复现 | 首条 new 七字段全等 + ack 只达发送者（**首 drain 列表**，B-1 教训延续） | ✅ |
+| | 复用幂等 | 各消息恰一次无重复推送 | ✅ |
+| | 离线对端重连 | 首条仅落库 → 重连自动 join 第二条实时达 | ✅ |
+| | 注入停用收口 | attacher=None 首条无人收（含发送者）→ 恢复后复用补挂收口 | ✅ 高质量 |
+| | presence 覆盖 | ctx 清单登记 + disconnect presence:false 照达 | ✅ |
+| | 直测函数 | 无连接/空 ids 返回 0 no-op | ✅ |
+| F2（4） | 30→31 自愈 | 落库 31 → meta 已 DEL → 读 31 → 重建 "31" 全链 | ✅ |
+| | 已读清零自愈 | DEL → 读 0 → 重建 "0" | ✅ |
+| | 读故障零回填 | meta_before 快照对照（无新增字段） | ✅ |
+| | TTL 续期 | 成功写与重建路径 ttls 记录断言 | ✅ |
+| F3（3） | 策略对象 | 四库客户端 retries==0 + NoBackoff（私有属性直读有注释） | ✅ |
+| | 常量对照 | 模块常量即构造参数 | ✅ |
+| | 计时断言 | refused 单命令 <1.0s 快速返回 | ✅ |
+
+## 六、回归复跑记录
+
+| 验证 | 命令 | 结果 |
+| --- | --- | --- |
+| ruff | `UV_CACHE_DIR=/tmp/uvcache-int4R4 uv run ruff check .` | All checks passed! |
+| pytest 全量 | `TMPDIR=/tmp UV_CACHE_DIR=/tmp/uvcache-int4R4 uv run pytest -q --basetemp=/tmp/wcbeR4` | **732 passed in 185.66s，0 skipped**（= 719 + 13 新增，与修复方自报一致） |
+| 范围核验 | `git diff 5875a2fa..a51fbdc0 --stat -- campus_backend/` | 恰 8 文件 +500/−10 |
+
+## 七、R4 总结论
+
+- **联调分诊修复后端部分（F1/F2/F3）全部落地合格**：F1 六项重点逐条核验通过（时序/幂等/分层/并发/presence 不回退/emit 纪律未变）；F2 自愈闭环（DEL→miss→回填）事务边界清晰、库与键名双隔离、桩忠实度无缺口；F3 机制经 redis-py 8.1.0 源码独立证实、b1–b3 降级语义零变化。
+- **无新阻断、无新建议**：F1 的 O(n) 遍历与 F3 的多命令线性累计残留成本均为已声明的裁量取舍（docstring 在案），与看板既有备案口径相容，不满足立项条件。
+- **新增 13 用例断言全部有效**，异常路径覆盖到位；回归 732/0 + ruff 零错。
+- **后端部分合格，该端维持零阻断**，待 F4（前端）复审结论汇合后进入批次审查（B 级）。
