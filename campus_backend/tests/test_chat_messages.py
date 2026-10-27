@@ -420,7 +420,12 @@ class TestSendMessageService:
         assert meta["unread_b"] == "1" and meta["last_message_id"] == str(message["id"])
 
     def test_commit_failure_no_redis_write(self, pair, conv_id, fake_redis, monkeypatch):
-        """注入 commit 失败：无 Redis 写入、无消息行（权威序第一道）。"""
+        """注入 commit 失败：无 Redis 写入、无消息行（权威序第一道）。
+
+        b4 F2 后 get_or_create 的 unread 读 miss 会在创建时预建 meta
+        （未读 0 回填），故「无写入」改为快照对照：发送路径不得新增任何
+        meta 字段 / recent 条目。
+        """
         alice, _ = pair
         from src.model import db as _db
 
@@ -429,6 +434,7 @@ class TestSendMessageService:
         def _boom():
             raise RuntimeError("模拟 MySQL commit 失败")
 
+        meta_before = dict(fake_redis.hashes.get(cs.meta_key(conv_id)) or {})
         monkeypatch.setattr(_db.session, "commit", _boom)
         with pytest.raises(RuntimeError):
             _service_send(alice["id"], conv_id, content="lost")
@@ -436,7 +442,7 @@ class TestSendMessageService:
         _db.session.rollback()
         assert db.session.query(ChatMessage).count() == 0
         assert fake_redis.lists.get(cs.recent_key(conv_id)) in (None, [])
-        assert fake_redis.hashes.get(cs.meta_key(conv_id)) in (None, {})
+        assert fake_redis.hashes.get(cs.meta_key(conv_id)) == meta_before
 
     def test_redis_failure_message_still_persisted(self, pair, conv_id, fake_redis):
         """Redis 故障：消息仍 200 落库、会话冗余列更新（降级仅日志）。"""

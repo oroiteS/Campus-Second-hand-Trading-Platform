@@ -118,6 +118,8 @@ class FakeRedis:
         self.store: dict[str, str] = {}
         self.lists: dict[str, list[str]] = {}
         self.hashes: dict[str, dict[str, str]] = {}
+        # TTL 记录（b4 F2：meta 键自愈 TTL 断言用；键 → 最近一次 EXPIRE 秒数）
+        self.ttls: dict[str, int] = {}
         self.fail = False
 
     def _maybe_fail(self) -> None:
@@ -171,6 +173,7 @@ class FakeRedis:
 
     def expire(self, key: str, seconds: int) -> bool:
         self._maybe_fail()
+        self.ttls[key] = seconds
         return key in self.store
 
     # ---- 哈希操作（b3be 评价统计缓存；b4be 扩单字段与 hincrby）----

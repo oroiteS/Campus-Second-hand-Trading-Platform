@@ -13,7 +13,9 @@
   recent 已读态同步（失败仅日志，MySQL 权威）；``conversation:read`` 的
   emit 由调用方（REST 路由 / WS handler）负责；
 - **unread**：Redis meta 优先（按视角选 unread_a/unread_b 字段），读失败或
-  字段缺失回源 MySQL COUNT（降级不影响正确性，决策点 11）；
+  字段缺失回源 MySQL COUNT（降级不影响正确性，决策点 11）；b4 联调 F2
+  起 meta 写失败即 DEL 作废、读 miss 回填重建 + TTL 兜底（缓存自愈，
+  「缓存降级不影响正确性」从降级窗口扩展到恢复后）；
 - 防探测：非双方 / 不存在 / 跨校对端一律 404/9002；管理员 9003
   （无聊天能力，契约 0.5.0）。
 """
@@ -89,6 +91,11 @@ CONTENT_MAX_CHARS = 2000
 CLIENT_MSG_ID_MAX = 64
 # recent LIST 保留条数（LPUSH + LTRIM 0 49，需求键表字面）
 RECENT_MAX_ITEMS = 50
+# meta 键 TTL（b4 联调 F2 裁量强化）：正常流每次写顺续期、不感知；仅当
+# 键长期无写、或降级窗口内 DEL 作废也失败（Redis 整体不可用）时过期兜底
+# ——过期后 unread 读 miss → 回源 COUNT 重建，把缓存偏差的存在时长上界
+# 压到 TTL 量级（自愈不依赖「DEL 恰好成功」单一前提）。
+CHAT_META_TTL_SECONDS = 3600
 
 # 列表预载（peer 两侧头像 + last_message；peer 序列化走 User.to_summary_dict）
 SUMMARY_LOADS = (
@@ -148,17 +155,28 @@ def unread_count(conversation: Conversation, viewer_id: int) -> int:
 
     Redis meta HASH 优先；读失败 / 键或字段缺失回源 MySQL COUNT（权威，
     降级不影响正确性）。值域防御负数（缓存脏值不透出）。
+
+    b4 联调 F2：缓存读取本身可用、但键/字段缺失（miss，含写失败自愈
+    DEL 作废后的首次读）时，回源 COUNT 后**回填重建** meta 未读字段——
+    与写失败即 DEL（_invalidate_meta）在读取路径闭环。回填只重建未读
+    单字段：meta 的 last_message_* 无读侧消费者（列表 / 历史全部回源
+    MySQL），重建单字段即恢复读口径一致。读取本身故障（Redis 仍不可用）
+    时只回源不回填（写必失败，避免无谓写放大）。
     """
+    field = _unread_field(conversation, viewer_id)
+    key = meta_key(conversation.id)
+    cache_ok = True
+    raw = None
     try:
-        meta = _chat_redis().hgetall(meta_key(conversation.id))
-        raw = meta.get(_unread_field(conversation, viewer_id))
-        if raw is not None:
-            return max(int(raw), 0)
+        raw = _chat_redis().hgetall(key).get(field)
     except Exception as exc:  # noqa: BLE001 - 降级回源（决策点 11）
+        cache_ok = False
         current_app.logger.warning(
             "未读数缓存读取失败（回源 MySQL）conversation_id=%s: %s", conversation.id, exc
         )
-    count = (
+    if raw is not None:
+        return max(int(raw), 0)
+    count = int(
         db.session.query(func.count(ChatMessage.id))
         .filter(
             ChatMessage.conversation_id == conversation.id,
@@ -166,8 +184,45 @@ def unread_count(conversation: Conversation, viewer_id: int) -> int:
             ChatMessage.read_at.is_(None),
         )
         .scalar()
+        or 0
     )
-    return int(count or 0)
+    if cache_ok:
+        _rebuild_unread_meta(key, field, count)
+    return count
+
+
+def _rebuild_unread_meta(key: str, field: str, count: int) -> None:
+    """meta 未读字段回填重建（F2 自愈读侧）：HSET + TTL 续期，失败仅日志。
+
+    重建失败不影响本次读数正确性（COUNT 已是权威值）；下次 miss 再触发，
+    天然重试。
+    """
+    try:
+        client = _chat_redis()
+        client.hset(key, key=field, value=count)
+        client.expire(key, CHAT_META_TTL_SECONDS)
+    except Exception as exc:  # noqa: BLE001 - 不影响本次读数（已回源）
+        logger.warning("meta 未读重建失败（下次 miss 重试）key=%s: %s", key, exc)
+
+
+def _invalidate_meta(conversation_id: int) -> None:
+    """meta 键 DEL 作废（b4 联调 F2 自愈写侧）：写失败不残留半写缓存。
+
+    降级窗口内 meta 半写（如 hincrby 漏记一条未读增量）会在恢复后随
+    「缓存优先」被永久读出错误值（联调实测 30 vs 权威 31），且键无 TTL
+    无自愈路径。与其带病服务，写失败即 DEL 作废：下次 unread 读取
+    miss → 回源 MySQL COUNT → 回填重建（unread_count 重建路径）。DEL
+    自身失败（Redis 整体不可用）仅日志——该残留场景由 meta TTL 过期
+    兜底（CHAT_META_TTL_SECONDS）。
+    """
+    try:
+        _chat_redis().delete(meta_key(conversation_id))
+    except Exception as exc:  # noqa: BLE001 - 作废失败仅日志（TTL 兜底）
+        logger.warning(
+            "meta 作废失败（等待 TTL 过期兜底）conversation_id=%s: %s",
+            conversation_id,
+            exc,
+        )
 
 
 # ---- 成员校验（REST / WS 共用）----
@@ -519,12 +574,15 @@ def _clear_unread_cache(
             for item in parsed:
                 client.rpush(key_recent, json.dumps(item, ensure_ascii=False))
         client.hset(key_meta, key=_unread_field(conversation, viewer_id), value=0)
+        client.expire(key_meta, CHAT_META_TTL_SECONDS)  # F2：成功写顺续期（见常量注）
     except Exception as exc:  # noqa: BLE001 - 缓存降级（MySQL 已权威置值）
         current_app.logger.warning(
             "已读缓存清零失败（仅日志，MySQL 权威）conversation_id=%s: %s",
             conversation.id,
             exc,
         )
+        # F2 写失败自愈：作废半写 meta，恢复后经 unread 读 miss 回源重建
+        _invalidate_meta(conversation.id)
 
 
 # ---- 发送（WS 专用，FR-CHT-04 权威序）----
@@ -635,7 +693,11 @@ def _cache_message(
         client.hincrby(key_meta, unread_field, 1)
         client.hset(key_meta, key="last_message_id", value=message.id)
         client.hset(key_meta, key="last_message_at", value=iso8(message.created_at))
+        client.expire(key_meta, CHAT_META_TTL_SECONDS)  # F2：成功写顺续期（见常量注）
     except Exception as exc:  # noqa: BLE001 - 缓存降级（消息已持久化，决策点 11）
         current_app.logger.warning(
             "消息缓存写入失败（仅日志，MySQL 权威）message_id=%s: %s", message.id, exc
         )
+        # F2 写失败自愈：作废半写 meta（如 hincrby 漏记的未读增量），
+        # 恢复后经 unread 读 miss → 回源 COUNT → 回填重建
+        _invalidate_meta(conversation.id)
