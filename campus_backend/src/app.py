@@ -14,6 +14,7 @@ from werkzeug.exceptions import HTTPException, MethodNotAllowed
 from src.common import responses
 from src.common.auth import inject_scope, register_jwt_hooks
 from src.common.errors import ApiError, ErrorCode, map_http_status
+from src.common.socketio import socketio
 from src.config import get_config_class
 from src.model import db
 from src.router import register_routes
@@ -30,6 +31,9 @@ def create_app(config_object: object = None) -> Flask:
     db.init_app(app)
     Migrate().init_app(app, db, version_table=f"{app.config['DB_TABLE_PREFIX']}alembic_version")
     CORS(app, resources={r"/api/*": {"origins": "*"}})
+    # b4be：Socket.IO 初始化（CORS 之后；实例在 common/socketio.py 唯一创建）。
+    # TESTING 也初始化——socketio.test_client 依赖 init_app（决策点 9）。
+    socketio.init_app(app)
     _configure_jwt(JWTManager(app))
     # 每请求进入即注入同校作用域上下文（g.school_id / g.scope_all）
     app.before_request(inject_scope)

@@ -102,6 +102,16 @@ class FakeRedis:
       （值一律存字符串，与真实 redis-py ``decode_responses=True`` 同构）；
     - ``keys(pattern)``：评价列表分页 ``review:user:{id}:page:*`` 失效用
       （fnmatch 语义，仅扫描 string 键空间）。
+
+    b4be 纯增量五件（任务卡 §前置 5，全部先 ``self._maybe_fail()``）：
+    - ``lpush(key, value)``：聊天 recent LIST 左插（新元素在头）；
+    - ``ltrim(key, start, end)`` / ``lrange(key, start, end)``：闭区间
+      截取，负索引自尾数（redis-py 语义同构）；
+    - ``hincrby(key, field, amount)``：HASH 字段整型自增，返回新值 int
+      （存储仍字符串，与 decode_responses=True 一致）；
+    - ``hset`` 双签名：既有 mapping 形式之外扩展单字段形式
+      ``hset(key, key=field, value=...)``（redis-py 真实双签名，第二参数
+      名恰为 key；返回新增字段数）。
     """
 
     def __init__(self) -> None:
@@ -132,10 +142,20 @@ class FakeRedis:
         self.store[key] = str(value)
 
     def delete(self, *keys: str) -> int:
+        """DEL 任意类型键（string/list/hash 三键空间，与 redis-py 同构）。
+
+        b4be 修正：既有实现只清 store——recent LIST 重写（delete + rpush）
+        会因 list 未删而翻倍。返回删除键数（一键跨空间只计一次）。
+        """
         self._maybe_fail()
         removed = 0
         for key in keys:
-            if self.store.pop(key, None) is not None:
+            existed = (
+                self.store.pop(key, None) is not None
+                or self.lists.pop(key, None) is not None
+                or self.hashes.pop(key, None) is not None
+            )
+            if existed:
                 removed += 1
         return removed
 
@@ -153,18 +173,43 @@ class FakeRedis:
         self._maybe_fail()
         return key in self.store
 
-    # ---- 哈希操作（b3be 评价统计缓存）----
+    # ---- 哈希操作（b3be 评价统计缓存；b4be 扩单字段与 hincrby）----
 
-    def hset(self, key: str, mapping: dict | None = None) -> int:
+    def hset(
+        self,
+        name: str,
+        key: str | None = None,
+        value=None,
+        mapping: dict | None = None,
+    ) -> int:
+        """redis-py 双签名：``hset(k, mapping={...})`` / ``hset(k, key=f, value=v)``。
+
+        返回新增字段数（redis-py 语义）；值一律转字符串存储。
+        """
         self._maybe_fail()
-        bucket = self.hashes.setdefault(key, {})
-        for field, value in (mapping or {}).items():
-            bucket[str(field)] = str(value)
-        return len(mapping or {})
+        bucket = self.hashes.setdefault(name, {})
+        added = 0
+        if key is not None:
+            if str(key) not in bucket:
+                added += 1
+            bucket[str(key)] = str(value)
+        for field, val in (mapping or {}).items():
+            if str(field) not in bucket:
+                added += 1
+            bucket[str(field)] = str(val)
+        return added
 
     def hgetall(self, key: str) -> dict:
         self._maybe_fail()
         return dict(self.hashes.get(key, {}))
+
+    def hincrby(self, key: str, field: str, amount: int = 1) -> int:
+        """HASH 字段整型自增（返回自增后的值，int；存储字符串）。"""
+        self._maybe_fail()
+        bucket = self.hashes.setdefault(key, {})
+        current = int(bucket.get(str(field), "0"))
+        bucket[str(field)] = str(current + amount)
+        return current + amount
 
     def keys(self, pattern: str) -> list[str]:
         self._maybe_fail()
@@ -187,6 +232,38 @@ class FakeRedis:
     def llen(self, key: str) -> int:
         self._maybe_fail()
         return len(self.lists.get(key, []))
+
+    # ---- 列表操作（b4be 聊天 recent LIST：LPUSH + LTRIM 0 49 + LRANGE）----
+
+    @staticmethod
+    def _list_window(items: list[str], start: int, end: int) -> list[str]:
+        """redis 闭区间窗口：负索引自尾数，越界收敛（与 redis-py 同构）。"""
+        n = len(items)
+        start = start if start >= 0 else max(n + start, 0)
+        end = end if end >= 0 else n + end
+        if start > end or start >= n:
+            return []
+        return items[start : min(end, n - 1) + 1]
+
+    def lpush(self, key: str, value: str) -> int:
+        """左插（新元素在头）；返回列表长度。"""
+        self._maybe_fail()
+        items = self.lists.setdefault(key, [])
+        items.insert(0, str(value))
+        return len(items)
+
+    def ltrim(self, key: str, start: int, end: int) -> bool:
+        """闭区间截留（负索引支持）；空键 / 越界清空，恒返回 True。"""
+        self._maybe_fail()
+        items = self.lists.get(key, [])
+        if items:
+            self.lists[key] = self._list_window(items, start, end)
+        return True
+
+    def lrange(self, key: str, start: int, end: int) -> list[str]:
+        """闭区间读取（负索引支持），返回字符串列表。"""
+        self._maybe_fail()
+        return self._list_window(self.lists.get(key, []), start, end)
 
 
 @pytest.fixture(autouse=True)

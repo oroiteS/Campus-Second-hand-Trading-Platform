@@ -1,4 +1,5 @@
-"""数据库实例与 ORM 模型集中定义（b1 用户域五模型 + b2 商品域四模型）。
+"""数据库实例与 ORM 模型集中定义（b1 用户域五模型 + b2 商品域四模型 +
+b3 交易域四模型 + b4 聊天域两模型）。
 
 分层规则：本文件是依赖链最底层，禁止 import 本项目任何其他模块；
 模型方法仅放单行数据行为（序列化 ``to_dict`` / 纯计算 ``display_name_recalc``），
@@ -74,6 +75,19 @@ FK_REVIEWS_ORDER = prefix("fk_reviews_order")
 FK_REVIEWS_PRODUCT = prefix("fk_reviews_product")
 FK_REVIEWS_REVIEWER = prefix("fk_reviews_reviewer")
 FK_REVIEWS_REVIEWEE = prefix("fk_reviews_reviewee")
+
+# ---- b4 聊天域 FK 约束名（模型与迁移建/删两处统一引用，单一来源）----
+# conversations.user_a_id / user_b_id / school_id
+FK_CONVERSATIONS_USER_A = prefix("fk_conversations_user_a")
+FK_CONVERSATIONS_USER_B = prefix("fk_conversations_user_b")
+FK_CONVERSATIONS_SCHOOL = prefix("fk_conversations_school")
+# conversations.last_message_id → chat_messages.id（与 chat_messages.conversation_id
+# 成环；模型 use_alter、迁移手工 create_foreign_key / drop_constraint，b1 教训）
+FK_CONVERSATIONS_LAST_MESSAGE = prefix("fk_conversations_last_message")
+# chat_messages.conversation_id / sender_id / receiver_id
+FK_CHAT_MESSAGES_CONVERSATION = prefix("fk_chat_messages_conversation")
+FK_CHAT_MESSAGES_SENDER = prefix("fk_chat_messages_sender")
+FK_CHAT_MESSAGES_RECEIVER = prefix("fk_chat_messages_receiver")
 
 
 def _cst_now() -> datetime:
@@ -810,4 +824,162 @@ class Review(db.Model):
             "content": self.content,
             "reviewer": self.reviewer.to_summary_dict(),
             "created_at": _iso8(self.created_at),
+        }
+
+# ============================================================
+# b4 聊天域两模型（Conversation / ChatMessage）
+# ============================================================
+
+# 聊天消息类型（契约 ChatContentType，0.1.0 沿用；值域校验在 service）
+CHAT_CONTENT_TYPES = ("text", "image")
+
+
+class Conversation(db.Model):
+    """会话（用户对维度单线，FR-CHT-02）。
+
+    规范化存储 ``user_a_id < user_b_id``，``uk_user_pair`` 唯一约束兜底
+    并发双开（撞库捕获转复用在 conversation_service）；``school_id`` 为
+    冗余隔离列（双方必同校，创建时落）。``last_message_id`` 与
+    ``ChatMessage.conversation_id`` 成环：模型 ``use_alter`` 后置建，
+    迁移内手工 create_foreign_key（b1 教训）。
+    """
+
+    __tablename__ = prefix("conversations")
+    __table_args__ = (
+        db.UniqueConstraint("user_a_id", "user_b_id", name="uk_user_pair"),
+        db.Index("idx_user_a", "user_a_id"),
+        db.Index("idx_user_b", "user_b_id"),
+    )
+
+    id = db.Column(_PK, primary_key=True, autoincrement=True)
+    user_a_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_CONVERSATIONS_USER_A),
+        nullable=False,
+    )
+    user_b_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_CONVERSATIONS_USER_B),
+        nullable=False,
+    )
+    school_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("schools.id"), name=FK_CONVERSATIONS_SCHOOL),
+        nullable=False,
+    )
+    # 最后一条消息（冗余列，send_message 单事务内同步；成环 FK 见类 docstring）
+    last_message_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(
+            prefix("chat_messages.id"),
+            name=FK_CONVERSATIONS_LAST_MESSAGE,
+            use_alter=True,
+        ),
+        nullable=True,
+    )
+    last_message_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+
+    user_a = db.relationship("User", foreign_keys=[user_a_id])
+    user_b = db.relationship("User", foreign_keys=[user_b_id])
+    last_message = db.relationship("ChatMessage", foreign_keys=[last_message_id])
+
+    def to_summary_dict(self, viewer: "User", *, unread_count: int = 0) -> dict:
+        """契约 ConversationSummary 形态（会话列表条目 / 创建复用响应同型）。
+
+        ``peer`` 取会话对端（``user_a if viewer==user_b else user_b``）；
+        ``unread_count`` 是「我」作为接收方的未读数，来源（Redis meta 优先
+        回源 MySQL）在 service 层组装后传入——模型层不读缓存。
+        ``last_message`` 为空会话（尚未发消息）时为 None。
+        """
+        peer = self.user_a if viewer.id == self.user_b_id else self.user_b
+        return {
+            "id": self.id,
+            "peer": peer.to_summary_dict(),
+            "last_message": (
+                self.last_message.to_preview_dict()
+                if self.last_message is not None
+                else None
+            ),
+            "unread_count": unread_count,
+            "created_at": _iso8(self.created_at),
+        }
+
+
+class ChatMessage(db.Model):
+    """聊天消息（MySQL 全量持久化，FR-CHT-04）。
+
+    ``content_type`` 值域 text / image（服务层校验枚举）；DB 沿 ER 图仅
+    ``content`` 一列：文本存原文（1–2000 字符），图片存 ``image_id`` 十进制
+    字符串，序列化时组装 ``ImageRef``（决策点 5，不增冗余列）。``read_at``
+    由 mark_read 单事务批量置值（receiver 维度）。
+    """
+
+    __tablename__ = prefix("chat_messages")
+    __table_args__ = (db.Index("idx_conversation_created", "conversation_id", "created_at"),)
+
+    id = db.Column(_PK, primary_key=True, autoincrement=True)
+    conversation_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("conversations.id"), name=FK_CHAT_MESSAGES_CONVERSATION),
+        nullable=False,
+    )
+    sender_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_CHAT_MESSAGES_SENDER),
+        nullable=False,
+    )
+    receiver_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_CHAT_MESSAGES_RECEIVER),
+        nullable=False,
+    )
+    # text / image（枚举校验在 conversation_service）
+    content_type = db.Column(db.String(16), nullable=False)
+    # text 存原文；image 存 image_id 十进制字符串（序列化组装 ImageRef）
+    content = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+    # 对方已读时间（receiver 上报 mark_read 时置；未读为 NULL）
+    read_at = db.Column(db.DateTime(timezone=True), nullable=True)
+
+    conversation = db.relationship("Conversation", foreign_keys=[conversation_id])
+    sender = db.relationship("User", foreign_keys=[sender_id])
+
+    def _image_ref(self, image_ref: object) -> dict | None:
+        """解析图片引用：``"auto"`` 按内嵌 image_id 查 images 表；否则透传。"""
+        if self.content_type != "image":
+            return None
+        if image_ref != "auto":
+            return image_ref  # type: ignore[return-value]
+        image = db.session.get(Image, int(self.content or "0"))
+        return image.ref_dict() if image is not None else None
+
+    def _preview_fields(self, image_ref: object = "auto") -> dict:
+        """message:new / ChatMessagePreview 共通字段（content/image 双字段口径）。"""
+        return {
+            "sender_id": self.sender_id,
+            "content_type": self.content_type,
+            "content": self.content if self.content_type == "text" else None,
+            "image": self._image_ref(image_ref),
+            "created_at": _iso8(self.created_at),
+        }
+
+    def to_preview_dict(self, *, image_ref: object = "auto") -> dict:
+        """契约 ChatMessagePreview 形态（会话列表 last_message / WS message:new）。
+
+        ``image_ref`` 缺省 ``"auto"`` 按行内 image_id 查 images 组装；
+        批量序列化场景可显式传入预载结果（dict / None）防 N+1。
+        """
+        return {"message_id": self.id, **self._preview_fields(image_ref)}
+
+    def to_dict(self, *, image_ref: object = "auto") -> dict:
+        """契约 ChatMessage 形态（历史消息条目；与 message:new 逐字段对齐）。
+
+        ``image_ref`` 语义同 ``to_preview_dict``。
+        """
+        return {
+            "id": self.id,
+            "conversation_id": self.conversation_id,
+            **self._preview_fields(image_ref),
+            "read_at": _iso8(self.read_at),
         }
