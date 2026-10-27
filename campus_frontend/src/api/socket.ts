@@ -107,9 +107,22 @@ export type WsClientPayloads = {
   [WS_EVENTS.READ]: WsReadInput
 }
 
-// ---- 真实连接（单例） ----
+// ---- 真实连接（单例）+ 订阅注册表 ----
 
 let socket: Socket | null = null
+
+/** 统一 handler 存储：具体载荷类型的 handler 经逆变安全存取 */
+type RealEventHandler = (payload: never) => void
+
+/**
+ * S→C 订阅注册表（审查建议项 S-4）：connectSocket 幂等重建（先 disconnect 再建）会经
+ * removeAllListeners 丢弃旧 socket 实例上的全部监听。组件侧订阅以本表桥接——
+ * 重建连接后自动重挂全部活跃订阅；断连期间（socket 为 null）新订阅同样登记，重连后生效。
+ * 组件侧 onSocketEvent 返回的解绑函数语义不变（登记与实例绑定对称移除，可重复调用）。
+ * 事件名为 WS_EVENTS 固定 5 个 S→C 事件，空集合保留不回收（内存可忽略）；
+ * mock 路径 handlers Map（api/mock/socket.ts）天然跨连接保留，语义同构，不经本表。
+ */
+const realHandlers = new Map<string, Set<RealEventHandler>>()
 
 /** connect_error 载荷（服务端拒连时携带契约业务码，websocket-事件.md 连接规范） */
 interface ConnectErrorPayload {
@@ -132,6 +145,12 @@ function connectRealSocket(token: string): void {
     reconnectionDelay: 1000,
     reconnectionDelayMax: 10_000,
   })
+  // 幂等重建后按注册表重挂全部活跃订阅（不会双份：teardownRealSocket 已清空实例监听）
+  for (const [event, set] of realHandlers) {
+    for (const handler of set) {
+      socket.on(event, handler as (...args: unknown[]) => void)
+    }
+  }
   socket.on('connect_error', (err: Error & { data?: ConnectErrorPayload }) => {
     const code = err.data?.code
     if (code === 1001 || code === 1002 || code === 1003) {
@@ -145,7 +164,10 @@ function connectRealSocket(token: string): void {
 
 // ---- 对外 API（mock / real 透明切换） ----
 
-/** 建立连接（幂等：已连接先 disconnect 再重建，避免多重连接导致消息重复推送） */
+/**
+ * 建立连接（幂等：已连接先 disconnect 再重建，避免多重连接导致消息重复推送）。
+ * 重建会丢弃旧实例监听，活跃订阅经 realHandlers 注册表在新连接上自动重挂（S-4）。
+ */
 export function connectSocket(token: string): void {
   if (USE_MOCK) {
     connectMockSocket(token)
@@ -171,14 +193,25 @@ export function onSocketEvent<E extends keyof WsServerPayloads>(
   if (USE_MOCK) {
     return onMockSocketEvent(event, handler)
   }
-  if (!socket) {
-    return () => {}
+  // 先登记注册表：断连期间（socket 为 null）订阅同样生效语义——重连后自动重挂；
+  // 幂等重建后由 connectRealSocket 按表恢复，不再依赖订阅动作当时的连接态
+  const stored = handler as RealEventHandler
+  let set = realHandlers.get(event)
+  if (!set) {
+    set = new Set()
+    realHandlers.set(event, set)
   }
-  // socket.io 类型对自定义事件的监听器为 (...args: any[])；此处事件与载荷已由
-  // WsServerPayloads 映射约束，cast 仅过库类型边界
-  socket.on(event as string, handler as (...args: unknown[]) => void)
+  set.add(stored)
+  if (socket) {
+    // socket.io 类型对自定义事件的监听器为 (...args: any[])；此处事件与载荷已由
+    // WsServerPayloads 映射约束，cast 仅过库类型边界
+    socket.on(event as string, stored as (...args: unknown[]) => void)
+  }
   return () => {
-    socket?.off(event as string, handler as (...args: unknown[]) => void)
+    // 空集合保留不回收（见 realHandlers 注释），set 引用恒为注册表活集合；
+    // 重复调用幂等（Set.delete 与 emitter.off 均为 no-op）
+    set.delete(stored)
+    socket?.off(event as string, stored as (...args: unknown[]) => void)
   }
 }
 
