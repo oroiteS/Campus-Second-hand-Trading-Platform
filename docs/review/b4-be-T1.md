@@ -124,3 +124,48 @@ _审查对象：feat/be/b4-chat @ a6e7c1b7（基点 168aaa09，8 提交）· 审
 - 契约一致性（A2 REST+WS）、隔离与安全（A3）、权威序（B2）、握手链（B3）、已读同步（B6）、presence 口径（B11）等核心面**零阻断**：代码-契约-测试-探活四重对齐。
 - 开发上报 D0/D1 全部独立复核通过（D1 ⑤ 建议级、余认可）。
 - **需要修复轮**：请开发 agent 按第二节最小修复方向处理 B-1/B-2（S-1/S-2/S-3 可顺手），修复后仅需聚焦复审两处改动 + 全量回归。
+
+---
+
+# R2 复审（修复轮聚焦复审，2026-10-27）
+
+_复审对象：`feat/be/b4-chat` `fe1c6501..c8e3ef33`（恰 2 提交、恰 3 文件 +26/−18，工作区干净）· 复审 agent：R1 阻断判定者同源实例 · 修复提交：`19c56378`（B-2）+ `c8e3ef33`（B-1）_
+
+## 一、范围与基线核验
+
+- `git diff fe1c6501..HEAD --stat`：恰 3 文件（src/routes/chat_ws.py −15/+2、src/services/conversation_service.py +10、tests/test_chat_ws.py +14/−5），合计 +26/−18 ✅；工作区干净（复审全程零残留，变异抽查后 `git status` 复核为空）。
+- `fe1c6501` 为 R1 报告入库提交（a6e7c1b7 之后），修复不夹带其他改动。
+
+## 二、B-1 复核：路由负向断言恒真 → 已消除（✅）
+
+- **diff 复核**（tests/test_chat_ws.py:306-348）：`sender_events`/`peer_events` 各自保存**首次 drain 的完整事件列表**（:318-319），全部断言改为基于该列表过滤——二次 drain 恒空断言已废弃；原反向注释（"发送者不重复收 new"）已修正为房间模型语义明示（docstring :307-308 + :326-328 注释"发送者自动 join 在房内：会收到自己的 message:new，恰 1 条"）。
+- **正向覆盖无削弱**：ack 四断言（len/client_msg_id/conversation_id/message_id+created_at，:321-325）、发送者收自己 new 恰 1 条（:328）、对端 new **七字段全等断言**（:330-339）、DB 落库与 recent 长度断言（:341-342）全部在场。
+- **独立变异抽查**（复审方自做，非依赖修复方自述；每次注入→跑单用例→`git checkout` 恢复→确认零残留）：
+  - 基线：未变异 `test_text_message_routes_new_and_ack` 绿（1 passed）。
+  - **变异 A**（chat_ws.py:253 `message:ack` 目标 `to=request.sid` → `to=_room(cid)`，即 ack 广播进房间）：测试翻红于 tests/test_chat_ws.py:343 `assert _of(peer_events, "message:ack") == []`（1 failed）——恰为 B-1 核心负向断言，"对端不收 ack"恢复区分力。
+  - **变异 B**（chat_ws.py:243 `message:new` 目标 `to=_room(cid)` → `to=request.sid`，即 new 只发发送者、不达对端）：测试翻红于 tests/test_chat_ws.py:333 `assert len(new) == 1`（`where 0 = len([])`，1 failed）——对端送达正向断言同样有效。
+  - 恢复后基线复跑绿（1 passed）；`git status` 空。
+- **结论**：R1 指出的两处恒真断言均已改为有效断言，且经双向注入实证具备区分力。B-1 **清零**。
+
+## 三、B-2 复核：事件层写业务 SQL → 已消除（✅）
+
+- **diff 复核**：`_conversation_ids_of` 自 chat_ws.py 整体删除（含调用点改 `conversation_service.conversation_ids_of(user.id)`，chat_ws.py:154）；新函数落 conversation_service.py:254-262，查询体与原函数**逐行等价**（`db.session.query(Conversation.id).filter(or_(user_a_id==uid, user_b_id==uid)).all()` + 列表推导），school 口径不变（S-3 零触碰、维持开放）。
+- **豁免点原状**：chat_ws.py 剩余 `db.session` 恰 2 处——:92 `_handshake_user`、:110 `_user_of_sid`，均为 R1 判定援引 common/auth.py:45 鉴权先例豁免的 `db.session.get(User)` 点查，无新增违例。
+- **import 卫生**：`from sqlalchemy import or_` 与 `Conversation` 已自 chat_ws.py 移除（:28-32），ruff 零报错佐证无残留未用 import；services 无反向 import routes（grep 空，无循环依赖）。
+- **结论**：查询下沉 service、事件层恢复"解析→调 service→组装推送"分层。B-2 **清零**。
+- 备注（不立项）：新函数 docstring"口径同 list_conversations"指会话集合判定的 or_ 条件同口径；school 起点差异（scoped_query vs 裸过滤）仍属 R1 S-3 范畴，本轮未触碰、留 G1。
+
+## 四、回归复跑记录
+
+| 验证 | 命令 | 结果 |
+| --- | --- | --- |
+| ruff | `UV_CACHE_DIR=/tmp/uvcache-b4beR2 uv run ruff check .` | All checks passed! |
+| pytest 全量 | `TMPDIR=/tmp UV_CACHE_DIR=/tmp/uvcache-b4beR2 uv run pytest -q --basetemp=/tmp/wcbeR2` | **712 passed in 179.58s，0 skipped**（与修复方自报 712/172.84s 口径一致） |
+| 范围核验 | `git diff fe1c6501..HEAD --stat` | 恰 3 文件 +26/−18；url_map 未受影响（B-2 为纯函数搬家，无路由变更） |
+
+## 五、R2 总结论
+
+- **R1 两项阻断全部清零**：B-1（独立变异抽查双向实证区分力恢复）、B-2（查询逐行等价下沉 + 豁免点原状 + import 卫生）。
+- **无新阻断、无新建议**：B-1 改写无正向覆盖削弱（七字段全等断言在场）；B-2 下沉无循环依赖；全量回归 712/0 与 ruff 零错。
+- S-1 / S-2 / S-3 维持开放留 G1（本轮零触碰，符合派单边界）。
+- **该端可判「零阻断待汇合」**，建议进入 G1 汇报。
