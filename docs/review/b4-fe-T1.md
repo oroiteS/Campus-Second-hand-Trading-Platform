@@ -228,3 +228,37 @@ _审查对象：integration/b4-chat @ a51fbdc0 内提交 `743d001f`（campus_fro
 ## R4-4 结论
 
 **F4 修复合格：逻辑正确（vite 8 源码级独立核对成立）、影响面受控（仅 /socket.io、产物零引用）、可维护性充分（注释完整）、未越授权范围。零新增阻断、零新增建议。** b4fe 侧其余部分（R1–R3 已裁定的全部内容）不受影响；运行期噪声消除的最终确认按修复方声明由联调重启 dev server 后复测（复审者静态与构建层已独立验证）。
+
+---
+
+# R5 复审（联调 R2 分诊续补 F7 聚焦复审，同源审查者）
+
+_审查对象：integration/b4-chat @ e4187a5d 内提交 `26017069`（campus_frontend/vite.config.ts 单文件 +40/−9，仅 /socket.io 代理项）· 复审 agent：R1–R4 判定者同源实例 · 日期：2026-10-27 · R1–R4 原文不动，本节为追加_
+
+## R5-1 源码级独立核对（方法同 R4，非采信自述）
+
+- **挂载点确认 ✅** — vite 8.3.4 产物 `node.js:19945-19950`：vite 在 `proxy.on("proxyReqWs", …)` 钩子内对**客户端 socket** 另挂独立 error 监听（`config.logger.error("ws proxy socket error:…")`），与 F4 接管的 proxy `'error'` 事件（:19930）为**两个独立通道**——F4 不覆盖该通道，F7 补此缺口，定位准确。
+- **触发时序逐点确认 ✅（http-proxy ws stream 函数，node.js:19556-19585）** — 关键顺序：`:19559-19561` `socket.on("close", …cleanUp…)` → `:19562` `socket.on("error", cleanUpProxySockets)`（**http-proxy 功能清理监听**）→ `:19585` `server.emit("proxyReqWs", …)`。emit 后监听按注册顺序同步触发：本方钩子（configure 时注册、先）快照 `socket.listeners('error')` → vite 钩子（proxyMiddleware 注册、后）挂日志监听；`setImmediate` 回调运行时全部监听就位，仅摘「快照之后新增」= vite 日志监听，`cleanUpProxySockets` 按身份保留。修复方声称的时序链**逐行核实成立**。
+- **「快照 + 仅摘新增」与 F4 `removeAllListeners` 手法差异的必要性：成立 ✅** — proxy emitter 的 error 通道上仅 vite 一个日志监听（F4 全摘安全）；客户端 socket 上除 vite 日志监听外还有 http-proxy 功能清理监听（及可能的 node 内部监听），全摘会破坏清理路径——快照按身份摘除是必要且保守正确的（快照时刻之前的一切监听一律保留，只可能多保留、不可能误摘功能监听；vite 监听与本方监听同一次 emit 同步块内注册完毕，setImmediate 必在其后，无漏摘窗口）。
+- **「error 后必跟 close、清理另有 close 兜底」论证确认 ✅** — `cleanUpProxySockets` 同时挂于 close（:19559）与 error（:19562）双事件，Node 流语义 error 后必触发 close——即便极端情况下 error 侧监听异常，close 侧清理兜底仍在；本修复实际未触碰该监听，双保险完备。
+
+## R5-2 正确性核查
+
+- **非断连错误仍可见 ✅** — 接管版 socket error 监听仅对 ECONNRESET/EPIPE 走 debuglog 静默，其余 `console.error("ws proxy socket error:\n${err.stack}")`——与 vite 原行为同款输出（该通道 vite 原本仅日志、无其他兜底动作，接管版如实复刻，无兜底丢失）。
+- **close 兜底路径不受影响 ✅** — 摘除仅限 error 事件上的 vite 日志监听，`socket.on("close", …)` 清理链原样保留（源码 :19559-19561）。
+- **与 F4 通道无双重静默/遗漏 ✅** — 两通道事件源不同：客户端 socket error 不经 `onOutgoingError` 冒泡到 proxy `'error'`（该冒泡仅 proxyReq/proxySocket outgoing 路径，:19601-19605），socket 通道由 F7 接管、emitter 通道由 F4 接管，互不重叠；vite 对 ws 的日志监听恰两处（:19930 与 :19945），F4+F7 全覆盖无遗漏。`isClientDisconnect` 谓词提取为共享函数，两通道静默口径一致。
+- **每连接隔离 ✅** — 每次 ws 升级一个新 socket，快照/摘除/挂静默各自独立，无跨连接监听累积。
+
+## R5-3 影响面与回归
+
+| 项 | 结果 | 关键数字 |
+| --- | --- | --- |
+| 范围 | ✅ 仅 /socket.io 项 | vite.config.ts 单文件 +40/−9；/api 项与 F4 已接管内容外的配置零改动；工作区干净 |
+| `pnpm build` | ✅ 零错误 | ✓ built in 204ms |
+| `pnpm lint` | ✅ 0/0 | 91 文件 · 116 规则 |
+| `pnpm gen:api` 幂等 | ✅ 零漂移 | types.ts SHA-256 `ecf63ef3…3d45`，与 R1–R4 基线完全一致 |
+| dist 零引用 grep | ✅ 四模式零命中 | takeoverWsProxyErrors / vite-ws-proxy / node:util / proxyReqWs 均 exit 1 |
+
+## R5-4 结论
+
+**F7 修复合格：vite 8 源码级独立核对成立（挂载点、触发时序、功能监听保留论证逐行核实）、两通道接管无交叉无遗漏、影响面受控（单文件、产物零引用）、回归全绿。零新增阻断、零新增建议。** `type ErrorListener` cast 仅过 node 类型边界（listeners() 返回 Function[]），与既有先例同风格，不构成问题；运行期 `ws proxy socket error` 噪声消除由联调复测最终确认（复审者已完成源码与构建层独立验证）。
