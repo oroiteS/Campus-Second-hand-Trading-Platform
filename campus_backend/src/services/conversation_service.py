@@ -209,18 +209,32 @@ def get_or_create(user: User, payload: dict) -> dict:
 # ---- 会话列表（FR-CHT-07）----
 
 
+def _own_conversation_filter(user_id: int, school_id: int) -> list:
+    """「本人同校会话」过滤条件（列表与 WS 自动 join 的唯一共享口径）。
+
+    - ``school_id`` 等值：与 scoped_query 同校起点同口径（S-3 统一；请求
+      路径 ``g.school_id`` 恒等 ``user.school_id``，列表侧为幂等冗余条件，
+      显式写出保证两处构造同构）；
+    - 双侧成员 ``or_``：命中 idx_user_a / idx_user_b。
+    """
+    return [
+        Conversation.school_id == school_id,
+        or_(Conversation.user_a_id == user_id, Conversation.user_b_id == user_id),
+    ]
+
+
 def list_conversations(user: User, page: int, page_size: int) -> dict:
     """我参与的会话分页：``last_message_at DESC, id DESC``，空会话恒排最后。
 
-    查询经 ``scoped_query``（会话冗余 school_id，隔离三件套同口径）；
-    ``(user_a_id=me OR user_b_id=me)`` 命中 idx_user_a / idx_user_b。
-    unread 逐条 meta 优先回源（课程演示量级无压力，答辩按规模边界讲）。
+    查询经 ``scoped_query``（会话冗余 school_id，隔离三件套同口径）叠加
+    共享过滤 ``_own_conversation_filter``；unread 逐条 meta 优先回源
+    （课程演示量级无压力，答辩按规模边界讲）。
     """
     if user.role == "admin":
         raise admin_rejected("查看会话列表")
     query = (
         scoped_query(Conversation)
-        .filter(or_(Conversation.user_a_id == user.id, Conversation.user_b_id == user.id))
+        .filter(*_own_conversation_filter(user.id, user.school_id))
         .order_by(
             Conversation.last_message_at.is_(None),  # ASC：NULL（空会话）恒排最后
             Conversation.last_message_at.desc(),
@@ -251,11 +265,17 @@ def _page(items: list[dict], page: int, page_size: int, total: int) -> dict:
     }
 
 
-def conversation_ids_of(user_id: int) -> list[int]:
-    """该用户全部会话 id（WS connect 自动 join 的一次查询，口径同 list_conversations）。"""
+def conversation_ids_of(user_id: int, school_id: int) -> list[int]:
+    """该用户全部会话 id（WS connect 自动 join 的一次查询）。
+
+    过滤与 ``list_conversations`` 共用 ``_own_conversation_filter``（S-3
+    口径统一：同校 + 双侧成员）。WS connect 无请求上下文（无 ``g.school_id``
+    可注入 scoped_query），``school_id`` 由调用方从已验身 user 显式传入；
+    语义与原裸 ``or_`` 等价（uk_user_pair 双侧同校 + 会话 id 全局唯一）。
+    """
     rows = (
         db.session.query(Conversation.id)
-        .filter(or_(Conversation.user_a_id == user_id, Conversation.user_b_id == user_id))
+        .filter(*_own_conversation_filter(user_id, school_id))
         .all()
     )
     return [row[0] for row in rows]

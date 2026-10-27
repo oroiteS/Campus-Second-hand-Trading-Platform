@@ -322,3 +322,49 @@ class TestListConversations:
             .count()
         )
         assert unread_rows == 0
+
+
+class TestConversationIdsOfConsistency:
+    """审查 S-3：conversation_ids_of 与会话列表查询口径统一（同构写法）。"""
+
+    def test_ids_match_list_scope_for_same_user(
+        self, pair, user_factory, school_fixtures, list_as
+    ):
+        """同用户场景：自动 join 集合与列表查询返回同一会话集合。"""
+        alice, bob = pair
+        carol = user_factory(
+            username="carol9", student_no="2024010198", nickname="卡罗尔九",
+            school_id=school_fixtures.multi.id, auth_status="approved",
+        )
+        first = cs.get_or_create(_user(alice), {"peer_id": bob["id"]})
+        second = cs.get_or_create(_user(alice), {"peer_id": carol["id"]})
+        ids = cs.conversation_ids_of(alice["id"], alice["school_id"])
+        list_ids = [item["id"] for item in list_as(alice)["items"]]
+        assert set(ids) == set(list_ids) == {first["id"], second["id"]}
+
+    def test_school_scope_unified_dirty_row_excluded(
+        self, pair, user_factory, school_fixtures, list_as
+    ):
+        """school 过滤真实生效：脏 school_id 行两查询一致排除。
+
+        经 API 不可达的脏数据（直插绕过创建校验，模拟口径差异最坏情形）：
+        旧裸 ``or_`` 口径会把它混入自动 join 集合，统一后与列表（scoped）
+        口径一致排除——uk 双侧同校不变式下的语义零变化由此钉住。
+        """
+        alice, bob = pair
+        carol = user_factory(
+            username="carol8", student_no="2024010197", nickname="卡罗尔八",
+            school_id=school_fixtures.multi.id, auth_status="approved",
+        )
+        dirty = Conversation(
+            user_a_id=alice["id"], user_b_id=carol["id"],
+            school_id=school_fixtures.single.id,  # 冗余 school 段为他校（脏）
+        )
+        db.session.add(dirty)
+        db.session.commit()
+        ids = cs.conversation_ids_of(alice["id"], alice["school_id"])
+        assert dirty.id not in ids
+        list_ids = {item["id"] for item in list_as(alice)["items"]}
+        assert set(ids) == list_ids
+        # 过滤条件非摆设：换他校 school 口径确能命中该行（正向对照证参数有效）
+        assert cs.conversation_ids_of(alice["id"], school_fixtures.single.id) == [dirty.id]

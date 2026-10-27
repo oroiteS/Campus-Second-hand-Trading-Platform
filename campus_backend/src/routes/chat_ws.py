@@ -153,7 +153,8 @@ def register_socketio_handlers(socketio) -> None:
                 err.message, {"code": err.error.code, "message": err.message}
             ) from None
         try:
-            join_ids = conversation_service.conversation_ids_of(user.id)
+            # 无请求上下文（无 g.school_id），school 口径由已验身 user 显式传入
+            join_ids = conversation_service.conversation_ids_of(user.id, user.school_id)
             for cid in join_ids:
                 join_room(_room(cid))
             _SID_CTX[request.sid] = {"user_id": user.id, "conversation_ids": join_ids}
