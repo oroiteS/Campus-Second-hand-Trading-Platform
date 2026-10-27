@@ -198,3 +198,33 @@ _审查对象：feat/fe/b4-chat-ui `8c5ae100..1c2a24f0`（恰 3 提交：78d75f9
 **G1 建议修复 S-1～S-4 全部落地合格，零新增阻断、零新增建议。** 三项裁量（S-1 范围扩展、S-2 语义注记、S-3 验证降级移交 int4）均判定采纳。回归三件套全绿、契约类型零漂移（与 R1 基线一致）、范围恰 4 文件无越界、走查凭据经复审者以当前 HEAD 独立重打包复跑确认。
 
 **b4fe 端维持「零阻断待汇合」。**（遗留移交 int4 一项：S-3 DOM 稳定性与 S-4 真实 socket.io 行为的真实浏览器复核，联调用例已天然覆盖，无需单独立项）
+
+---
+
+# R4 复审（联调分诊 F4 聚焦复审，同源审查者）
+
+_审查对象：integration/b4-chat @ a51fbdc0 内提交 `743d001f`（campus_frontend/vite.config.ts 单文件 +52/−0，仅 /socket.io 代理项；/api 原样）· 复审 agent：R1–R3 判定者同源实例 · 日期：2026-10-27 · R1–R3 原文不动，本节为追加 · 复审场所：`.worktree/int4`（b4fe worktree 已随并入清理）_
+
+## R4-1 逻辑正确性（vite 8 源码级独立核对）
+
+- **`removeAllListeners('error')` 时序论证：成立 ✅（独立核对，非采信自述）** — int4 `node_modules/vite/dist/node/chunks/node.js:19928-19943`（vite 8.3.4，rolldown 打包产物）源码顺序：`createProxyServer(opts)` → `if (opts.configure) opts.configure(proxy, opts)` → `proxy.on("error", …vite 自带监听…)`。configure 确在 vite 自带 error 监听注册**之前**同步调用——configure 内同步 removeAllListeners 摘不到尚未注册的 vite 监听，`setImmediate` 推迟到下一轮事件循环（proxyMiddleware 同步初始化含 vite 监听注册已全部完成）后摘除再接管，时序正确。dev server 从启动到首个代理请求必然跨越多轮事件循环（HTTP listen 异步），无竞态窗口；摘除与重挂为同一同步块，中间无 IO 事件可插入。
+- **非断连类错误仍可见可诊断：是 ✅** — 接管版 onError 仅对 `code === 'ECONNRESET' || code === 'EPIPE'` 走 debuglog 静默并 return；其余错误按 vite 原版两分支输出：HTTP（`'req' in res`）`http proxy error: ${url}\n${err.stack}` + `!headersSent && !writableEnded` → 502 text/plain end；ws `ws proxy error:\n${err.stack}` + `res.end()`——兜底行为与 vite 默认**逐分支同构**（源码对照）。
+- **502 / socket.end 兜底与 vite 默认一致：是 ✅** — 守卫条件（`!res.headersSent && !res.writableEnded`）与响应写法（`writeHead(502, {'Content-Type':'text/plain'}).end()` / `res.end()`）逐字对齐 vite node.js:19933-19940。
+- **附带确认**：`removeAllListeners('error')` 仅摘 error 事件——vite 另挂的 `proxyReqWs` 内 socket error 监听（`ws proxy socket error:` 输出）不受影响，目标后端 socket 层错误仍按 vite 原样报告；摘除与重挂之间不存在「error 无监听即 EventEmitter 抛出」的窗口（重挂同步完成，此前窗口内 vite 监听在场）。
+- **debuglog 开关实测 ✅** — 复审者以 `node -e` 实测：`debuglog('vite-ws-proxy')` 命名空间合法不抛错、默认静默；`NODE_DEBUG=vite-ws-proxy` 时输出 `VITE-WS-PROXY <pid>: …`。注释「console.debug 实为 console.log 无法静默，故用 debuglog」的选型理由成立。
+- **记录一处微小差异（不构成问题）**：接管后非断连错误的输出通道由 vite 的 `config.logger.error`（红色高亮 + timestamp）变为 `console.error`（无高亮无时间戳），url/stack 内容等价、可诊断性保留——dev-only 噪声治理的合理代价，注释「同款输出」按内容语义成立。
+
+## R4-2 影响面
+
+- **仅 /socket.io 项 ✅** — diff 确认 `configure: takeoverWsProxyErrors` 只挂在 `/socket.io` 代理项，`/api` 项零改动；`HttpProxy` 为 type-only import（`import type`），不引入运行时依赖。
+- **build 产物零引用 ✅（独立 grep）** — dist 分模式精确核验：`takeoverWsProxyErrors` / `vite-ws-proxy` / `node:util` 三模式 grep 全部零命中（exit 1）；`removeAllListeners` 在 dist/assets/index-*.js 的出现系 socket.io-client Emitter 原型与本仓 api/socket.ts teardownRealSocket 的合法运行时代码，与 vite.config 无关。
+- **回归复跑 ✅** — `pnpm build` 零错误（187ms）；`pnpm lint` 0/0（91 文件）；`pnpm gen:api` 幂等（types.ts SHA-256 `ecf63ef3…3d45`，与 R1/R2/R3 基线**完全一致**——int4 契约同一冻结 0.5.0）；工作区干净。
+
+## R4-3 可维护性与授权范围
+
+- **注释充分 ✅** — 覆盖噪声背景（客户端 disconnect 刷 15 次 ECONNRESET/EPIPE、功能零影响）、debuglog 选型理由（console.debug 无法静默）、setImmediate 摘除的原因（vite 注册顺序 + 固定 logger.error 无法按类别抑制）、授权依据（用户裁定、仅限本文件本代理项）、「仅 dev server 不进产物」边界；`econnreset` 专用事件监听（vite 未挂、本无输出）亦有语义注释。后人可据此理解为何摘除 vite 自带监听。
+- **未越出授权范围 ✅** — 提交 743d001f 单文件 +52 行、仅 /socket.io 代理项一个 configure 挂载点；b0fe「/socket.io 代理（ws: true）零改动」约束经用户裁定解除仅限本项，`ws: true`、target、changeOrigin 等原有配置逐字未动。
+
+## R4-4 结论
+
+**F4 修复合格：逻辑正确（vite 8 源码级独立核对成立）、影响面受控（仅 /socket.io、产物零引用）、可维护性充分（注释完整）、未越授权范围。零新增阻断、零新增建议。** b4fe 侧其余部分（R1–R3 已裁定的全部内容）不受影响；运行期噪声消除的最终确认按修复方声明由联调重启 dev server 后复测（复审者静态与构建层已独立验证）。
