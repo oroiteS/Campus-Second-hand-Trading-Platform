@@ -303,3 +303,41 @@ _复审对象：`integration/b4-chat` `5875a2fa..a51fbdc0` 的后端部分（恰
 - **无新阻断、无新建议**：F1 的 O(n) 遍历与 F3 的多命令线性累计残留成本均为已声明的裁量取舍（docstring 在案），与看板既有备案口径相容，不满足立项条件。
 - **新增 13 用例断言全部有效**，异常路径覆盖到位；回归 732/0 + ruff 零错。
 - **后端部分合格，该端维持零阻断**，待 F4（前端）复审结论汇合后进入批次审查（B 级）。
+
+---
+
+# R5 复审（联调 R2 分诊续补 F5 后端聚焦复审，2026-10-27）
+
+_复审对象：`integration/b4-chat` `a51fbdc0..e4187a5d` 的后端部分（`84739f9f`，恰 3 文件：conversation_service.py +62/−14 · conftest.py +11 · test_conversation_service.py +96，工作区干净）· 复审 agent：R1 阻断判定者同源实例 · 复审场地：`.worktree/int4` · F7（前端代理）不在本节范围_
+
+## 一、范围核验
+
+`git diff a51fbdc0..e4187a5d --stat -- campus_backend/`：恰 3 文件 +155/−14 ✅；工作区干净（变异抽查后复核为空）。
+
+## 二、F5 复核：unread 命中侧水位比对防脏键 HIT → 落地合格（✅）
+
+按派单重点逐条：
+
+1. **水位比对正确性**：
+   - ①脏键 HIT 识破：命中条件升级为 `raw is not None and _meta_watermark_consistent(conversation, meta)`（conversation_service.py:183）——R1 时代遗留键（meta 卡旧水位、unread 永久偏差，联调 31 vs 34 形态）被识破视同 miss → 回源 COUNT + 重建。**独立变异抽查**（复审方自做）：去掉命中侧比对后 `test_dirty_watermark_hit_falls_back_and_rebuilds` 恰翻红于回源断言 :514（HIT 返回 3 ≠ 5），恢复后 4 用例全绿、工作区零残留——判别力实证 ✅。
+   - ②一致键零行为变化：水位一致即照读缓存值、零改写（不 touch TTL/不 hset）；测试②以"水印一致 + unread 人为置 7（≠MySQL）"钉住**照读 + meta_before 快照零改写**——如实圈定防御边界（水位是唯一判据；新代码半写已由 F2 DEL 兜底，docstring 声明"本比对不针对新写入"）✅。last_message_at 无读侧消费者不同步系已声明取舍 ✅。
+   - ③两边缘与 F2 语义：双 None（空会话 + meta 无水印）= 一致 HIT；行 None 而 meta 带水印 = 不一致 → miss → COUNT 0 + **hdel 清残留脏水印**（避免半治愈态，测试③断言 healed 无水印残留）；读故障（cache_ok=False）只回源不回填——`raw is None` 短路使 `_meta_watermark_consistent` 不被调用，F2 语义原样保持（测试④快照对照）✅。
+   - ④重建与 HINCRBY 无互踩：重建写 `{field: count, last_message_id: 行权威值}` mapping + TTL——完整一致态，后续 HINCRBY 在正确基数上递增；理论并发交错（重建 COUNT 后、HSET 前，消息推进）会被**下一次水位比对再次识破自愈**——单次偏差即时收敛，水位防御与 TTL 构成双兜底 ✅。
+2. **分层/性能**：比对用 `conversation.last_message_id` 已加载列属性（list_conversations 的 rows / get_or_create 的对象均在 session 中）——**零额外查询** ✅；每命中 +1 次 dict 取值（纳秒级）✅；全部改动收敛在 conversation_service（`_rebuild_unread_meta` 签名变更调用点唯一，grep 核实），services 层无越界 ✅。
+3. **桩忠实度**：FakeRedis 增量 `hdel(key, *fields)` 与 redis-py 同构（返回实际删除字段数、不存在 no-op、`_maybe_fail` 前置）；既有调用点零影响（首次引入 hdel 的消费方即 F5）✅。
+4. **新增 4 用例质量**：`_legacy_advance_row` 直插消息 + 推进行水位（绕开 Redis）忠实模拟"降级窗 MySQL 推进而 meta 卡旧"的 R1 遗留形态；断言链完整有效（读数对齐 + 重建 + 水位归一 + TTL；一致键快照零改写；边缘双验证；读故障不回填）✅。
+
+## 三、回归复跑记录
+
+| 验证 | 命令 | 结果 |
+| --- | --- | --- |
+| ruff | `UV_CACHE_DIR=/tmp/uvcache-int4R5 uv run ruff check .` | All checks passed! |
+| pytest 全量 | `TMPDIR=/tmp UV_CACHE_DIR=/tmp/uvcache-int4R5 uv run pytest -q --basetemp=/tmp/wcbeR5` | **736 passed in 185.03s，0 skipped**（= 732 + 4 新增，与修复方自报一致） |
+| 范围核验 | `git diff a51fbdc0..e4187a5d --stat -- campus_backend/` | 恰 3 文件 +155/−14 |
+| 变异抽查 | 去掉命中侧水位比对 → 单测翻红（:514）→ 恢复全绿 | 判别力独立实证 |
+
+## 四、R5 总结论
+
+- **F5 落地合格**：水位比对正确性四项（脏键识破/一致零变化/边缘无冲突/重建无互踩）逐条核验通过，判别力经独立变异抽查实证；比对零额外查询、改动收敛在 service 层。
+- **无新阻断、无新建议**：防御边界（水位一致即信任缓存）由测试②如实钉住且与新代码 F2 DEL 机制衔接自洽，不构成缺口。
+- **后端维持零阻断**，回归 736/0 + ruff 零错；待 F6/F7 分诊项结论汇合。
