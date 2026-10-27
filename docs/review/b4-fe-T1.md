@@ -152,3 +152,49 @@ _审查对象：feat/fe/b4-chat-ui `1efa0198..95c403ca`（恰 2 提交：22c94f9
 **R1 四项阻断（B-1/B-2/B-3/B-4）全部消除，零新增阻断、零新增建议**（S-1～S-4 维持 R1 原状，不阻断、可裁量）。两处裁量偏离均判定为合理（偏离 1 优于 R1 原方案）。回归三件套全绿、契约类型零漂移、范围恰 2 文件无越界。
 
 **b4fe 端可判「零阻断待汇合」。**
+
+---
+
+# R3 复审（G1 建议修复聚焦复审，同源审查者）
+
+_审查对象：feat/fe/b4-chat-ui `8c5ae100..1c2a24f0`（恰 3 提交：78d75f9b S-1 / c951b7d8 S-2+S-3 / 1c2a24f0 S-4；恰 4 文件 +70/−14，工作区干净）· 复审 agent：R1/R2 判定者同源实例 · 日期：2026-10-27 · R1/R2 原文不动，本节为追加_
+
+## R3-1 建议项逐条复核（读 diff + 源码 + 走查脚本独立复跑，不依赖修复方自述）
+
+- **S-1 ✅ 落地合格** — 常量 `CONVERSATIONS_FULL_SCAN_PAGE_SIZE = 100` 定义于 `api/conversations.ts:22-30`（api 层单一事实源），注释完整登记降级语义（契约无会话详情单接口、>100 时 peer 摘要退化「会话」/第 101+ 未读不进全量基线、message:new 增量补齐、课程量级依据批次计划风险②）；消费恰两处：`ChatWindowPage.tsx:175`（peer 摘要）与 `UserLayout.tsx:46`（角标聚合）——与 R1 S-1 指认的两处逐点对应；魔法数 `listConversations(1, 100)` 全涉案文件零残留（静态断言 + 复审者独立 grep 交叉一致）；参数仍 (1,100)，行为零变化。
+- **S-2 ✅ 落地合格** — `ChatWindowPage.tsx:537-541`：`aria-relevant="additions"` 与 `aria-live="polite"` 同挂于消息列表 `<ol role="log">`。语义正确：ARIA 隐式 relevant 含 "text"，显式收窄为 "additions" 后仅新增节点播报——NEW 追加播报保留，ACK 落定/READ_SYNC 勾选/prepend 引发的既有节点文本变更不再播报，与 R1 S-2 方向一致（「收窄为新增播报」原文兑现）。
+- **S-3 ✅ 落地合格** — ACK 归约块（`ChatWindowPage.tsx:203-213`）**零 `key:` 写入**（grep 全文件 key 赋值恰 3 处：:344 占位 `local-${clientMsgId}` / :245 NEW `server-${message_id}` / :616 历史 `server-${message.id}`，归属正确，与修复方静态断言一致）。前缀互斥论证复审成立：自己消息全生命周期恒 `local-`（占位建立→落定仅更新 id/createdAt/status），对端与历史恒 `server-`；NEW handler 过滤 `sender_id === meId` 保证同挂载内无同消息双 key；UUID 唯一性保证连续发送不冲突。已读勾选（READ_SYNC）与失败标红（ERROR）归约均不触碰 key，经 props 变化驱动 ChatBubble 组件复用重渲染——无副作用。
+- **S-4 ✅ 落地合格** — `api/socket.ts:114-125,148-153,196-215` 注册表逻辑逐行推演完备：①登记先于实例绑定（断连期间 socket=null 时订阅入表、重连后生效）；②重挂在 `teardownRealSocket`（removeAllListeners+disconnect）之后执行，新实例零监听起步，无双份；③解绑 `set.delete` + 模块级 `socket?.off` 对称——重挂后 off 命中当前实例、断连期间 off 为 no-op 且表已删（重连不复活）、重复调用幂等；④StrictMode 双挂载为不同函数引用、双 Set 条目对称消长；⑤mock 路径不经本表（USE_MOCK 分支提前 return）；⑥与既有幂等连接语义无冲突，connect_error 令牌失效链（disconnect → 表保留 → 重登重挂）语义正确。**运行时实证（复审者独立执行）**：以当前 HEAD 源码重新打包（rolldown v1.2.14）产物与修复方预构建产物 SHA-256 **逐字节一致**（out-real `8b57b11c…`/out-mock `b999cc98…`），证明走查结果即当前 HEAD 行为；复跑真实路径 5 场景 **13 断言全绿**（幂等重建重挂/断连期间订阅/解绑幂等对称/双订阅无双份/emit 转发；场景 1、2 含修复前「订阅静默丢失」「noop 解绑」对照）+ mock 断连重连 5 场景 **6 断言全绿**（基线/重连恢复/跨重连解绑/双订阅双解绑对称/幂等 connect 单次投递）。
+
+## R3-2 修复引入新问题核查：无
+
+- 注册表与幂等连接语义：teardown 先行保证重挂不叠加；`RealEventHandler`（payload: never）逆变与 mock/socket.ts:57 同款先例，无新 cast 面。
+- 解绑时序三窗口（挂旧实例→重建→卸载 / 断连期间订阅→断连期间卸载 / 重复 unsub）推演均无泄漏、无双份。
+- key 稳定化：组件复用下图片不闪重载（S-3 目标达成路径成立），勾选/标红经 props 重渲染不受影响。
+- S-1 常量化纯重命名，行为零变化（lint/build/grep 三重验证）。
+
+## R3-3 裁量判定（3 项均采纳）
+
+- **S-1 范围扩展（+conversations.ts、UserLayout.tsx 两文件）：合理闭环 ✅** — R1 S-1 原文即指认「两处 `listConversations(1,100)`」（ChatWindowPage peer 摘要 + UserLayout 角标聚合），消除魔法数必然触及两个消费文件；两文件均在 b4 交付物集内（非 b1–b3 存量），不违 B11。常量置于 api/conversations.ts 与「请求只出自 src/api/」同层，位置恰当。
+- **S-2 语义注记（role="log" 隐式 relevant 为 additions text）：准确 ✅** — 与 ARIA 规范一致，显式收窄即 R1 原方案。
+- **S-3 验证手段降级（静态断言 + React 协调语义论证，DOM 断言移交 int4）：可接受 ✅** — 项目无测试框架，引入即违反「新增依赖为零」验收红线（C2）；静态断言已经复审者独立 grep 交叉验证一致；key 唯一性前提下「key 不变 → 组件实例复用」的协调语义论证成立；DOM 级稳定性与 S-4 真实 socket.io 行为同场移交 int4（联调已有「WS 代理升级 + 双账号互发」用例天然覆盖），登记合理。
+
+## R3-4 回归复跑记录
+
+| 项 | 结果 | 关键数字 |
+| --- | --- | --- |
+| 范围核验 `git diff 8c5ae100..HEAD --stat` | ✅ 恰 4 文件 | conversations.ts +9 · socket.ts +49/−8 · UserLayout.tsx +9/−2 · ChatWindowPage.tsx +17/−4，合计 +70/−14；工作区干净 |
+| `pnpm build` | ✅ 零错误 | ✓ built in 175ms |
+| `pnpm lint` | ✅ 0/0 | 91 文件 · 116 规则 |
+| `pnpm gen:api` 幂等 | ✅ 零漂移 | types.ts SHA-256 `ecf63ef3…3d45`，与 R1/R2 基线逐字一致；`git status --porcelain` 空 |
+| 组件层事件名字面量 grep | ✅ 零命中 | pages/components/layouts/stores/hooks，exit 1 |
+| static-assert.mjs（S-1/S-2/S-3） | ✅ 16/16 | 魔法数零残留、属性在位、key 写入恰 3 处、前缀互斥 |
+| 走查产物一致性 | ✅ 逐字节一致 | 当前 HEAD 重打包（rolldown 1.2.14）= 预构建产物（SHA-256 双双相同） |
+| out-real.mjs 复跑（S-4 真实路径） | ✅ 13 ok / 0 FAIL | 5 场景含修复前行为对照断言 |
+| out-mock.mjs 复跑（mock 断连重连） | ✅ 6 ok / 0 FAIL | 5 场景（重连恢复/解绑对称/幂等单投递） |
+
+## R3-5 结论
+
+**G1 建议修复 S-1～S-4 全部落地合格，零新增阻断、零新增建议。** 三项裁量（S-1 范围扩展、S-2 语义注记、S-3 验证降级移交 int4）均判定采纳。回归三件套全绿、契约类型零漂移（与 R1 基线一致）、范围恰 4 文件无越界、走查凭据经复审者以当前 HEAD 独立重打包复跑确认。
+
+**b4fe 端维持「零阻断待汇合」。**（遗留移交 int4 一项：S-3 DOM 稳定性与 S-4 真实 socket.io 行为的真实浏览器复核，联调用例已天然覆盖，无需单独立项）
