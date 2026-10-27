@@ -169,3 +169,68 @@ _复审对象：`feat/be/b4-chat` `fe1c6501..c8e3ef33`（恰 2 提交、恰 3 �
 - **无新阻断、无新建议**：B-1 改写无正向覆盖削弱（七字段全等断言在场）；B-2 下沉无循环依赖；全量回归 712/0 与 ruff 零错。
 - S-1 / S-2 / S-3 维持开放留 G1（本轮零触碰，符合派单边界）。
 - **该端可判「零阻断待汇合」**，建议进入 G1 汇报。
+
+---
+
+# R3 复审（G1 建议修复聚焦复审，2026-10-27）
+
+_复审对象：`feat/be/b4-chat` `e1730b96..c09bea15`（恰 3 提交、恰 6 文件 +246/−33，工作区干净）· 复审 agent：R1 阻断判定者同源实例 · 修复提交：`73ce8ae6`（BE-S-1）+ `1e19ca70`（BE-S-2）+ `c09bea15`（BE-S-3）_
+
+## 一、范围核验
+
+`git diff e1730b96..HEAD --stat`：恰 6 文件（chat_ws.py / conversation_service.py / presence_service.py + 对应三测试文件），+246/−33 ✅；`e1730b96` 为 R2 报告入库提交，修复不夹带；工作区干净。
+
+## 二、BE-S-1 复核：connect 建立段与 disconnect 兜底 → 落地合格（✅）
+
+- **实现复核**（chat_ws.py:155-175,189-201）：建立段（自动 join/sid 登记/presence）整体 try/except → `logger.exception` + `_SID_CTX.pop` 自清 + `_emit_error`（9005 缺省文案）+ `ConnectionRefusedError` 拒连；disconnect 整体 try/except 仅结构化日志（无回执通道，处理正确）。
+- **源码行为断言独立验证**（复审方直读 .venv 内 python-socketio server.py `_handle_connect`）：
+  1. "handler 前登记 sid"成立：`sid = self.manager.connect(eio_sid, namespace)` 在 `_trigger_event('connect', ...)` **之前**执行——handler 内 `emit to=request.sid` 回执可达本人 ✅；
+  2. "拒连不触发 disconnect handler"成立：`success is False` 分支走 `self.manager.disconnect(sid, namespace, ignore_queue=True)`（manager 层数据结构清理），disconnect **事件** handler 仅由 eio 层 `_handle_disconnect` 触发——拒连路径不会执行 → 半建立 `_SID_CTX` 映射必须建立段自清，修复的 `pop` 自清**必要且正确** ✅。
+- **9005 文案一致性**：`ApiError(ErrorCode.INTERNAL_ERROR)` 缺省文案"服务开小差了，请稍后重试"（errors.py:27），与 REST 兜底族逐字一致；测试①断言与该文案逐字相等 ✅。9005 `message:error` + connect_error 双通道属防御性裁量：ws 契约对建立段未预期异常无规定，两通道均满足"仅达触发者本人"，不构成契约偏离。
+- **映射自清完备性**：两个注入点分别覆盖登记前失败（conversation_ids_of 注入，断言映射未登记 + 在线键未写）与登记后失败（on_connect 注入，断言映射自清）✅。
+
+## 三、BE-S-2 复核：续期任务 daemon 化 → 落地合格（✅）
+
+- 实现复核（presence_service.py:55-75）：`threading.Thread(target=_loop, name=f"chat-presence-renew-{user_id}", daemon=True).start()`，弃 `socketio.start_background_task`（threading 模式下建非 daemon 线程——R1 S-2 判定依据）；`stop` Event 循环体逐字不动。
+- **先例同构核验**：`vector_retry_worker.py:133`、`order_timeout_sweeper.py:42` 均为 `threading.Thread(target=_loop, name=..., daemon=True)`——具名 + daemon 风格与既有两 worker 完全同构 ✅；`from src.common.socketio import socketio` 已随弃用移除（模块无残留引用）✅。
+- **stop 语义未被破坏**：`thread.join(timeout=2)` + `not thread.is_alive()` 的 join 级断言精确验证取消机制仍生效（daemon 只改进程退出语义）✅。
+
+## 四、BE-S-3 复核：school 口径统一 → 落地合格（✅）
+
+- 实现复核（conversation_service.py:212-224,268-280）：`_own_conversation_filter(user_id, school_id)` 返回 `[school_id 等值, or_(双侧成员)]`；`list_conversations` 与 `conversation_ids_of` 两处共用同一构造（同构实证，非复制粘贴）。
+- **隔离约定未回退**：列表侧 `scoped_query(Conversation)` 起点保留，叠加的 `school_id == user.school_id` 在学生路径下与 `g.school_id` 恒等（`list_conversations` 前置 admin 9003，仅学生可达）——幂等冗余条件，逻辑等价、同列等值由优化器合并无计划退化；or_ 双侧仍命中 idx_user_a/idx_user_b ✅。
+- **签名变更消费方完整**：`conversation_ids_of(user_id, school_id)` 生产消费方唯一（chat_ws.py:157，双参同步、从已验身 user 显式传入——WS connect 无请求上下文的替代方案合理）；测试消费方 4 处均双参 ✅。
+- **语义变化边界已钉住**：正常数据下与原裸 or_ 等价（uk 双侧同校不变式）；脏数据下更严且与列表口径一致——测试②直插脏 school 行验证两查询一致排除，并附**正向对照**（`conversation_ids_of(alice, 他校id) == [dirty.id]`，证明 school 参数真实参与过滤、非摆设）✅。
+
+## 五、新增 7 用例质量（A4 标准）
+
+| 用例 | 关键断言 | 有效性 |
+| --- | --- | --- |
+| connect 查询注入（test_chat_ws.py:561-583） | 拒连 + queue 直读 `{"code":9005,"message":"服务开小差了…"}` 逐字 + 映射/在线键零残留 + undo 后可重连（进程不崩） | ✅ 有效（拒连后 get_received 不可用，queue 直读是唯一通道） |
+| presence 段注入（:586-602） | 拒连 + 登记后映射自清 | ✅ 覆盖自清路径 |
+| disconnect 注入（:604-625） | 不抛出 + 映射已清 + 在线键残留 "1"（DEL 未发事实钉住）+ presence:false 未发 + caplog exc_info 结构化栈 | ✅ 有效 |
+| 同集合断言（test_conversation_service.py:331-344） | `set(ids) == set(list_ids) == {…}` 两查询同构 | ✅ 有效 |
+| 脏行排除（:347-370） | 两查询一致排除 + **正向对照**（他校口径命中脏行，参数非摆设） | ✅ 高质量 |
+| daemon 断言（test_presence.py:135-154） | 具名单任务 + `thread.daemon is True` + stop 后线程消失 | ✅ 有效 |
+| stop 退出（:157-169） | `stop.set()` → `join(2s)` → `not alive` | ✅ join 级精确 |
+
+## 六、修复引入新问题核查
+
+- **六负向握手矩阵无干扰**：六负向走 `_handshake_user` ApiError → 既有 except 分支拒连，不进新 try（代码结构分离）；test_chat_ws.py 38 个测试函数（35 存量 + 3 新增）全量绿 ✅。
+- **emit → 拒连顺序无竞态**：同一 handler 线程内顺序执行（emit 同步入队后再 raise），单线程无竞态面 ✅。
+- **B-1/B-2 成果零回退**：本轮 test_chat_ws.py diff 为纯尾部追加（`sender_events`/`peer_events` 零触碰，grep 计 0）；conversation_ids_of 仍在 service 层（S-3 仅改签名与共享构造）✅。
+- 卫生备注（不立项）：`tests/__pycache__/test_tmp_probe*.pyc` 为开发临时探针的编译残留（源文件不存在、不入 git、pytest 不加载），无害。
+
+## 七、回归复跑记录
+
+| 验证 | 命令 | 结果 |
+| --- | --- | --- |
+| ruff | `UV_CACHE_DIR=/tmp/uvcache-b4beR3 uv run ruff check .` | All checks passed! |
+| pytest 全量 | `TMPDIR=/tmp UV_CACHE_DIR=/tmp/uvcache-b4beR3 uv run pytest -q --basetemp=/tmp/wcbeR3` | **719 passed in 173.67s，0 skipped**（= 712 基线 + 7 新增，与修复方自报一致） |
+| 范围核验 | `git diff e1730b96..HEAD --stat` | 恰 6 文件 +246/−33 |
+
+## 八、R3 总结论
+
+- **G1 建议修复（含本审查 R1 的 S-1/S-2/S-3）全部落地合格**：S-1 源码行为断言经复审方直读 python-socketio 源码独立证实、自清逻辑必要正确；S-2 与既有 daemon 先例同构、stop 语义 join 级验证；S-3 共享构造两处同构、隔离约定未回退、脏数据边界正向对照钉住。
+- **无新阻断、无新建议**；B-1/B-2 成果零回退；回归 719/0 + ruff 零错。
+- **该端维持「零阻断待汇合」**，可进入 G1 用户确认与双端汇合。
