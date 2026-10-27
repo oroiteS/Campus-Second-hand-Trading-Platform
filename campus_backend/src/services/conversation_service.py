@@ -157,24 +157,30 @@ def unread_count(conversation: Conversation, viewer_id: int) -> int:
     降级不影响正确性）。值域防御负数（缓存脏值不透出）。
 
     b4 联调 F2：缓存读取本身可用、但键/字段缺失（miss，含写失败自愈
-    DEL 作废后的首次读）时，回源 COUNT 后**回填重建** meta 未读字段——
-    与写失败即 DEL（_invalidate_meta）在读取路径闭环。回填只重建未读
-    单字段：meta 的 last_message_* 无读侧消费者（列表 / 历史全部回源
-    MySQL），重建单字段即恢复读口径一致。读取本身故障（Redis 仍不可用）
-    时只回源不回填（写必失败，避免无谓写放大）。
+    DEL 作废后的首次读）时，回源 COUNT 后**回填重建** meta（_rebuild_
+    unread_meta，失败下次 miss 重试）——与写失败即 DEL（_invalidate_meta）
+    在读取路径闭环。读取本身故障（Redis 仍不可用）时只回源不回填（写必
+    失败，避免无谓写放大）。
+
+    b4 联调 R2 F5：命中侧加 last_message_id **便宜比对防脏键 HIT**——
+    R1 时代遗留的无 TTL meta 键在恢复后被 HIT，其 unread 计数与 MySQL
+    永久偏差（联调实测 31 vs 34 形态）。水印不一致（含 meta 存在但会话
+    行 last_message_id 为 None 的边缘）即视同 miss → 回源 COUNT + 重建；
+    行字段已在调用方加载，比对零额外查询。
     """
     field = _unread_field(conversation, viewer_id)
     key = meta_key(conversation.id)
     cache_ok = True
-    raw = None
+    meta: dict = {}
     try:
-        raw = _chat_redis().hgetall(key).get(field)
+        meta = _chat_redis().hgetall(key)
     except Exception as exc:  # noqa: BLE001 - 降级回源（决策点 11）
         cache_ok = False
         current_app.logger.warning(
             "未读数缓存读取失败（回源 MySQL）conversation_id=%s: %s", conversation.id, exc
         )
-    if raw is not None:
+    raw = meta.get(field)
+    if raw is not None and _meta_watermark_consistent(conversation, meta):
         return max(int(raw), 0)
     count = int(
         db.session.query(func.count(ChatMessage.id))
@@ -187,19 +193,47 @@ def unread_count(conversation: Conversation, viewer_id: int) -> int:
         or 0
     )
     if cache_ok:
-        _rebuild_unread_meta(key, field, count)
+        _rebuild_unread_meta(conversation, field, count)
     return count
 
 
-def _rebuild_unread_meta(key: str, field: str, count: int) -> None:
-    """meta 未读字段回填重建（F2 自愈读侧）：HSET + TTL 续期，失败仅日志。
+def _meta_watermark_consistent(conversation: Conversation, meta: dict) -> bool:
+    """meta 键与会话权威行的 last_message_id 便宜比对（R2 F5 防御）。
 
-    重建失败不影响本次读数正确性（COUNT 已是权威值）；下次 miss 再触发，
-    天然重试。
+    last_message_id 是会话行与 meta 随每条消息同步推进的单调水位：不一致
+    即说明该 meta 键未跟上权威行（R1 时代存量脏键 / 来源不明的 HIT），
+    其 unread 字段不可信。新代码自身的写失败已 DEL 自愈 + TTL 兜底，本
+    比对不针对新写入。行字段为已加载列属性（零额外查询）。
     """
+    row_id = conversation.last_message_id
+    meta_raw = meta.get("last_message_id")
+    if row_id is None:
+        # 空会话：行无消息，meta 带任何水印均为脏（双 None 才视为一致）
+        return meta_raw is None
+    try:
+        return int(meta_raw) == row_id
+    except (TypeError, ValueError):
+        return False  # 缺失 / 脏值一律不一致 → 走回源重建
+
+
+def _rebuild_unread_meta(conversation: Conversation, field: str, count: int) -> None:
+    """meta 回填重建（F2 自愈读侧 + R2 F5 脏键归一）：HSET + TTL 续期。
+
+    F2：重建未读单字段（miss 后回填）；R2 F5：顺带把 last_message_id
+    水位对齐权威行（脏键重建后即刻恢复一致性，不残留「每次读都回源」的
+    半治愈态）；行无消息（None）时清除可能残留的脏水印。last_message_at
+    无读侧消费者不同步。失败仅日志：本次读数已正确（COUNT 权威），下次
+    miss / 脏键再触发，天然重试。
+    """
+    key = meta_key(conversation.id)
     try:
         client = _chat_redis()
-        client.hset(key, key=field, value=count)
+        mapping: dict[str, int] = {field: count}
+        if conversation.last_message_id is not None:
+            mapping["last_message_id"] = conversation.last_message_id
+        client.hset(key, mapping=mapping)
+        if conversation.last_message_id is None:
+            client.hdel(key, "last_message_id")
         client.expire(key, CHAT_META_TTL_SECONDS)
     except Exception as exc:  # noqa: BLE001 - 不影响本次读数（已回源）
         logger.warning("meta 未读重建失败（下次 miss 重试）key=%s: %s", key, exc)

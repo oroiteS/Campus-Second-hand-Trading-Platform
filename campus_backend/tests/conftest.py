@@ -214,6 +214,17 @@ class FakeRedis:
         bucket[str(field)] = str(current + amount)
         return current + amount
 
+    def hdel(self, key: str, *fields: str) -> int:
+        """HASH 删字段（redis-py 同构，返回实际删除字段数；b4 R2 F5 增量）。"""
+        self._maybe_fail()
+        bucket = self.hashes.get(key)
+        removed = 0
+        for field in fields:
+            if bucket is not None and str(field) in bucket:
+                del bucket[str(field)]
+                removed += 1
+        return removed
+
     def keys(self, pattern: str) -> list[str]:
         self._maybe_fail()
         return [k for k in self.store if fnmatch.fnmatchcase(k, pattern)]
