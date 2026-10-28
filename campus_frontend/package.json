@@ -11,6 +11,7 @@
     "gen:api": "openapi-typescript ../docs/api/openapi.yaml -o src/api/types.ts"
   },
   "dependencies": {
+    "@ant-design/charts": "^2.6.7",
     "antd": "^6.6.6",
     "axios": "^1.20.0",
     "dayjs": "^1.11.23",
