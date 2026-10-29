@@ -106,3 +106,50 @@ _审查对象：plan5 四件套 v2.0（`08f89b26` + `dd0179e8`，工作区干净
 ### 五、总体结论
 
 **建议再修订（不建议现在冻结）。** R8 六项中 4 项彻底消除（B2 共享态、B4 `school` 必填、B5 `aria-current`、B6 图表可达性形态，均可直接勾选验收），2 项部分消除但**各自以更具体的形式残留**，且新增 3 项阻断：#1 mock 只有单连接、`serverDisconnect` 断不到"目标学生"，`:20`/`:167` 的因果链在现有架构下不成立；#2 管理员探测连接与 §3.9-5"管理员 → 9003"直接冲突，真实后端会无限重连、mock 放行则与真实不同构；#3 "唯一口径"白名单与 `gen:api` 产物、遗留 #1 替换面、R7 自身清单互斥，且遗留 #1 无条件映射会覆盖 §3.9-3 逐字文案。三项都不需要改架构之外的返工：#1 改为"学生身份 + 开发态造场桥"（并删掉"管理员操作即断连"的因果）、#2 默认管理员不建 WS（探测器仅在 `USE_MOCK` 下存在或直接删）、#3 补 4 个文件与一条作用域条件，即可进入冻结评审。整体判断：v2.0 的方向是对的（契约条目、裁决落地、白名单趋于收敛），但"造场可执行性"与"白名单自洽"这两类 R1 起就反复出现的问题仍未闭环，建议 v2.1 小修一轮后**再判冻结**。
+
+---
+
+## R10 复审（2026-10-29，同源·聚焦）
+
+_审查对象：plan5 四件套 v2.1（`d6564b34`，工作区干净）+ 需求 v1.3 + 规范 v0.7.2 · 同一审查 agent（只读）· 方式：静态审查 + 源码/契约事实核对（只核 R9 三项 + 文案表 + 新口径 + 回归）_
+
+> v2.1 已把"文案唯一来源"落到 `05-管理域.md:339`（1003 = `ErrorCode.TOKEN_REVOKED`「登录已注销，请重新登录」、9002 会话类 = `conversation_not_found()`「会话不存在」），并与后端现值逐一核对无误：`campus_backend/src/common/errors.py:17/18/37`、`src/services/conversation_service.py:115-117`。以下判定均以该节为准。
+
+### 一、R9 三项逐条复核
+
+| R9 编号 | 判定 | 定位 | 说明 |
+| --- | --- | --- | --- |
+| fe-1 · mock 连接模型 | **消除** | `frontend/05-管理界面.md:20-24`、`:33-40`、`:65-66`、`:201` | 改为 `Map<number, MockConnection>` + `serverDisconnect(userId, reason): boolean`，并把造场因果从"管理员操作即断连"改为"学生身份 + DEV 桥"，与 `src/api/mock/users.ts:28`（模块级 `currentUser` 单例）、`src/api/mock/socket.ts:123-133`（建连时 `requireMockCurrentUser()` 已给出 `me.id`）事实上相容：`userId` 只能从当前会话取，而四个分支全部用 `me.id`，自洽。四分支断言已具体到"仅 1 次探测 / 仅重连一次 / 未登记返回 false / `disconnect` 回调被触发"，可执行。残留三处实现前提见建议 1–3。 |
+| fe-2 · 管理员不建 WS | **消除** | `frontend:15`、`:19`、`:78`、`:220` | `AdminLayout` 探测器、`useAdminSocketProbe.ts`、mock admin 探测分支三处全部删除并同步白名单；`src/router/index.tsx:93-102` 证实 `/admin` 是**独立顶层路由**，不复用 `UserLayout`，故"管理员路由不会因布局复用建连"成立；管理员 9003 走 HTTP 分支的口径写在 `:19`（"只读 HTTP" + §4 文案）。C 端页面的反向残留见建议 4。 |
+| fe-3 · 白名单互斥 | **消除** | `frontend:56-60`、`:62-84`、`:207`、`:220` | 规则 A/B/C 分账：A = diff ⊆ 表（允许少于表），B = `src/api/types.ts` 为生成物单列并"只允许生成器改写 + 零漂移"，C = 资源按行核。`utils/errors.ts`（新）、`api/orders.ts`、`pages/order/order.css`、三个遗留 #1 消费点、`mock/devBridge.ts` 均已入表；遗留 #1 限定 `role===admin` 且码 ∈ {1005,9003}，并写明"冲突以 §3.9-3 为准"。逐文件复查未再发现"要改不在表"。 |
+
+**结论：3 / 3 消除。**
+
+### 二、新发现 · 阻断
+
+1. **被撤销方的 `1004` 落在"永远刷新不了认证态"的页面上——「撤销 → 引导认证 → 同校重认证 → 会话恢复」端到端走不通**：`frontend:48` 把 `403/1004` 定为"认证引导分支 → 更新 store（有完整 profile 时）→ 引导认证"，验收 `:203` 进一步断言"学生被撤销认证后其会话端点 `1004` → 前端走「引导认证」…同校重认证后会话重新出现在列表"→ 源码事实：① `403/1004` 的响应体不含 profile（`ErrorCode.CAMPUS_VERIFICATION_REQUIRED` 只有 (码,HTTP,文案) 三元组，`campus_backend/src/common/errors.py:18`），"有完整 profile 时"这一前提在该分支永不成立；② `handleCertificationRequired()` 只做 `window.location.assign('/certification?from=…')`，**不清态不取数**（`src/api/http.ts:64-73`）；③ 全仓 `setUser` 仅一处调用（`src/pages/account/CertificationPage.tsx:148`，提交成功后置 `pending`），`getMe()` 只被个人中心页用于本页渲染（`src/pages/account/ProfilePage.tsx:60`），**没有任何引导路径会在 1004 后刷新 store**；④ `CertificationPage` 直接以 `useAuthStore` 的 `user.auth_status` 渲染（`:45`、`:66`），`RequireVerified` 也只看 store（`src/router/guards.tsx:42-52`）→ 判定：被撤销的学生被送回 `/certification` 时 store 仍是 `approved`，页面按"已认证"渲染、看不到重提表单；用户回到 C 端又会再次 1004 被弹回，形成**可用性死循环**，AC-20 的"同校重新认证后恢复"在 mock 与真实两条链都完不成。唯一能自愈的是 R6 的 WS 探测（`setUser`），但它要求先有断连事件，而 `:203` 的 suspended 造场步骤没有 `serverDisconnect`，v2.1 又明确"管理端 ban/revoke 只写状态、不直接断连"（`frontend:115`）→ 按 203 字面走必死在认证页。→ 最小修复（推荐 a）：(a) 在 `src/api/http.ts` 的 1004 分支做一次性权威探测——`getMe()` → `setUser(profile)` → 再 `handleCertificationRequired()`，探测失败才直接引导（`getMe` 已存在，`http.ts` 已在白名单，零新增文件）；并在 `:203` 补断言"被撤销方进认证页能看到重提表单（`auth_status=unverified`）"；(b) 或退一步，在 `:203` 写明 suspended 造场必须先 `serverDisconnect(me.id)` 触发探测刷新，且注明"WS 未连接时该路径不可用"。
+
+> **为何 R9 未发现**：v2.0 的 suspended 是"双方一律 `404/9002`"（R9 复审时读到的是该版本），被撤销方根本不会收到 `1004`；"被撤销方按自身准入线得 `403/1004`"是 v2.1（R9/be-2 按角色分码）**才产生**的前端分支，R9 没有任何 1004 落地路径可查。此外 R9 只核了"文档可执行性"，未做"前端落点页是否具备刷新能力"的代码核验。
+
+### 三、新发现 · 建议
+
+1. **DEV 桥没有安装点，"生产零引用"与静态 import 字面冲突**：`:25-29` 只描述 `devBridge.ts` 自身与 `import.meta.env.DEV` 守卫，全文未写**由哪个模块 import 并调用**；而 `:66` 又要求"生产零引用"（验收 `:207⑦` 要求产物 grep `__b5mock` 零命中）。静态 `import './devBridge'` 本身就是一次引用，且 mock 模块在 `USE_MOCK=false` 时仍被打包（`src/api/socket.ts:6-11` 为静态 import）。建议钉死为"在 `connectMockSocket()` 内 `if (import.meta.env.DEV) void import('./devBridge').then(m => m.install())`"（动态 import + 静态 `DEV` 常量，构建期整段不可达），并把"零引用"改为"DEV 分支不可达且产物零命中"，否则开发者按字面实现即自造一条必然失败的验收。
+2. **`ban/unban/setAuthStatus` 必须让 mock 的 `GET /users/me` 读账号注册表，而不是会话拷贝**：`:38-39` 的 ②③ 分支依赖"改完状态后 me 返回 2006 / 200+unverified"，但 mock 的会话是内存克隆——`getMockCurrentUser()` 优先返回 `currentUser`，且刷新后由 `authStore` 的持久化用户惰性恢复（`src/api/mock/users.ts:28`、`:48-50`），`cloneProfile` 只是深拷贝（`:58-64`）。若 me 走会话拷贝，`ban(me.id)` 后 me 仍返回 `status=active` → ②③ 静默退化为 200（分支④），三个分支断言全部失真。建议在卡里写明"`mockGetMe` 以 `MOCK_ACCOUNTS`/用户注册表中的权威记录为准，`currentUser` 仅作会话凭据"，并把它列入 `:70` 该行的用途说明。
+3. **`Map<userId, connection>` 的注销语义要写死，否则断言 ②的 `false` 分支测不到**：现有 `connectMockSocket` 是"已连接先 `disconnectMockSocket()` 再建"（`src/api/mock/socket.ts:123-133`），若注销按当时的 `currentUser` 取 key，切换账号（`src/api/socket.ts:249-257` token 变化即重连）时会删错条目、留下死连接；之后 `serverDisconnect(旧 id)` 返回 `true`，使"未登记返回 false"的断言失去意义。建议明确"`disconnectMockSocket()` 注销**本上下文登记的全部条目**（单上下文至多一条）"，并在 `:201` 增一条断言"切换账号后 `serverDisconnect(旧 id)` 返回 `false`"。
+4. **管理员访问 C 端页面仍会建连（`/admin` 之外的反向残留）**：`:19` 把"管理员不建立 WebSocket"写成"钉死、无例外"，但 `src/layouts/UserLayout.tsx:36` 对所有身份调用 `initSocketLifecycle()`，`src/api/socket.ts:240-259` 无角色判断，而管理员可正常访问 `/`、`/products`、`/products/:id`、`/users/:id`、`/profile`（`src/router/guards.tsx:42-52` 仅拦 guest/unverified）→ 每次进入都按握手第④步被 `9003` 拒，`:144` 的 `reconnection: true` 与 `:154-162`（不处理 9003）使其**无限重试**；验收 `:220` 只 grep `AdminLayout`/`pages/admin`，看不到这条路径。建议在 `initSocketLifecycle()` 首行 `if (useAuthStore.getState().user?.role === 'admin') return`（`socket.ts` 已在白名单，2 行），并把验收改为"任何布局对管理员零建连"；若判定属 b4 遗留不修，则把 `:19` 的"无例外"降为"管理后台页面不建连"并登记遗留。
+5. **`1003` 的文案在 UI 层没有载体，验收口径需改**：`handleTokenInvalid()` 清态后直接 `window.location.assign('/login')`（`src/api/http.ts:47-52`），无 toast、无 reason 参数，登录页（`src/pages/auth/LoginPage.tsx`）不在白名单 → `:46` 文案表里的「登录已注销，请重新登录」只能从响应 `message` 核对。建议给该列加注"契约/响应层文案（网络面板断言），UI 不承诺展示"，避免审查按 UI 逐字比对时误判为未实现。
+6. **会话 `9002` 的 UI 措辞与"文案唯一来源"必然并存**：契约侧已收窄为「会话不存在」（`05-管理域.md:339`、`:350`），而聊天详情页硬编码「会话不存在或无权访问」（`src/pages/chat/ChatWindowPage.tsx:83`、`:463`），且该页不在白名单 → 两条措辞会同时出现。建议明确"文案唯一来源只约束接口与契约 example，UI 可自定措辞"，或把 `ChatWindowPage.tsx` 纳入白名单统一；否则下一轮接缝审查会把它记成"文案漂移"。
+7. **对端"会话凭空消失"缺少明确定性的处理**：`:203` 只写"对端会话从列表消失、详情 `9002`、不得据 404 推断原因"，未定义列表页收到 9002 后就地移除条目、也未说明"撤证无推送、列表需手动刷新才消失"。建议二选一并写入审查口径：接受"静默消失、不加解释"（写明这是防探测的有意设计），或补一条"列表项点入 404 → 移除该项并留在列表页"的前端行为，避免后续被判为体验缺陷而反复。
+
+### 四、回归扫描（+78/−44）
+
+- **可达性验收条目未受影响**：`frontend:204` 与 v2.0 逐字一致（`aria-current` 实际断言、数值表折叠键盘可达、图表 `role="img"`/canvas `aria-hidden`、320px 表格 `tabindex="0"` 全在）；审查重点 `:217` 的图表形态仍以 R8/fe-6 为准。
+- **统计口径未变**：`frontend:198` 仍要求"按创建日归属，金额随订单当前状态统计"常驻 + 金额两位小数；与 `05-管理域.md:314` 的快照口径一致。
+- **导入模板钉死项未变**：`frontend:89-100`（表头逐字/列序/UTF-8 BOM/两种分号/两份模板/`?url`）未被本轮改动触碰，验收 `:197` 与 `:207⑥` 仍与之对应。
+- **白名单规则自洽**：`types.ts` 走规则 B 后，"多一个即阻断"与 `gen:api` 不再互斥；`src/assets/` 归规则 C；`pnpm-lock/package.json` 无新增依赖（`package.json:13` 已含 `@ant-design/charts`），不会产生表外 diff。
+
+### 五、总体结论
+
+**建议再修订（1 项阻断，小修一轮即可冻结）。** R9 的三项阻断全部消除（3/3），且消除得干净：mock 连接模型改按用户登记并把造场因果解耦、管理员侧彻底不建连并同步删了三处白名单、白名单改为 diff ⊆ 表 + 生成物单列——这三处都是"结构上修好"，不是打补丁；文案表也与 `ErrorCode` 现值逐字对齐（`登录已注销` / `账号已被封禁` / `请先完成校园认证`），未再出现旧措辞「登录状态已失效」。
+
+唯一阻断是新口径带出来的：suspended 按角色分码后，被撤销方第一次有了 `1004` 前端路径，而这条路落在一个**读不到服务端认证态**的页面上（`setUser` 全仓仅一处、`getMe` 仅个人中心用、`http.ts` 1004 分支不取数），使 AC-20 的"重新认证恢复"端到端不可完成——验收 `:203` 的文字却可以通过。修复面很小（`http.ts` 一个分支 + 一条断言），改造后即可判冻结；另有 7 条建议中，第 1/2 条决定"四分支是否真能跑通"，第 4 条决定"管理员不建 WS"这条不变量是否成立，建议一并收进 v2.2。
