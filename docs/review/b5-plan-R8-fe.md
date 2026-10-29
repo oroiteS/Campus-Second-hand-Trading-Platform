@@ -54,3 +54,55 @@ _2026-10-29 · 审查对象：plan5 四件套 v1.9（未提交工作区版本）
 ## 总体结论
 
 **建议修订后再审。** v1.9 在业务口径上已明显收敛（导入 `9001/6001` 分流、恢复上架三分支、封禁 `2006`+`token_version`、关多校区三表迁移、隐私列零联系方式均与后端卡一致，可直接沿用），但仍有 6 项阻断：其中 #1/#2 属"mock 架构无法承载验收"（新增的两大 R6/R3 联动验收在现有回环 mock 与单浏览器下单人会话下无造场手段，#2 还牵出 4 个未白名单的共享 mock），#3 是 R1 同型白名单缺项复现（`types/index.ts`、`statusText.ts`、`assets/`），#4 是会在冻结前把审核队列核心字段做成空的契约缺陷，#5/#6 是两处会"通过断言但不达标"的可达性伪合规。这六项都不需要重写架构：补齐 mock 断连通道与共享清单、补白名单、把 `CertificationAdminItem.school` 改快照非空、导航保留 `NavLink`、图表补 `role="img"` 即可，建议按此修一轮（v2.0）后再判冻结。
+
+---
+
+## R9 复审（2026-10-29，同源）
+
+_审查对象：plan5 四件套 v2.0（`08f89b26` + `dd0179e8`，工作区干净）+ 需求 v1.3 + 规范 v0.7.1 · 同一审查 agent（只读）· 方式：静态审查 + 源码/契约事实核对_
+
+> 契约基线不变：`openapi.yaml` 仍为 0.5.0（:15），36 paths / 52 schemas，0.6.0 未生成，因此新增 schema 仍只能对 v2.0 规格文本判定。R9 只做"R8 阻断是否真消除 + 新引入的冲突"，不重挑旧建议。
+
+### 一、R8 六项阻断逐条复核
+
+| R8 编号 | 判定 | 定位 | 说明 |
+| --- | --- | --- | --- |
+| 1 · mock 造不出服务端主动断开 | **部分消除** | `frontend/05-管理界面.md:9-32`、`:167`；总纲 `:58` | `serverDisconnect(reason)`、`disconnect` 监听、`onSocketDisconnect`、四分支脚本与"探测仅 1 次 / 仅重连一次 / 不重复跳转"断言均已写实（较 R8 明显可执行）。但"由 mock 的 ban/revoke 调用即可复现学生断开"仍建立在错误的连接模型上，且未给出控制台可触达的入口——见新阻断 1、新建议 2。 |
+| 2 · 跨模块 mock 共享态缺失 | **消除** | `frontend:46-49`、`:61`、`:115` | 四个共享 mock 逐个进白名单，并新增"只允许单向引用、禁止在 `mock/admin.ts` 另存副本、否则 C 端读不到变更"规则，验收 `:173` 有 grep 校验。与 `mock/schools.ts:10`、`mock/categories.ts:12` 的现有结构冲突另列新建议 8。 |
+| 3 · 白名单缺 types/statusText/assets | **部分消除** | `frontend:50-52`、`:116-117` | 三项已补（含"新建 `src/assets/`、`?url` 导入"）。但同一类缺陷在 v2.0 中以新形态复现：`src/api/types.ts` 必被 `gen:api` 改写却不在表内、遗留 #1 的目标文件与 `src/api/orders.ts` 双缺——见新阻断 3。另外导出写法 `export type { ModerationStatus }` 与生成物结构不符（新建议 1）。 |
+| 4 · `CertificationAdminItem.school` 可空 | **消除** | 总纲 `:354-364`、`:431` | 已改 `school: SchoolRef` 必填并注明"取自 `auth_applications` 快照、approved/rejected 后保留"。事实核对成立：后端提交强制 `school_id`（`campus_backend/src/services/certification_service.py:57` `required=True`），`AuthApplication.school` 亦为 required（`openapi.yaml:4539-4545`）⇒ `pending` 审核行必有学校，页面可渲染。 |
+| 5 · `aria-current` 事实错误 | **消除** | `frontend:136`、`:170` | 删除"Menu 自带"论断，改为"保留既有 `NavLink` 只补 7 项"，`aria-current="page"` 由 react-router 输出；验收保留"实际渲染断言"。与 `src/layouts/AdminLayout.tsx:26-29` 现状一致。 |
+| 6 · 图表 `aria-label` 无可命名载体 | **消除** | `frontend:129`、`:164`、`:183` | 形态钉死为"容器 `role="img"` + `aria-label`、canvas `aria-hidden="true"`、数值表 `<caption>` + `th[scope]`"，审查重点同步写死，可直接勾选。 |
+
+**消除 4 / 6（66.7%），部分消除 2 / 6，未消除 0。** 但两项"部分消除"的残留各自演化成了新的阻断（见下）。
+
+### 二、新发现 · 阻断
+
+1. **mock 的连接模型不支持"按用户断开"，`serverDisconnect()` 只能断掉当前登录者，"管理员操作 → 学生连接被断开"仍不可复现**：`frontend/05-管理界面.md:20` 要求"由 mock 的 ban/revoke 动作在成功后调用（`mock/admin.ts` → `serverDisconnect()`），使「管理员操作 → 学生连接被断开」在单浏览器内可复现"，验收 `:167` 亦据此要求"由 `mock/admin.ts` 的 ban/revoke 联动"→ 源码事实：mock 只有**一个全局连接布尔**（`src/api/mock/socket.ts:108` `let connected = false`），`connectMockSocket` 把连接绑到 `requireMockCurrentUser()`（`:123-133`），既无 `user_id → 连接` 的登记表，也无按用户投递/断开的能力；mock 的登录态是模块级单例 `currentUser`（`src/api/mock/users.ts:28`）→ 判定依据：管理员在 `/admin` 执行 ban 时，该 JS 上下文里唯一的连接属于**管理员自己**，`serverDisconnect()` 断的必然是管理员；被处置学生的连接在此上下文中从未存在。四分支脚本的第 ② 支（`GET /users/me` 返回 2006）要求"当前上下文身份是被封禁的学生"，与"管理员在 `/admin` 触发"互斥，脚本无法在同一时刻成立。→ 最小修复：把口径改成可执行的因果——**以学生身份登录 → 造场桥把该学生置为被 ban / 令牌拉黑 → `serverDisconnect('io server disconnect')` → 观察探测分支**（管理员操作与断连解耦，管理员页只做"写入状态"）；若坚持"管理员操作即断连"，则 mock 必须引入"按 `user_id` 登记的连接集合 + 目标用户连接枚举"，并说明单上下文下如何存在第二个用户连接（当前架构下不存在，需先改架构）。
+
+2. **AdminLayout 挂"管理员探测器"与总纲 §3.9-5 的 WS 握手链冲突：真实后端对管理员一律 `9003` 拒绝，会退化为持续重连风暴，且 mock 为管理员开探测分支即与真实语义分叉**：`frontend:21` 要求"在 `layouts/AdminLayout.tsx` 挂载探测器——优先复用前台 hook（`initSocketLifecycle()` + `onSocketDisconnect`），并为管理员身份提供 `connectMockSocket` 的 admin 分支（mock 侧允许 `role=admin` 建立「仅探测用」连接）"→ 契约/源码事实：总纲 `§3.9-5` 握手五步第 ④ 步明确"`role=student`，管理员 → `9003`"（`05-管理域.md:334`），即**真实后端不会为管理员建立连接**；`src/api/socket.ts:140-162` 在 `reconnection: true`（:144）下只处理 `1001/1002/1003`，对 `9003` 不 disconnect、不停止重连（注释 `:161` 明写"其余拒连码（2006 / 9003 管理员 / 1004）由页面守卫负责"），socket.io 会按 1–10s 无限重试 → 判定依据：管理员停在任何 `/admin` 页面都会持续产生被拒握手；而 mock 一旦放行 admin 建连，mock 与真实在"管理员能否建连"上直接相反，违反 DoD"mock 与真实同构"（`00-项目规范.md:546`）。计划也未写"管理员只探测不订阅 / 真实模式下管理员不建连 / 收到 9003 终止重连"中任何一条。→ 最小修复：**默认管理员不建立 WS 连接**（保持现状 `src/layouts/AdminLayout.tsx:10-50` 无 socket），断连造场改用阻断 1 的"学生身份 + 造场桥"；若必须保留探测器，则须同时满足三条并写入验收：①仅在 `VITE_USE_MOCK` 下建连（真实模式 `if (USE_MOCK)` 直接跳过，写明理由=§3.9-5）；②mock 的"admin 探测分支"需在卡里声明为**与真实不同构的测试专供**并给出不可进入真实构建的证据；③`connect_error` 收到 `9003` 时 `disconnectSocket()` 并禁用重连。**最省事的做法仍是①+删除探测挂载**。
+
+3. **"唯一口径"白名单与计划自身要求互斥，且遗留 #1 缺"仅管理员身份"作用域，会覆盖 §3.9-3 的逐字文案**：验收 `frontend:173` 规定"`git diff --name-only` 与「§2 可改文件白名单（唯一口径）」逐文件一致（多一个或少一个均阻断）"，但该表（`:38-59`）漏了三类**必然出现在 diff 里**的文件——(a) `src/api/types.ts`：`:112` 明写"`pnpm gen:api` 重生成 `types.ts`（0.6.0）"，0.6.0 新增 18 schema 后该文件必然改写，却不在表内；(b) 遗留 #1（`:141`）要求"新增/收敛 `components/` 或 `utils/errors.ts`"并"替换 b2/b3 存量散落处"，而 `src/utils/` 下无 `errors.ts`（现仅 `apiError.ts/format.ts/statusText.ts/delay.ts/routeState.ts/validators.ts`），表内也没有 `src/utils/errors.ts`、`src/utils/apiError.ts` 及实际消费点 `src/pages/product/ProductDetailPage.tsx:129`、`src/hooks/usePayPolling.ts:28`、`src/pages/account/CertificationPage.tsx:343`；(c) 自身 R7 节 `:81` 列入的 `src/api/orders.ts` 与 `order.css` 未进"唯一口径"表（表内只有 `src/pages/order/*` 与 `mock/orders.ts`）→ 判定依据：按字面执行，遗留 #1 与 `gen:api` 都会触发"多一个即阻断"，任务不可交付；R1 已因同类问题判阻断，v2.0 换了个位置复现。附带语义风险：`:141` 要求把 9003 统一映射为「管理员账号无该操作权限」但**未限定"当前用户为 admin"**，而 9003 同时是商品锁定/订单状态冲突/自家商品/收藏重复的业务码，且 §3.9-3 已把订单五入口的 9003 文案**逐字钉死**为「订单当前不可操作，请稍后刷新重试」（`05-管理域.md:332`）——无条件映射会让学生的状态冲突提示变成"管理员无权限"，与契约冲突。→ 最小修复：白名单补 `src/api/types.ts`（注明"仅 `gen:api` 生成，禁止手改"）、`src/utils/errors.ts`、被替换的消费点文件（逐一点名）、`src/api/orders.ts`、`src/pages/order/order.css`；验收把"逐文件一致"改写为"新增/改动文件 ⊆ 白名单，且 `types.ts` 仅允许生成器改写"；遗留 #1 明确"映射仅在 `role===admin` 时生效，非管理员一律透传后端 message"。
+
+> **为何 R8 未发现**：阻断 1/2 源于 R8 自己提出的修复方向（"在 AdminLayout 挂探测器 + mock 用 ban/revoke 触发断连"）——R8 只核到"管理员不建 socket + 无断连通道"为止，没有反向核对**修复方案**是否与 §3.9-5 的握手拒绝语义、以及 mock 单连接模型相容（R8 当时该节尚未定稿为五步链，`role=student→9003` 是 v2.0 新增的钉死项）。阻断 3 属 R8 阻断 3 同型缺陷的新落点：R8 只把"页面需要的新文件"与清单做了差集，没有把"计划自己要求改动的既有文件（`gen:api` 产物、遗留 #1 替换面、R7 引用清单）"与"唯一口径"做交集核验。
+
+### 三、新发现 · 建议
+
+1. **导出写法照抄会编译失败**：`frontend:50`、`:116` 写 `export type { ModerationStatus }`，但 `src/api/types.ts` 无顶层导出——`ModerationStatus` 位于 `components.schemas` 命名空间（`src/api/types.ts:1805`），按现有约定应写 `export type ModerationStatus = components['schemas']['ModerationStatus']`（对照 `src/types/index.ts:31`、`:99-101`）。照抄 `export type { … }` 会 `Cannot find name`，虽被 tsc 兜住，但会浪费一轮修复。
+2. **四分支"造场步骤"仍缺可执行入口，分支 ① 无状态载体**：`:23` 只写"（控制台或开发态控件）"，但前端无任何 `window`/`globalThis` 暴露（`src` 全量无 `window.__`/`globalThis.` 绑定），ESM 导出无法从 DevTools 直接访问，脚本 ①②③ 的"让 `GET /users/me` 此刻返回 1003 / 2006 / 未认证"没有可操作的开关；且 mock 令牌是静态字符串 `mock-token-${id}`（`src/api/mock/auth.ts:190`），**没有 jti/黑名单概念**，分支 ① 的"模拟黑名单命中"无载体。建议在卡里钉死一个开发态桥（如 `window.__b5mock = { ban(userId), unban, setAuthStatus, blocklistCurrentToken, serverDisconnect }`，`import.meta.env.DEV` 门控），并在白名单点名其宿主文件；否则"逐条可复现"仍停留在文字上。
+3. **`active_order_count` 的 mock 来源未要求派生**：`:114` 只要求"含该字段且 >0 种子 ≥1"，而该字段语义是"该商品 `pending_payment/paid` 订单数"（总纲 `:376-377`）。若种子写字面量，演示"取消订单后该商品可删"时列表计数不会变，与后端口径脱节。建议明确"由 `mock/orders.ts` 状态实时计算，禁止硬编码"（与 `:61` 共享源规则同源）。
+4. **撤销认证仍不可量化、警示文案未更新**：`frontend:125` 的警示"其名下在售商品将全部下架"未随 R8 建议 12 修订，`AdminUserItem` 仍只有 `product_count`（总纲 `:371`），破坏性操作前无法预览影响面。可维持"不新增字段"，但应把文案改为可自洽的表述（如"其名下所有在售商品将下架，且需重新认证后才能再次上架"）。
+5. **`suspended`（撤销期暂停）在 b5fe 无任何验收项，且现有 404 页文案会把"可恢复暂停"呈现为"不存在"**：总纲 `:22-23` 新增第三态与四态派生顺序，但 `frontend:169` 只验 `pending` 与 `invalidated`，白名单表 `:58` 对 `mock/conversations.ts` 的用途也只写"pending 只读、墓碑、跨校写"。源码事实：会话详情 404 的文案是硬编码「会话不存在或无权访问」（`src/pages/chat/ChatWindowPage.tsx:83`、`:463`），suspended 会话在窗口打开态被暂停时用户会看到"会话不存在"，而实际是重新认证可恢复——与需求 v1.3"暂停"语义不符（虽防探测要求不能说明原因）。建议：`mock/conversations.ts` 用途补 `suspended` 造场、`:169` 增一条断言（暂停期列表不出现 + 窗口内 WS 拒绝为 `9002`）；若允许改文案，加一句中性引导（如"若近期认证状态有变更，请先完成校园认证后重试"）并把该页纳入白名单；不允许改则至少在建卡时明确"沿用 b4 文案，不承诺解释原因"。
+6. **可达性仍有两条原则未落成勾选项**（R8 建议 16 的 a/b 未采纳）：`frontend:184` 审查重点仍保留"Modal 焦点管理（开聚焦/关还原）"，但验收 `:162-170` 没有对应条目；规范 `00-项目规范.md:87` 强制的加载态 `aria-busy` 亦未进验收。另决策点 16（`:521`）称"图表仍须文本替代与**数值标注**"，v2.0 只钉了文本替代/数值表形态，未说明"数值标注"是否等同数值表，也未要求图上 `label`——建议在 `:164` 明确一句，避免审查时口径争执。
+7. **`3002` 在管理端属误引用**：`frontend:126` 写"`9003/3002` 语义就地提示"，但管理端恢复/删除的拒绝码是 `409/9003`（总纲 `:249-251`、`:265`），`3002` 是 C 端"仅管理员可恢复"的买家侧码，管理员页面不会收到——建议改为 `9003/9002`（404 与状态冲突），避免实现者按错码写分支。
+8. **`mock/schools.ts` 加 `status` 与现有类型不兼容，需先定结构**：白名单 `:46` 要求该文件成为"学校/校区 CRUD 态（含 `status` 字段）"，但现状是 `export const MOCK_SCHOOLS: SchoolWithCampuses[]`（`src/api/mock/schools.ts:10`），而 `SchoolWithCampuses`（`openapi.yaml:4572-4583`）与 `SchoolRef`（`:4230-4243`）**都没有 `status`**，对象字面量多属性会触发 TS 多余属性检查；同时 C 端 `GET /schools` 只返回启用项（`:31-37`）。建议明确"`schools.ts` 内部持有管理态结构（`SchoolManageItem` 形态）+ 导出 C 端投影 `mockListSchools()` 仅启用"，否则实现时要么改契约类型（不允许）要么临时 `as` 绕过（类型纪律）。
+
+### 四、未判断
+
+- 0.6.0 仍未生成（`openapi.yaml:15` = 0.5.0，36 paths / 52 schemas），`student_card_image`（总纲 `:357`）与既有 `AuthApplication.student_card`（`openapi.yaml:4554`）、`AdminProductItem.cover_image`（`:378`）与 `ProductSummary.cover`（`openapi.yaml:4321`）的**命名分叉**本轮仍未收敛；v2.0 未改，R8 也未提（R8 只做了"页面↔契约"的差集，未做"新 schema ↔ 既有同类 schema"的命名横向比对）——建议 b5api 冻结前二选一（复用 `student_card`/`cover` 或明确新名为刻意区分并写入 CHANGELOG）。
+- `suspended` 对 b4 既有聊天代码（`ChatWindowPage` 的 9002 分支、未读 store）的连锁影响未核：这些页面不在 b5fe 白名单内，无法在本卡内闭合。
+- 未运行 `pnpm build` / 浏览器 / 四分支造场脚本；`08f89b26` 只改文档，未产生代码事实。
+
+### 五、总体结论
+
+**建议再修订（不建议现在冻结）。** R8 六项中 4 项彻底消除（B2 共享态、B4 `school` 必填、B5 `aria-current`、B6 图表可达性形态，均可直接勾选验收），2 项部分消除但**各自以更具体的形式残留**，且新增 3 项阻断：#1 mock 只有单连接、`serverDisconnect` 断不到"目标学生"，`:20`/`:167` 的因果链在现有架构下不成立；#2 管理员探测连接与 §3.9-5"管理员 → 9003"直接冲突，真实后端会无限重连、mock 放行则与真实不同构；#3 "唯一口径"白名单与 `gen:api` 产物、遗留 #1 替换面、R7 自身清单互斥，且遗留 #1 无条件映射会覆盖 §3.9-3 逐字文案。三项都不需要改架构之外的返工：#1 改为"学生身份 + 开发态造场桥"（并删掉"管理员操作即断连"的因果）、#2 默认管理员不建 WS（探测器仅在 `USE_MOCK` 下存在或直接删）、#3 补 4 个文件与一条作用域条件，即可进入冻结评审。整体判断：v2.0 的方向是对的（契约条目、裁决落地、白名单趋于收敛），但"造场可执行性"与"白名单自洽"这两类 R1 起就反复出现的问题仍未闭环，建议 v2.1 小修一轮后**再判冻结**。
