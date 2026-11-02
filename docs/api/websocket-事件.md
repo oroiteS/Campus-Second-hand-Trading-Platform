@@ -1,254 +1,125 @@
 # 校园二手交易平台 · WebSocket 事件契约
 
-_版本 v0.2.0（批次 0：连接规范与事件总表；**批次 4 已定稿**：事件字段级 schema、失败语义与房间模型）· 基线：[需求分析](../需求分析.md) v1.1 · 配套：[openapi.yaml](openapi.yaml) 0.5.0 · [CHANGELOG](CHANGELOG.md)_
+_版本 v0.3.0（批次 5）· 基线：[需求分析](../需求分析.md) v1.5 · 配套：[openapi.yaml](openapi.yaml) 0.6.0 · [CHANGELOG](CHANGELOG.md)_
 
----
+## 文档定位
 
-## 📋 文档定位
+Socket.IO 事件契约与 OpenAPI 同为契约源。修订须走独立契约任务及审查；本版沿用 v0.2.0 事件名和载荷，增加会话状态、逐 SID 投递和在线状态口径。聊天使用 Flask-SocketIO 与 socket.io-client 4.x；`typing` 是 P2 预留，不实现。
 
-OpenAPI 无法表达 WebSocket 语义，Socket.IO 事件契约单独成文（见[项目规范](../plan/00-项目规范.md)「API 契约规范」）。本文与 `openapi.yaml` 同为前后端并行开发的唯一事实源，修改规则相同：开发 agent 不得直接改文，修订走 `feat/api/b<批次>-<主题>` 分支 + 审查，并登记 CHANGELOG。
+## 连接与鉴权
 
-**批次 0 固定**：连接与鉴权方式、事件命名规范、错误语义、重连约定、事件总表。
-**批次 4 已定稿（本版 v0.2.0）**：各事件字段级 schema（类型/必填/约束）、失败回执 `message:error` 完整格式、房间模型（connect 自动 join）、图片消息双字段、已读同步事件 `conversation:read`（新增）、重连 REST 补偿——双端实现以本版为唯一事实源。
+- 同源 `/socket.io`，默认 namespace `/`，websocket 优先、polling 兜底；客户端使用 `io('/', {auth: {token: '<JWT>'}})`，不得在 URL 放令牌。
+- 按顺序短路：① JWT 无效/缺失 `1001`、过期 `1002`、已注销或 jti 黑名单 `1003`；② 同一次用户行当前读检查 `status=active`，否则 `2006`；③ 比较 JWT `tv` 与该行 `token_version`，不一致 `1003`；④ `role=student`，否则 `9003`；⑤ `auth_status=approved`，否则 `1004`。必须先 status 后 tv；封禁事务递增 tv，若反序则 2006 不可达。已登记黑名单 jti 仍在 status 前以 1003 拦截；Redis 未命中或故障时 status 后 tv 的检查仍生效。
+- 失败以 `connect_error` 发送 `{code, message}`，不使用 HTTP 状态码。例：被封禁未命中黑名单 `{code:2006,message:'账号已被封禁'}`；黑名单或 tv 失效 `{code:1003,message:'登录已注销，请重新登录'}`；本人未认证为 `1004`。同一令牌相同失效原因 REST/WS 同码。
+- Socket.IO 内置心跳；重连重新完整握手并对每个会话重新授权。服务端不推离线汇总，客户端以 `GET /api/conversations/{id}/messages` 和 `GET /api/conversations` 补偿历史、列表及未读。重连不保证收到在线状态快照；静默 join 不是 ACK。
+- 对允许自动重连的断线，推荐 `reconnection: true`、`reconnectionDelay: 1000`、`reconnectionDelayMax: 10000`（退避从 1 秒至最多 10 秒）；身份或认证不允许时不得盲目重连。
+- 服务端主动断开 `io server disconnect` 不自动重连：暂停聊天并以 `GET /api/users/me` 权威探测。`401/1003` 按令牌失效处理；`403/2006` 按封禁处理；200 且未认证时以完整 profile 更新持久状态并引导认证、保持断开；200 且账号正常、角色为 student、已认证才受控重连一次。网络错误、超时、5xx 或非法响应保持断开并提示可重试，不推断封禁、不清 token、不盲目重连；并发探测、旧回包和重复断连不得触发重复重连或覆盖新身份。
+- Redis `chat:online:{user_id}` 按既有连接维护：连接写 `SET ... EX 60`、每 45 秒续期、断开删除或 TTL 过期。键维护与推送授权独立；键、单连接断开和多连接单次事件均不证明用户整体当前在线状态。
 
-聊天功能自批次 4 落地（`flask-socketio` ↔ `socket.io-client` 4.x）；此前批次的前端不得依赖本文任何 `C → S` 事件。
+## 事件总表
 
----
+载荷为 JSON 对象；`int64` 为 JSON number，`?` 可省略；`ImageRef` 与 REST 同形 `{id,url}`。不新增 presence 接口、事件或字段。
 
-## 🔌 连接规范
+| 方向 | 事件 | 载荷 |
+| --- | --- | --- |
+| C → S | `connect` | `auth: {token}` |
+| C → S | `conversation:join` | `{conversation_id}` |
+| C → S | `message:send` | `{client_msg_id,conversation_id,content_type,content,image_id}` |
+| S → C | `message:new` | `{conversation_id,message_id,sender_id,content_type,content,image,created_at}` |
+| S → C | `message:ack` | `{client_msg_id,message_id,conversation_id,created_at}` |
+| S → C | `message:error` | `{code,message,client_msg_id?,conversation_id?}` |
+| C → S | `message:read` | `{conversation_id,last_message_id}` |
+| S → C | `conversation:read` | `{conversation_id,reader_id,last_read_message_id,read_at}` |
+| S → C | `presence:update` | `{user_id,online}` |
+| C → S | `typing` | `{conversation_id}`，P2 不实现 |
 
-| 项 | 约定 |
-| --- | --- |
-| 端点 | 同源 `/socket.io`（开发期由 Vite 代理转发至后端，与 `/api` 代理同规则；代理需 `ws: true` 支持 WebSocket 升级） |
-| 命名空间 | 默认命名空间 `/`，不使用自定义 namespace |
-| 传输 | Socket.IO 默认（`websocket` 优先，`polling` 兜底升级） |
-| 握手鉴权 | `io(url, { auth: { token: "<JWT>" } })`；令牌与 REST 接口同一套签发（批次 1） |
-| 鉴权失败 | 服务端拒绝连接，客户端收到 `connect_error`，载荷 `{ code, message }`——WS 不适用 HTTP 状态码，仅携带业务码；负向码复用 REST 错误码：`1001` / `1002` / `1003`（令牌缺失或无效 / 已过期 / 已注销）、`2006`（账号已被封禁）、`9003`（管理员无聊天能力）、`1004`（未通过校园认证），判定顺序见下方校验链 |
-| 心跳 | Socket.IO 内置 ping/pong；应用层不另发心跳事件 |
-| 在线状态 | 服务端以 Redis 在线键 `chat:online:{user_id}`（`SET … "1" EX 60`）维护：连接级后台任务每 45 秒 `EXPIRE` 续期，`disconnect` 时 `DEL`，键过期即离线；对端经 `presence:update` 感知（或前端对在线标记超时判定）；契约层面前端不自行维护在线表 |
-| 断线重连 | 客户端 `reconnection: true`（默认退避 1s → 10s）；重连成功后服务端**重新执行完整握手校验链 + 重新自动 join**（见「房间模型」）；离线期间漏收消息一律经 REST 补偿（见下文） |
+## 字段与行为
 
-### 握手校验链（v0.2.0 定稿，顺序判定）
+### `conversation:join`（C → S）
 
-连接建立时服务端按以下顺序校验，任一步失败即拒绝连接（客户端收到 `connect_error`，载荷 `{ code, message }`）：
+`conversation_id` 必填 int64。可写有效会话重复 join 幂等；非成员、墓碑或对端视角 suspended 返回 `message:error 9002`，pending 返回 `9003`，均不 join。房间仅内部细节，不是授权或投递成功证明。
 
-1. **JWT 有效**：无效 / 过期 / 已注销（`jti` 黑名单）→ `code: 1001` / `1002` / `1003`；
-2. **账号状态 `users.status = active`**：封禁账号 → `code: 2006`；
-3. **角色 `role = student`**：管理员无聊天能力 → `code: 9003`（与 REST 会话接口「管理员一律 9003」同族口径）；
-4. **认证状态 `auth_status = approved`**：未通过校园认证 → `code: 1004`（AC-02 最硬准入线，聊天与商品域同口径，不存在「已登录未认证可用」的中间态）。
+### `message:send`（C → S）
 
-### 断线重连与离线补偿（v0.2.0 定稿）
+| 字段 | 类型 | 约束 |
+| --- | --- | --- |
+| `client_msg_id` | string | 必填，≤64 字符；ack/error 原样回带 |
+| `conversation_id` | int64 | 必填，会话双方且当前可写 |
+| `content_type` | `text` / `image` | 必填 |
+| `content` | string / null | text 必填 1–2000 字符；image 必须 null |
+| `image_id` | int64 / null | image 必填，须为本人 purpose=image_message 的合法图片；text 必须 null |
 
-- 服务端**不做离线汇总推送**（不缓存离线消息队列、无「离线未读汇总」事件）；
-- 重连成功后前端以 REST 补偿拉齐状态：`GET /api/conversations/{id}/messages` 补拉各会话历史 + `GET /api/conversations` 刷新会话列表与未读数；
-- `client_msg_id` 去重标识（见 `message:send`）仅保证单条消息的 ack / error 对账，不提供离线重放。
+`client_msg_id` 由客户端生成（推荐 UUID），仅用于单条消息与 ack/error 的本地对账关联；不能仅凭它声称服务端幂等、去重保证或离线重放。
 
-握手最小示例（前端）：
+字段错误 `9001`；墓碑、非成员、对端视角 suspended `9002`；pending `9003`。入口即拒，不写库、不新授权推送对端。消息落库 commit 后才更新 Redis 与投递；Redis 失败仅日志，MySQL 权威。
 
-```ts
-const socket = io('/', {
-  auth: { token: authStore.token },
-  reconnection: true,
-  reconnectionDelay: 1000,
-  reconnectionDelayMax: 10_000,
-});
-socket.on('connect_error', (err) => {
-  // err.data 形如 { code: 1004, message: '请先完成校园认证' }
-});
+pending 中发送的示例回执（仅发起 SID，对端不收到新授权 `message:new`）：
+
+```json
+{"client_msg_id":"msg-1","conversation_id":501,"code":9003,"message":"会话当前不可操作，请稍后刷新重试"}
 ```
 
----
+对端视角的墓碑会话 join 返回 `message:error`，例如：
 
-## 📛 事件命名规范
+```json
+{"conversation_id":501,"code":9002,"message":"会话不存在"}
+```
 
-- 命名 `<域>:<动作>`，全小写，单词间下划线；与需求分析事件表一致，新增事件不得与之冲突（批次 4 新增的 `conversation:read` 遵循此规则）。
-- 方向约定：`C → S` 为请求/上报类，`S → C` 为推送/回执类；服务端不发起 `C → S` 命名的事件。
-- 需要确认的 `C → S` 事件，服务端以对应回执事件应答（`message:send` → `message:ack`）；校验失败以 `message:error` 回执（v0.2.0 定稿，见「失败语义」）。
-- 载荷一律为 JSON 对象（非数组、非原始类型），字段名 snake_case，与 REST 契约同风格。
+### `message:read`（C → S）
 
----
+`conversation_id`、`last_message_id` 必填；后者 int64 或 null，null 表示该会话最新消息。将对方发给本人、id 不大于截止值的未读消息置已读，与 REST `POST /api/conversations/{id}/read` 同义；成功后经门控向授权对端推 `conversation:read`。pending 拒绝 `9003`；墓碑或对端视角 suspended 拒绝 `9002`；不写已读。
 
-## 🧾 事件总表
+### 服务端事件（S → C）
 
-基线来自需求分析「接口契约」章节；**载荷为 v0.2.0 定稿**，字段级 schema 见下节。
+- `message:new`：`conversation_id/message_id/sender_id` 为 int64，`content_type` 为 text/image，`content` 文本或 null，`image` 为 ImageRef 或 null，`created_at` 为含 `+08:00` 偏移的 date-time。文本与图片的 content/image 分别为原文/null、null/ImageRef；仅向经会话门控授权的对端 SID 投递。
+- `message:ack`：`client_msg_id` string、`message_id` 和 `conversation_id` int64、`created_at` date-time；只发起者 SID。
+- `message:error`：`code` 整数、`message` 字符串，`client_msg_id` 与 `conversation_id` 可选，仅发起者本人 SID。`9001` 字段错误，`9002` 不存在/不可访问，`9003` 状态冲突或管理员无聊天能力；pending 的 `9003` 文案为「会话当前不可操作，请稍后刷新重试」，不暴露原因。已关闭或不具备接收条件的 SID 不因回执复活。
+- `conversation:read`：`conversation_id`、`reader_id`、`last_read_message_id` 均 int64，`read_at` date-time；授权对端将自己发出的、id 不大于截止值的消息显示已读。
+- `presence:update`：`user_id` int64，`online` boolean；分别表示收到上线或下线信号，并非当前状态快照或多连接实时聚合。仅按实际事件时机，逐会话、逐目标 SID 授权投递。
 
-| 方向 | 事件 | 载荷（定稿） | 状态 |
-| --- | --- | --- | --- |
-| C → S | `connect`（握手内置） | `auth: { token }` | v0.2.0 已定稿 |
-| C → S | `conversation:join` | `{ conversation_id }` | v0.2.0 已定稿（幂等 no-op） |
-| C → S | `message:send` | `client_msg_id`、`conversation_id`、`content`、`content_type`、`image_id` | v0.2.0 已定稿 |
-| S → C | `message:new` | `conversation_id`、`message_id`、`sender_id`、`content`、`content_type`、`image`、`created_at` | v0.2.0 已定稿 |
-| S → C | `message:ack` | `client_msg_id`、`message_id`、`conversation_id`、`created_at` | v0.2.0 已定稿 |
-| S → C | `message:error` | `code`、`message`、`client_msg_id?`、`conversation_id?` | v0.2.0 已定稿（失败回执） |
-| C → S | `message:read` | `conversation_id`、`last_message_id`（null = 最新） | v0.2.0 已定稿 |
-| S → C | `conversation:read` | `conversation_id`、`reader_id`、`last_read_message_id`、`read_at` | v0.2.0 已定稿（**批次 4 新增事件**） |
-| S → C | `presence:update` | `user_id`、`online` | v0.2.0 已定稿 |
-| C → S | `typing` | `conversation_id` | ❌ **P2 不实现**（FR-CHT-08），仅预留命名 |
+## 会话状态与下行门控
 
-关于 `typing`：需求基线明确 P2 本期不实现、功能点从界面移除。任何一端不得实现或依赖该事件；预留命名仅为避免未来复用相近名称造成歧义。
+按顺序判定：① `invalidated_at` 非空为 invalidated，永久不可读写、列表不显示；② 任一方未 approved 为 suspended，仍 approved 的对端会话资源和 join/send/read 返回 `9002`，被撤销方本人在 REST 准入返回 `403/1004`、WS 握手 `1004`，同校重新认证后恢复，异校认证转永久墓碑；③ `history_audit_state=pending` 为只读，列表/历史可读，join/send/read 均返回 `9003`；④ 其余正常。invalidated、suspended 对已认证对端和 pending 的业务推送均不可新授权提交。pending 双方两个方向均不新授权提交 `message:new`、`conversation:read` 或 `presence:update`，无论上线/下线、连接/断开或多 SID。该限制不阻止发起者本人现有 `message:error` 回执，Redis 键维护继续，其他单独授权会话不受影响；不得借另一个会话绕过受限会话。
 
-会话与消息的业务约束（REST 侧配套）：会话为用户对维度（`user_a_id < user_b_id` 唯一），同一对用户全局一条会话线；历史消息分页经 `GET /api/conversations/{id}/messages` 拉取（批次 4 已落地），断线期间漏收的消息以该 REST 接口补偿，不依赖 WebSocket 重放。
+对每个会话从权威双方用户 ID 及单进程共享连接注册表枚举双方全部活跃 SID，按事件本来的受众筛选；每个目标独立当前读双方身份、成员、学校、状态及 SID，并核用户、会话和 SID 的不可回绕世代与连接状态后逐 SID 直投。异常、不明或世代不一致 fail closed 并告警。禁止裸 room broadcast，也不能以旧房间、join 清单、缓存或 `can_write` 替代授权。门控锁内不得等待 DB、join、disconnect 或可重入回调；检查到传输提交的安全性须经真实 threading E1 实验及生产同模块验证，无法证明即阻塞发布。
 
----
+「零下行」指门控生效后不产生新的授权传输提交，不包括请求者本人错误回执。尚在服务端队列、未交传输层的旧世代项必须在最终提交前重验并拒绝；verified 期间已合法交传输层的帧可能在 pending 生效后晚到同一仍有效 SID，不可撤回，不把客户端收包时间当作服务端新授权。已失效身份、连接或旧 SID 回调不得复活。其他受限态同样适用此传输边界；E1 必须证明最终提交与关门/世代递增的原子排序。
 
-## 📐 事件字段级 schema（v0.2.0 定稿）
+人工核验 pending→verified 在停服维护窗口完成，排空旧 SID 后核验、重启并使用新 SID 完整握手和授权，补拉历史/能力及列表；不声称原 SID 跨停服存活。在线 suspended→同校重新认证恢复另按逐 SID 授权处理。不存在基于重连自动补发在线快照的承诺。
 
-`int64` 为 JSON number（与 REST 同口径）；`?` 后缀表示可选字段；`ImageRef` 即 REST 契约 `components/schemas/ImageRef`（`{ id, url }`，`url` 经图片 Cookie 通道 `<img>` 直接可渲染）。
+## 在线状态显示与迟到帧
 
-### C → S
+当前无有效实时信息时显示「未知」，不凭无事件、超时或 Redis 键缺失推断离线。合法收到的 `presence:update` 仅可作为标明**客户端本机接收时间**的「最近观测」历史信号；该时间不是服务端发生时间、最后实际在线时间，不证明对端当时或当前状态、多标签聚合或授权资格。不能用其代替 `can_write`，也不能从 `can_write=false`、9003 或事件缺失推断 pending。未收到可信事件、断线、切号或来源失效时保持未知；重连、历史/列表补偿和离线核验后重启不保证初始在线快照或补发。
 
-#### `conversation:join`
+当前会话已由权威 REST 404/9002 确认不可读、本人 1004 或身份失效时，客户端关闭相应可读资格并清除消息、列表增量、历史 presence 和未读贡献；即使先前合法提交的帧晚到也不得复活展示或触发已读。尚未授权可读的会话事件最多触发鉴权重查，不直接插入或授权；只有新可读世代的权威历史 200 才恢复展示。pending 的 `can_write=false` 或通用 9003 不证明不可读。
 
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `conversation_id` | int64 | ✅ | 会话 id；仅会话双方可进房，失败 emit `message:error`（code 9002）；重复 join 幂等无害（见「房间模型」） |
+## 失败、房间与时序
 
-#### `message:send`
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `client_msg_id` | string（≤64 字符） | ✅ | 客户端生成的去重标识（推荐 UUID）；`message:ack` / `message:error` 原样回带，用于本地对账 |
-| `conversation_id` | int64 | ✅ | 目标会话 id；须为会话双方，否则 `message:error`（code 9002） |
-| `content_type` | `"text"` \| `"image"` | ✅ | 消息类型（REST `ChatContentType` 枚举，0.1.0 沿用） |
-| `content` | string \| null | 条件 | `content_type=text` 时**必填，1–2000 字符**；`=image` 时**必须为 null** |
-| `image_id` | int64 \| null | 条件 | `content_type=image` 时**必填**：本人 `purpose=image_message` 上传（`POST /api/uploads`）返回的图片 id；`=text` 时须为 null |
-
-校验失败 → `message:error`（code 9001 / 9002 / 9003），**不落库、不推送对端**。
-
-> 🖼 **图片消息载荷定稿**：WS 与 REST 统一 `content` + `image` 双字段——上行只带 `image_id`（`content` 必须为 null），下行 `content` 为 `null`、`image` 携带 `ImageRef`（`<img>` 经图片 Cookie 通道直接渲染）。DB 沿 ER 图仅 `content` 一列，图片消息存 `image_id` 十进制字符串，服务端序列化时组装 `ImageRef`（与 b3「与 ER 图一致，不增冗余列」先例同口径）。
-
-#### `message:read`
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `conversation_id` | int64 | ✅ | 会话 id；仅会话双方 |
-| `last_message_id` | int64 \| null | ✅ | 已读截止消息 id；**null = 该会话最新消息**。服务端把「对方发给我」且 `id ≤ last_message_id` 且未读的消息置已读（与 REST `POST /api/conversations/{id}/read` 同语义，单事务） |
-
-> `message:read`（WS）与 `POST /api/conversations/{id}/read`（REST）为同一已读语义的两个入口，前端进入会话窗口用其一即可；处理完成后均向会话房间 emit `conversation:read`。
-
-#### `typing`
-
-❌ P2 不实现：双端不得实现或依赖；基线载荷 `conversation_id` 仅为命名预留记录。
-
-### S → C
-
-#### `message:new`（推送给会话房间内对端）
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `conversation_id` | int64 | 所属会话 |
-| `message_id` | int64 | 服务端落库后的消息 id（对应 REST `ChatMessage.id` / `ChatMessagePreview.message_id`） |
-| `sender_id` | int64 | 发送者用户 id |
-| `content_type` | `"text"` \| `"image"` | 消息类型 |
-| `content` | string \| null | 文本消息为原文（1–2000 字符）；图片消息为 null |
-| `image` | ImageRef \| null | 图片消息为图片引用（Cookie 通道可渲染）；文本消息为 null |
-| `created_at` | date-time | 服务端落库时间（ISO 8601，+08:00） |
-
-> 字段与 REST `ChatMessagePreview` / `ChatMessage` **逐一对齐**（`message_id` ↔ `id`，其余同名同义）；前端可同一套渲染逻辑复用于实时消息与历史消息。
-
-#### `message:ack`（仅回发给发送者本人）
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `client_msg_id` | string | 原样回带 |
-| `message_id` | int64 | 服务端落库后的消息 id |
-| `conversation_id` | int64 | 所属会话 |
-| `created_at` | date-time | 服务端落库时间（ISO 8601，+08:00） |
-
-#### `message:error`（失败回执，仅发给触发者本人）
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `code` | int | 业务错误码，**复用 REST 错误码**：`9002` 非会话双方 / 会话不存在、`9001` 字段校验（含消息体校验）、`9003` 管理员；语义见 `openapi.yaml` 错误码表 |
-| `message` | string | 面向用户的中文提示（与 REST 同码同文案口径） |
-| `client_msg_id` | string（可选） | `message:send` 失败时原样回带，用于定位是哪一条消息失败 |
-| `conversation_id` | int64（可选） | 可定位会话时携带 |
-
-#### `conversation:read`（批次 4 新增；推送给会话房间内对端）
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `conversation_id` | int64 | 所属会话 |
-| `reader_id` | int64 | 执行已读上报的用户 id（即消息接收方） |
-| `last_read_message_id` | int64 | 已读截止消息 id；对端把 `message_id ≤ last_read_message_id` 且**自己发送**的消息渲染为已读 |
-| `read_at` | date-time | 上报时间（ISO 8601，+08:00） |
-
-#### `presence:update`
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `user_id` | int64 | 状态变化用户 id |
-| `online` | boolean | 上线 true / 离线 false；推送范围 = 该用户**全部会话房间**（connect / disconnect 各一次；在线键过期即离线，对端亦可前端超时判定） |
-
----
-
-## ❗ 失败语义（v0.2.0 定稿）
-
-- 任何 `C → S` 事件校验失败，服务端向**发送者本人** emit `message:error`，`code` / `message` 与 REST 错误矩阵**逐字一致**（`9002` 非会话双方 / 会话不存在、`9001` 字段校验、`9003` 管理员）；
-- `message:send` 校验失败**不落库、不推送对端**；`conversation:join` 校验失败不进房；
-- WS 事件**不存在部分成功**：MySQL 落库成功后才更新 Redis 缓存与 emit；Redis 失败降级仅日志（消息已持久化，MySQL 权威）；
-- HTTP 状态码不适用于 WS：`message:error` 与 `connect_error` 载荷仅携带 `code` + `message`（及可选定位字段）。
-
----
-
-## 🚪 房间模型（v0.2.0 定稿）
-
-- 房间名 `conv:{conversation_id}`（Socket.IO room，默认命名空间内，会话 id 即数据库会话 id）；
-- **connect 成功时服务端自动把该连接 join 其全部会话房间**（一次查询）——前端任意页面可实时收 `message:new` / `conversation:read` / `presence:update`（会话列表角标实时性依赖此设计）；
-- `conversation:join` 事件保留且**幂等 no-op**：重复 join / 重复连接 join 同房均无害；权限校验仅会话双方，失败 emit `message:error`（code 9002）；
-- 未读数清零通知：`message:read` 处理完成后向**会话房间**（即对端）emit `conversation:read`，对端把 `message_id ≤ last_read_message_id` 且自己发送的消息标为已读；
-- `presence:update` 推送范围 = 该用户全部会话房间（connect / disconnect 各一次）。
-
----
-
-## 🔄 连接与收发时序（v0.2.0 定稿载荷）
+错误只发请求者，`message:send` 校验失败不落库、不新推对端；`join` 校验失败不进房。房间名可为 `conv:{conversation_id}`，但连接后仅在会话授权允许时参与内部房间；重复 join 不产生权限，所有下行仍逐 SID 门控。已读 commit 后经门控向对端同步，不向全部房间裸广播。
 
 ```mermaid
 sequenceDiagram
-    accTitle: WebSocket 连接与消息收发定稿时序（v0.2.0）
-    accDescr: 客户端握手携带 JWT 经四步校验链接入并自动加入全部会话房间，随后演示文本消息发送、对端实时推送、发送回执与已读上报经 conversation:read 同步对端的完整链路。
-
-    participant C as 💬 发送方客户端
-    participant W as 🌐 Socket.IO 服务
-    participant P as 👤 对端客户端
-    participant D as 💾 MySQL
-    participant R as ⚡ Redis
-
-    C->>W: connect（auth: { token }）
-    W->>W: 四步握手校验链（JWT → active → student → approved）
-    W-->>C: connect 确认（失败 → connect_error { code, message }）
-    W->>R: SET chat:online:{user_id} "1" EX 60（每 45 秒 EXPIRE 续期）
-    W->>W: 自动 join 该用户全部会话房间
-    W-->>P: presence:update（user_id, online = true）
-    C->>W: message:send（client_msg_id, conversation_id, content, content_type, image_id）
-    W->>W: 校验失败 → message:error { code, message, client_msg_id }（不落库、不推送）
-    W->>D: 消息落库 MySQL
-    W->>R: 更新 recent / meta 缓存（失败仅日志，MySQL 权威）
-    W-->>P: message:new（conversation_id, message_id, sender_id, content, content_type, image, created_at）
-    W-->>C: message:ack（client_msg_id, message_id, conversation_id, created_at）
-    P->>W: message:read（conversation_id, last_message_id）
-    W->>D: read_at 批量落库（单事务）+ meta 未读清零
-    W-->>C: conversation:read（conversation_id, reader_id, last_read_message_id, read_at）
+    accTitle: 授权会话连接与消息投递
+    accDescr: 握手五步后按会话与 SID 授权，在线键维护独立，消息和已读提交后逐 SID 投递。
+    participant C as 客户端
+    participant W as Socket.IO
+    participant D as MySQL
+    participant R as Redis
+    participant P as 授权对端
+    C->>W: connect token
+    W->>W: JWT / status / tv / role / approved
+    W->>R: 在线键维护
+    W->>W: 会话与 SID 当前授权
+    W-->>P: presence:update（仅实际触发且授权）
+    C->>W: message:send
+    W->>D: 校验并提交消息
+    W->>W: 最终逐 SID 门控
+    W-->>P: message:new
+    W-->>C: message:ack
+    P->>W: message:read
+    W->>D: 提交已读
+    W->>W: 最终逐 SID 门控
+    W-->>C: conversation:read
 ```
 
-> 上图中 `D`（MySQL）与 `R`（Redis）为服务端内部依赖，仅用于说明持久化与缓存归属，不属于事件契约。
-
----
-
-## 📐 批次 4 定稿清单（v0.2.0 已全部定稿）
-
-以下事项已在 v0.2.0 敲定；保留本清单作历史记录（~~划线~~为原始待定问题，▸ 后为定稿结论与落点）：
-
-1. ~~各事件字段级 schema：类型、必填、约束（如文本长度上限）、示例与反例。~~ ▸ 已定稿：见「事件字段级 schema」节——文本 `content` 1–2000 字符、`client_msg_id` UUID ≤64 字符、`image_id` 仅 image 态必填等。
-2. ~~失败回执：`message:error`（拟名）的载荷格式与错误码取值（复用 REST 错误码段）。~~ ▸ 已定稿：拟名转正 `message:error`，载荷 `{ code, message, client_msg_id?, conversation_id? }`，码与 REST 错误矩阵逐字一致；见「失败语义」节。
-3. ~~房间模型：`conversation:join` 的权限校验（仅会话双方）、重复 join 的幂等语义。~~ ▸ 已定稿：connect 自动 join 该用户全部会话房间；`conversation:join` 保留且幂等 no-op；权限校验仅会话双方（失败 `message:error` 9002）；见「房间模型」节。
-4. ~~未读数同步：`message:read` 后对端与本人的通知事件形态。~~ ▸ 已定稿：**新增 S→C `conversation:read` 事件**（对端已读态渲染；需求事件表无对应事件，按 `<域>:<动作>` 命名补全）；本人侧以 REST `POST /api/conversations/{id}/read` 响应体 `{ unread_count: 0, … }` 确认。
-5. ~~图片消息：`content_type = image` 时 `content` 携带 `ImageRef`（REST 契约已定义）还是 image_id。~~ ▸ 已定稿：双字段——上行 `message:send` 传 `image_id`（`content` 必须为 null），下行 `message:new` 与 REST 统一 `content`(null) + `image`(ImageRef)；DB 仅 `content` 一列存 `image_id` 十进制字符串，序列化组装 `ImageRef`；见「图片消息载荷定稿」。
-6. ~~重连后状态恢复：是否需要服务端推送离线期间的未读汇总。~~ ▸ 已定稿：**不做离线汇总推送**，一律 REST 补偿——`GET /api/conversations/{id}/messages` 拉历史 + `GET /api/conversations` 刷新未读数；见「断线重连与离线补偿」节。
-
----
-
-## 🔄 变更规则
-
-- 与 `openapi.yaml` 同步演进：任何修订走 `feat/api/b<批次>-<主题>` 分支 + 审查循环，合并后在 [CHANGELOG](CHANGELOG.md) 登记（版本、日期、批次、影响端、摘要）。
-- 前端 `socket.io-client` 封装位于 `src/api/`（与 REST 客户端同层），事件名以本文为源，不得硬编码散落各组件。
+批次 4 的事件字段、图片双字段和 REST 离线补偿保留；原 v0.2.0「自动加入全部会话房间」「向全部房间广播 presence」「超时判断对端离线」仅为历史口径，均被本版替代。契约修订与审查规则见[项目规范](../plan/00-项目规范.md)。
