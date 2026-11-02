@@ -47,9 +47,10 @@ export function CertificationQueuePage() {
       </Card>)}
     </div>
     {data && <Pagination current={page} pageSize={20} total={data.total} onChange={setPage} showSizeChanger={false} />}
-    <Modal title="驳回认证申请" open={reject !== null} confirmLoading={busy} onCancel={() => !busy && setReject(null)} onOk={() => { if (reject) void submit(reject, 'reject') }} okText="确认驳回" cancelText="取消">
+    <Modal title="驳回认证申请" destroyOnHidden open={reject !== null} confirmLoading={busy} onCancel={() => !busy && setReject(null)} onOk={() => { if (reject) void submit(reject, 'reject') }} okText="确认驳回" cancelText="取消">
       <label htmlFor="reject-reason">驳回原因（必填，1–200 字）</label>
-      <Input.TextArea id="reject-reason" value={reason} onChange={e => setReason(e.target.value)} maxLength={200} showCount required aria-invalid={Boolean(message)} aria-describedby={message ? 'reject-error' : undefined} />
+      <Input.TextArea id="reject-reason" autoFocus value={reason} onChange={e => setReason(e.target.value)} required aria-invalid={Boolean(message)} aria-describedby={message ? 'reject-count reject-error' : 'reject-count'} />
+      <p id="reject-count">{Array.from(reason).length}/200 字</p>
       {message && <p id="reject-error" role="alert">{message}</p>}
     </Modal>
   </section>

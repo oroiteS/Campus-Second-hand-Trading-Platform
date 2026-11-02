@@ -20,3 +20,15 @@
   max-width: 100%;
   overflow-x: auto;
 }
+
+@media (max-width: 767px) {
+  .admin-layout__nav {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .admin-layout__nav li {
+    flex: none;
+    white-space: nowrap;
+  }
+}

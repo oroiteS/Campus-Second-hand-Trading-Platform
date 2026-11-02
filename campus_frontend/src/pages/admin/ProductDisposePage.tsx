@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Button, Input, Modal, Popconfirm, Select, Space, Table, Tag, Tooltip } from 'antd'
+import { Button, Input, Modal, Popconfirm, Select, Space, Table, Tabs, Tag, Tooltip } from 'antd'
 import { deleteAdminProduct, listAdminProducts, listSchools, takedownProduct } from '../../api/admin'
 import type { components, operations } from '../../api/types'
 import { PageHeader } from '../../components/PageHeader'
@@ -43,11 +43,11 @@ export function ProductDisposePage() {
   }
   return <section aria-busy={fetching || busy}>
     <PageHeader title="商品处置" description="查看商品和敏感词复核状态" />
+    <Tabs aria-label="商品队列" activeKey={moderation === 'pending_review' ? 'pending' : 'all'} onChange={key => { setModeration(key === 'pending' ? 'pending_review' : undefined); setPage(1) }} items={[{ key: 'all', label: '全部商品' }, { key: 'pending', label: '待复核' }]} />
     <Space wrap>
       <label htmlFor="product-school">学校</label><Select id="product-school" allowClear placeholder="全部学校" value={school} onChange={v => { setSchool(v); setPage(1) }} options={schools.data?.map(s => ({ value: s.id, label: s.name }))} />
       <label htmlFor="product-status">商品状态</label><Select id="product-status" allowClear placeholder="全部状态" value={status} onChange={v => { setStatus(v); setPage(1) }} options={Object.entries(PRODUCT_STATUS_TEXT).filter(([value]) => value !== 'deleted').map(([value, label]) => ({ value, label }))} />
       <label htmlFor="product-moderation">复核状态</label><Select id="product-moderation" allowClear placeholder="全部复核状态" value={moderation} onChange={v => { setModeration(v); setPage(1) }} options={Object.entries(MODERATION_STATUS_TEXT).map(([value, label]) => ({ value, label }))} />
-      <Button onClick={() => { setModeration('pending_review'); setPage(1) }}>待复核队列</Button>
       <label htmlFor="product-keyword">关键词</label><Input id="product-keyword" value={keyword} onChange={e => setKeyword(e.target.value)} maxLength={100} />
     </Space>
     {schools.error && <p role="alert">学校加载失败：{schools.error} <Button onClick={schools.retry}>重试</Button></p>}
@@ -65,6 +65,6 @@ export function ProductDisposePage() {
         </Space> },
       ]} />
     </div>
-    <Modal title={dialog?.action === 'delete' ? '删除商品' : '强制下架'} open={dialog !== null} confirmLoading={busy} onCancel={() => !busy && setDialog(null)} onOk={submit} okText="确认" cancelText="取消"><label htmlFor="product-reason">处置原因（必填，1–200 字）</label><Input.TextArea id="product-reason" value={reason} onChange={e => setReason(e.target.value)} maxLength={200} showCount required aria-invalid={Boolean(message)} aria-describedby={message ? 'product-reason-error' : undefined} />{message && <p id="product-reason-error" role="alert">{message}</p>}</Modal>
+    <Modal title={dialog?.action === 'delete' ? '删除商品' : '强制下架'} destroyOnHidden open={dialog !== null} confirmLoading={busy} onCancel={() => !busy && setDialog(null)} onOk={submit} okText="确认" cancelText="取消"><label htmlFor="product-reason">处置原因（必填，1–200 字）</label><Input.TextArea id="product-reason" autoFocus value={reason} onChange={e => setReason(e.target.value)} required aria-invalid={Boolean(message)} aria-describedby={message ? 'product-reason-count product-reason-error' : 'product-reason-count'} /><p id="product-reason-count">{Array.from(reason).length}/200 字</p>{message && <p id="product-reason-error" role="alert">{message}</p>}</Modal>
   </section>
 }
