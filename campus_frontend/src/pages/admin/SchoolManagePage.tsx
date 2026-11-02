@@ -1,0 +1,82 @@
+import { useCallback, useEffect, useState } from 'react'
+import { Alert, Button, Card, Form, Input, Modal, Select, Space, Switch, Table, Tag } from 'antd'
+import { createSchool, importSchools, listSchools, updateSchool } from '../../api/admin'
+import { ApiError } from '../../api/http'
+import type { components } from '../../api/types'
+import csvTemplate from '../../assets/school-import-template.csv?url'
+import xlsxTemplate from '../../assets/school-import-template.xlsx?url'
+import './SchoolManagePage.css'
+
+type School = components['schemas']['SchoolManageItem']
+type InputBody = components['schemas']['SchoolUpsertInput']
+type Campus = { id?: number; name: string; status?: 'enabled' | 'disabled' }
+type Values = { name: string; multi_campus: boolean; campuses?: Campus[]; merge_campus_id?: number }
+type ImportResult = components['schemas']['SchoolImportResult']
+
+export default function SchoolManagePage() {
+  const [schools, setSchools] = useState<School[]>([])
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [importError, setImportError] = useState('')
+  const [result, setResult] = useState<ImportResult | null>(null)
+  const [editing, setEditing] = useState<School | null>(null)
+  const [open, setOpen] = useState(false)
+  const [form] = Form.useForm<Values>()
+  const multi = Form.useWatch('multi_campus', form)
+  const campuses = Form.useWatch('campuses', form) || []
+  const merging = !!editing?.multi_campus && multi === false
+  const load = useCallback(async () => {
+    setLoading(true); setError('')
+    try { setSchools(await listSchools()) } catch (e) { setError(e instanceof Error ? e.message : '加载失败') } finally { setLoading(false) }
+  }, [])
+  useEffect(() => { void load() }, [load])
+  const begin = (school: School | null) => {
+    setEditing(school); form.resetFields(); form.setFieldsValue(school ? { name: school.name, multi_campus: school.multi_campus, campuses: school.campuses.map(c => ({ ...c })) } : { name: '', multi_campus: false, campuses: [] }); setOpen(true)
+  }
+  const showError = (e: unknown) => {
+    if (e instanceof ApiError && e.code === 9001 && e.data && typeof e.data === 'object' && 'fields' in e.data && typeof e.data.fields === 'object' && e.data.fields) {
+      const fields = e.data.fields as Record<string, unknown>
+      const known = ['name', 'multi_campus', 'campuses', 'merge_campus_id'] as const
+      form.setFields(known.filter(name => fields[name] != null).map(name => ({ name, errors: [String(fields[name])] })))
+    }
+    setError(e instanceof Error ? e.message : '操作失败')
+  }
+  const save = async (values: Values) => {
+    if (merging && !values.campuses?.some(c => c.id === values.merge_campus_id)) { form.setFields([{ name: 'merge_campus_id', errors: ['请选择提交集合中的保留校区'] }]); return }
+    const body = { name: values.name, multi_campus: values.multi_campus, ...(values.multi_campus || merging ? { campuses: values.campuses || [] } : {}), ...(merging ? { merge_campus_id: values.merge_campus_id } : {}) } as InputBody
+    setBusy(true); setError('')
+    try { if (editing) await updateSchool(editing.id, body); else await createSchool(body); setOpen(false); await load() } catch (e) { showError(e) } finally { setBusy(false) }
+  }
+  const toggle = async (school: School, checked: boolean) => {
+    setBusy(true); setError('')
+    const body = { name: school.name, multi_campus: school.multi_campus, status: checked ? 'enabled' : 'disabled', ...(school.multi_campus ? { campuses: school.campuses } : {}) } as InputBody
+    try { await updateSchool(school.id, body); await load() } catch (e) { showError(e) } finally { setBusy(false) }
+  }
+  const upload = async (file: File) => {
+    setImportError(''); setResult(null)
+    if (!/\.(csv|xlsx)$/i.test(file.name)) { setImportError('请选择 CSV 或 XLSX 文件'); return }
+    if (file.size > 2 * 1024 * 1024) { setImportError('9001：文件超过 2MB 限制'); return }
+    setBusy(true)
+    try { setResult(await importSchools(file)); await load() } catch (e) { setImportError(e instanceof ApiError && e.code === 6001 ? `6001：文件解析失败、表头错误或数据超过 1000 行。${e.message}` : e instanceof ApiError && e.code === 9001 ? `9001：文件大小或参数不符合要求。${e.message}` : e instanceof Error ? e.message : '导入失败') } finally { setBusy(false) }
+  }
+  return <section className="school-manage" aria-busy={loading || busy}>
+    <header><h1>学校管理</h1><Button type="primary" onClick={() => begin(null)}>新增学校</Button></header>
+    {error && <Alert type="error" role="alert" message={error} showIcon closable onClose={() => setError('')} />}
+    <Card title="批量导入学校"><p>≤1000 数据行（不含表头） / ≤2MB / 三列表头：学校名称,是否多校区,校区名称 / 一行一校，多校区用中文分号；或英文分号 ; 分隔。</p><Space wrap><a href={csvTemplate} download="school-import-template.csv">下载 CSV 模板</a><a href={xlsxTemplate} download="school-import-template.xlsx">下载 XLSX 模板</a><label>选择文件 <input type="file" accept=".csv,.xlsx" disabled={busy} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void upload(file) }} /></label></Space>
+      {importError && <Alert type="error" role="alert" message={importError} />}
+      {result && <div><p role="status">共 {result.total_rows} 行，成功 {result.success_count} 行，失败 {result.failure_count} 行</p><Table size="small" pagination={false} rowKey={(row) => String(row.row)} dataSource={result.failures} columns={[{ title: '原始结束行号', dataIndex: 'row' }, { title: '原因', dataIndex: 'reason' }]} scroll={{ x: true }} /></div>}
+    </Card>
+    <div className="school-manage__list">{loading ? <p role="status">加载中…</p> : schools.length === 0 ? <p>暂无学校</p> : schools.map(s => <Card key={s.id} className={s.status === 'disabled' ? 'school-manage__disabled' : ''} title={s.name} extra={<Button onClick={() => begin(s)}>编辑</Button>}><p>{s.multi_campus ? '多校区' : '单校区'} · {s.status === 'enabled' ? '启用' : '停用'}</p><p>{s.campuses.map(c => <Tag key={c.id}>{c.name}{c.status === 'disabled' ? '（停用）' : ''}</Tag>)}</p><Switch checked={s.status === 'enabled'} disabled={busy} aria-label={`${s.name}启用状态`} onChange={v => void toggle(s, v)} /></Card>)}</div>
+    {error && !loading && <Button onClick={() => void load()}>重试加载</Button>}
+    <Modal title={editing ? '编辑学校' : '新增学校'} open={open} onCancel={() => setOpen(false)} onOk={() => form.submit()} confirmLoading={busy} destroyOnHidden>
+      {error && <Alert type="error" role="alert" message={error} />}
+      <Form form={form} layout="vertical" onFinish={save} initialValues={{ multi_campus: false, campuses: [] }}>
+        <Form.Item name="name" label="学校名称" rules={[{ required: true, whitespace: true, max: 50 }]}><Input maxLength={50} /></Form.Item>
+        <Form.Item name="multi_campus" label="多校区" valuePropName="checked"><Switch /></Form.Item>
+        {(multi || merging) && <Form.List name="campuses" rules={[{ validator: async (_, value: Campus[] | undefined) => { if (!value?.length) throw new Error('至少保留一个校区') } }]}>{(fields, { add, remove }, { errors }) => <><p>校区列表（删除行将请求删除该校区）</p>{fields.map(field => <Space key={field.key} align="baseline" wrap><Form.Item name={[field.name, 'id']} hidden><Input /></Form.Item><Form.Item name={[field.name, 'status']} hidden><Input /></Form.Item><Form.Item name={[field.name, 'name']} label={`校区 ${field.name + 1}`} rules={[{ required: true, whitespace: true, max: 64 }]}><Input maxLength={64} /></Form.Item><Button onClick={() => remove(field.name)}>删除校区 {field.name + 1}</Button></Space>)}<Form.ErrorList errors={errors} /><Button onClick={() => add({ name: '' })}>添加校区</Button></>}</Form.List>}
+        {merging && <><Alert type="warning" message="其他校区的绑定用户/历史申请/商品归属将迁移至保留校区，其余校区将被删除" /><Form.Item name="merge_campus_id" label="保留校区" rules={[{ required: true, message: '请选择保留校区' }]}><Select options={campuses.filter(c => c?.id != null).map(c => ({ value: c.id, label: c.name || `校区 ${c.id}` }))} /></Form.Item></>}
+      </Form>
+    </Modal>
+  </section>
+}
