@@ -20,7 +20,12 @@ export default function StatsPage() {
   const { token } = theme.useToken()
   const loadOverview = useCallback(async () => { setLoading(true); setError(''); try { setOverview(await getStatsOverview()) } catch (e) { setError(e instanceof Error ? e.message : '概览加载失败') } finally { setLoading(false) } }, [])
   const loadTrend = useCallback(async (n: number) => { const request = ++serial.current; setTrendLoading(true); setTrendError(''); setTrend(null); try { const value = await getStatsTrend({ days: n }); if (request === serial.current) setTrend(value) } catch (e) { if (request === serial.current) setTrendError(e instanceof Error ? e.message : '趋势加载失败') } finally { if (request === serial.current) setTrendLoading(false) } }, [])
-  useEffect(() => { void loadOverview(); void loadTrend(7); return () => { serial.current++ } }, [loadOverview, loadTrend])
+  useEffect(() => {
+    let active = true
+    const generation = serial
+    void Promise.resolve().then(() => { if (active) { void loadOverview(); void loadTrend(7) } })
+    return () => { active = false; generation.current++ }
+  }, [loadOverview, loadTrend])
   const points = trend?.points || []
   const counts = points.flatMap(p => [{ date: p.date, metric: '新增用户', value: p.new_users }, { date: p.date, metric: '新增商品', value: p.new_products }, { date: p.date, metric: '新增订单', value: p.new_orders }])
   const palette = [token.colorPrimary, token.colorSuccess, token.colorWarning]

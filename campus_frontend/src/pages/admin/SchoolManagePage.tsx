@@ -30,7 +30,7 @@ export default function SchoolManagePage() {
     setLoading(true); setError('')
     try { setSchools(await listSchools()) } catch (e) { setError(e instanceof Error ? e.message : '加载失败') } finally { setLoading(false) }
   }, [])
-  useEffect(() => { void load() }, [load])
+  useEffect(() => { let active = true; void Promise.resolve().then(() => { if (active) void load() }); return () => { active = false } }, [load])
   const begin = (school: School | null) => {
     setEditing(school); form.resetFields(); form.setFieldsValue(school ? { name: school.name, multi_campus: school.multi_campus, campuses: school.campuses.map(c => ({ ...c })) } : { name: '', multi_campus: false, campuses: [] }); setOpen(true)
   }
