@@ -306,6 +306,14 @@ const temp = await mkdtemp(join(tmpdir(), 'b5fe-chat-test-'))
 const resolvedTemp = await realpath(temp)
 const resolvedRoot = await realpath(tmpdir())
 assert.ok(resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-chat-test-'))
+// Node ESM 不解析 dayjs 插件无扩展名子路径；仅测试 bundle 的外部模块标识规范化。
+const dayjsPlugin = {
+  name: 'node-dayjs-plugin-extension', enforce: 'pre',
+  resolveId(id) {
+    if (id.startsWith('dayjs/plugin/') && !id.endsWith('.js')) return { id: `${id}.js`, external: true }
+  },
+}
+const externalDependency = (id) => /^[^./\0]/.test(id) && !id.startsWith('dayjs/plugin/')
 const contexts = []
 let bootstrapDOM
 const originalFetch = Object.getOwnPropertyDescriptor(globalThis, 'fetch')
@@ -352,7 +360,7 @@ try {
   await writeFile(join(listDir, 'package.json'), '{"type":"module"}\n')
   await symlink(dependencies, join(listDir, 'node_modules'))
   await build({ configFile: false, root, cacheDir: join(temp, 'vite-cache'), logLevel: 'silent', publicDir: false,
-    plugins: [{ name: 'list-consumer-store-adapters', enforce: 'pre',
+    plugins: [dayjsPlugin, { name: 'list-consumer-store-adapters', enforce: 'pre',
       resolveId(id) { if (id === 'virtual:list-auth' || id === 'virtual:list-unread' || id === 'virtual:list-query') return '\0' + id },
       load(id) {
         if (id === '\0virtual:list-auth') return `export const useAuthPhase = () => 'student'; export const useAuthStore = selector => selector({identityVersion: globalThis.__listTestIdentity, user: { id: 5 }});`
@@ -369,7 +377,7 @@ try {
           .replace('revision: number }>>({})', 'revision: number }>>(globalThis.__listTestPresence)')
       },
     }],
-    build: { ssr: listEntry, outDir: listDir, emptyOutDir: false, rolldownOptions: { external: (id) => /^[^./\0]/.test(id) && !id.startsWith('virtual:') } },
+    build: { ssr: listEntry, outDir: listDir, emptyOutDir: false, rolldownOptions: { external: (id) => externalDependency(id) && !id.startsWith('virtual:') } },
   })
   const list = await import(pathToFileURL(join(listDir, 'entry.js')).href)
   globalThis.__listTestIdentity = 1
@@ -463,7 +471,8 @@ try {
     await symlink(dependencies, join(dir, 'node_modules'))
     await build({ configFile: false, root, cacheDir: join(temp, 'vite-cache'), logLevel: 'silent', publicDir: false,
       define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('true') },
-      build: { ssr: entry, outDir: dir, emptyOutDir: false, rolldownOptions: { external: (id) => /^[^./\0]/.test(id) } },
+      plugins: [dayjsPlugin],
+      build: { ssr: entry, outDir: dir, emptyOutDir: false, rolldownOptions: { external: externalDependency } },
     })
     const ctx = await import(pathToFileURL(join(dir, 'entry.js')).href)
     ctx.connectSocket('mock-test-token')
@@ -560,11 +569,11 @@ try {
   ].join('\n'))
   await build({ configFile: false, root, cacheDir: join(temp, 'dom-cache'), logLevel: 'silent', publicDir: false,
     define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('false') },
-    plugins: [{ name: 'transport-boundary', enforce: 'pre',
+    plugins: [dayjsPlugin, { name: 'transport-boundary', enforce: 'pre',
       resolveId(id) { if (id === 'socket.io-client') return '\0fake-socket-transport' },
       load(id) { if (id === '\0fake-socket-transport') return 'export function io(...args) { return globalThis.__b5Transport(...args) }' },
     }],
-    build: { ssr: domEntry, outDir: domDir, emptyOutDir: false, rolldownOptions: { external: (id) => /^[^./\0]/.test(id) && id !== 'socket.io-client' } },
+    build: { ssr: domEntry, outDir: domDir, emptyOutDir: false, rolldownOptions: { external: (id) => externalDependency(id) && id !== 'socket.io-client' } },
   })
   // Vite 的生产构建可能改写 NODE_ENV；确保 React 与延迟加载的 renderer 使用同一开发版本。
   process.env.NODE_ENV = 'development'
