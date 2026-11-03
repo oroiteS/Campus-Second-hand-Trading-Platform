@@ -1,13 +1,15 @@
-import { Suspense, useEffect } from 'react'
-import { Link, NavLink, Outlet } from 'react-router-dom'
+import { Suspense, useEffect, useRef, useState } from 'react'
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import {
   listConversations,
+  listMessages,
   CONVERSATIONS_FULL_SCAN_PAGE_SIZE,
 } from '../api/conversations'
-import { initSocketLifecycle, onSocketEvent, WS_EVENTS } from '../api/socket'
+import { ApiError } from '../api/http'
+import { initSocketLifecycle, isSocketConnected, onSocketConnect, onSocketDisconnect, onSocketEvent, WS_EVENTS } from '../api/socket'
 import { RouteLoading } from '../components/RouteLoading'
-import { useAuthPhase, useAuthStore } from '../stores/authStore'
-import { totalUnreadOf, useChatUnreadStore } from '../stores/chatUnreadStore'
+import { useAuthPhase, useAuthStore, useOrderCheckRequired, usePrivacyReadAllowed } from '../stores/authStore'
+import { recheckUnknownConversation, totalUnreadOf, useChatUnreadStore } from '../stores/chatUnreadStore'
 import './UserLayout.css'
 
 /**
@@ -20,7 +22,13 @@ import './UserLayout.css'
  */
 export function UserLayout() {
   const phase = useAuthPhase()
+  const { pathname } = useLocation()
+  const privacyReadAllowed = usePrivacyReadAllowed()
+  const orderCheckRequired = useOrderCheckRequired()
   const user = useAuthStore((s) => s.user)
+  const identityVersion = useAuthStore((s) => s.identityVersion)
+  const [unreadPending, setUnreadPending] = useState(false)
+  const refreshUnreadRef = useRef<(() => void) | null>(null)
   const unreadCounts = useChatUnreadStore((s) => s.counts)
   const setUnreadCounts = useChatUnreadStore((s) => s.setCounts)
   const addUnreadOne = useChatUnreadStore((s) => s.addOne)
@@ -28,6 +36,10 @@ export function UserLayout() {
   const isLoggedIn = phase !== 'guest'
   const isStudent = phase === 'student'
   const isAdmin = phase === 'admin'
+  // 只拦截会渲染普通图片、订单或公开评价的已授权页面；登录及认证入口仍可用。
+  const verifiedContent = isStudent || isAdmin
+  const sensitivePath = pathname === '/profile' ? isLoggedIn : verifiedContent &&
+    (pathname === '/' || /^\/(products|search|publish|my|orders|chat|users)(\/|$)/.test(pathname))
   const totalUnread = totalUnreadOf(unreadCounts)
   const meId = user?.id ?? null
 
@@ -38,33 +50,35 @@ export function UserLayout() {
 
   // 未读角标全量路径：登录学生拉一次会话列表聚合；登出/管理员态清零
   useEffect(() => {
-    if (!isStudent) {
-      resetUnread()
-      return
-    }
+    resetUnread()
+    if (!isStudent) return
     let cancelled = false
-    // 「近似全量」首页聚合（CONVERSATIONS_FULL_SCAN_PAGE_SIZE 登记降级口径：
-    // >100 会话时第 101+ 会话未读不进全量基线，message:new 增量路径仍会补齐）
-    listConversations(1, CONVERSATIONS_FULL_SCAN_PAGE_SIZE)
-      .then((data) => {
-        if (cancelled) {
-          return
-        }
+    let sequence = 0
+    const refresh = () => {
+      const request = ++sequence
+      const revision = useChatUnreadStore.getState().revision
+      setUnreadPending(true)
+      listConversations(1, CONVERSATIONS_FULL_SCAN_PAGE_SIZE).then((data) => {
+        if (cancelled || request !== sequence) return
+        if (revision !== useChatUnreadStore.getState().revision) { refresh(); return }
         const counts: Record<number, number> = {}
-        for (const conv of data.items) {
-          if (conv.unread_count > 0) {
-            counts[conv.id] = conv.unread_count
-          }
-        }
+        for (const conv of data.items) if (conv.unread_count > 0) counts[conv.id] = conv.unread_count
         setUnreadCounts(counts)
-      })
-      .catch(() => {
-        // 角标全量拉取失败不阻塞布局；增量路径仍可用，下次进入页面自愈
-      })
+        setUnreadPending(false)
+      }).catch(() => { if (!cancelled && request === sequence) setUnreadPending(true) })
+    }
+    refreshUnreadRef.current = refresh
+    refresh()
+    const offConnect = onSocketConnect(refresh)
+    const offDisconnect = onSocketDisconnect(() => { sequence += 1; useChatUnreadStore.getState().suspend(); setUnreadPending(true) })
+    const onVisible = () => { if (document.visibilityState === 'visible') refresh() }
+    document.addEventListener('visibilitychange', onVisible)
     return () => {
       cancelled = true
+      if (refreshUnreadRef.current === refresh) refreshUnreadRef.current = null
+      offConnect(); offDisconnect(); document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [isStudent, setUnreadCounts, resetUnread])
+  }, [isStudent, identityVersion, setUnreadCounts, resetUnread])
 
   // 未读角标增量路径：对端新消息 +1（会话窗口内时由窗口 markRead 后清零，两路最终一致）
   useEffect(() => {
@@ -72,16 +86,30 @@ export function UserLayout() {
       return
     }
     const unsub = onSocketEvent(WS_EVENTS.NEW, (payload) => {
-      if (payload.sender_id === meId) {
+      if (useAuthStore.getState().identityVersion !== identityVersion || !isSocketConnected() || payload.sender_id === meId) {
         // 自己发送的消息不计入自己的未读
         return
       }
-      addUnreadOne(payload.conversation_id)
+      const id = payload.conversation_id
+      const state = useChatUnreadStore.getState()
+      if (state.readable[id] === true) { addUnreadOne(id); return }
+      // 明确关闭后不能由帧自行复活；未知会话只进行权威历史重查。
+      recheckUnknownConversation(id, async () => {
+        try {
+          const data = await listMessages(id, 1, 1)
+          if (!data || !Array.isArray(data.items)) throw new Error('消息响应无效')
+          return 'readable'
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 404 && error.code === 9002) return 'not-found'
+          throw error
+        }
+      }, () => useAuthStore.getState().identityVersion === identityVersion && isSocketConnected(),
+      () => refreshUnreadRef.current?.())
     })
     return () => {
       unsub()
     }
-  }, [meId, addUnreadOne])
+  }, [meId, identityVersion, addUnreadOne])
 
   return (
     <div className="user-layout">
@@ -137,6 +165,7 @@ export function UserLayout() {
                 <li>
                   <NavLink to="/chat">
                     消息
+                    {unreadPending && <span>（未读待更新）</span>}
                     {totalUnread > 0 && (
                       <span className="user-layout__badge">
                         {totalUnread > 99 ? '99+' : totalUnread}
@@ -176,9 +205,17 @@ export function UserLayout() {
       </header>
 
       <main id="main-content" className="user-layout__main" tabIndex={-1}>
-        <Suspense fallback={<RouteLoading />}>
-          <Outlet />
-        </Suspense>
+        {orderCheckRequired && <p role="alert">若下单结果未确定，请勿重复提交；请使用原账号重新登录并完成所需认证后查看我买到的订单。</p>}
+        {sensitivePath && !privacyReadAllowed ? (
+          <section role="alert">
+            <h1>暂无法安全读取页面</h1>
+            <p>当前页面存在不受信任的离线控制或控制器已变化，请关闭此页面并使用无离线控制的新页面重试。</p>
+          </section>
+        ) : (
+          <Suspense fallback={<RouteLoading />}>
+            <Outlet key={identityVersion} />
+          </Suspense>
+        )}
       </main>
 
       <footer className="user-layout__footer">

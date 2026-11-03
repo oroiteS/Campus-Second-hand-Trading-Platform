@@ -9,8 +9,13 @@ import {
 } from '../../api/conversations'
 import { ApiError } from '../../api/http'
 import {
+  canRetrySocketIdentity,
   emitSocketEvent,
+  isSocketConnected,
+  onSocketConnect,
+  onSocketDisconnect,
   onSocketEvent,
+  retrySocketIdentityProbe,
   WS_EVENTS,
   type WsAckPayload,
   type WsErrorPayload,
@@ -62,6 +67,7 @@ interface WindowMessage {
  */
 export function ChatWindowPage() {
   const phase = useAuthPhase()
+  const identityVersion = useAuthStore((state) => state.identityVersion)
   const location = useLocation()
   const { id } = useParams()
 
@@ -86,7 +92,7 @@ export function ChatWindowPage() {
   }
 
   // key = conversationId：路由内切换会话时整组件重挂载，乐观状态零残留（不串会话）
-  return <ChatWindow key={conversationId} conversationId={conversationId} />
+  return <ChatWindow key={`${identityVersion}-${conversationId}`} conversationId={conversationId} />
 }
 
 function ChatWindow({ conversationId }: { conversationId: number }) {
@@ -103,7 +109,8 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
   const [loadingEarlier, setLoadingEarlier] = useState(false)
 
   const [peer, setPeer] = useState<ConversationSummary | null>(null)
-  const [peerPresence, setPeerPresence] = useState<boolean | null>(null)
+  const peerCandidateRef = useRef<ConversationSummary | null>(null)
+  const [peerPresence, setPeerPresence] = useState<{ online: boolean; observedAt: number } | null>(null)
 
   const [input, setInput] = useState('')
   const [uploadBusy, setUploadBusy] = useState(false)
@@ -114,15 +121,46 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
   const stickToBottomRef = useRef(true)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const initialMarkReadDoneRef = useRef(false)
+  const generationRef = useRef(0)
+  const readableRef = useRef(false)
+  // 新连接必须先以权威历史确认可读，断连前的旧帧不能恢复可见性。
+  const eventAuthorizedRef = useRef(false)
+  const writableRef = useRef(false)
+  const [writable, setWritable] = useState(false)
+  const [connected, setConnected] = useState(isSocketConnected)
+
+  const invalidateWrite = useCallback(() => {
+    generationRef.current += 1
+    writableRef.current = false
+    setWritable(false)
+    setMessages((previous) => previous?.map((item) => item.status === 'pending'
+      ? { ...item, status: 'failed', errorText: '发送结果待确认，请手动核对' }
+      : item) ?? previous)
+  }, [])
+  const closeReadable = useCallback(() => {
+    invalidateWrite()
+    readableRef.current = false
+    eventAuthorizedRef.current = false
+    setMessages(null)
+    peerCandidateRef.current = null
+    setPeer(null)
+    setPeerPresence(null)
+    useChatUnreadStore.getState().deny(conversationId)
+  }, [conversationId, invalidateWrite])
 
   /** 上报已读并清零导航角标；initial = 进窗首次（失败用户可见） */
   const reportRead = useCallback(
     (initial: boolean) => {
+      if (!readableRef.current || !writableRef.current || !isSocketConnected()) return
+      const generation = generationRef.current
       markRead(conversationId)
         .then(() => {
-          clearUnread(conversationId)
+          if (generation === generationRef.current) clearUnread(conversationId)
         })
         .catch((err: unknown) => {
+          if (generation !== generationRef.current) return
+          if (err instanceof ApiError && err.code === 9003) invalidateWrite()
+          if (err instanceof ApiError && err.status === 404 && err.code === 9002) { closeReadable(); setNotFound(true) }
           if (isTokenInvalidError(err)) {
             return
           }
@@ -131,8 +169,58 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
           }
         })
     },
-    [conversationId, clearUnread],
+    [conversationId, clearUnread, closeReadable, invalidateWrite],
   )
+
+  const refreshHistory = useCallback(() => {
+    invalidateWrite()
+    const generation = generationRef.current
+    setLoading(true)
+    setError(null)
+    listMessages(conversationId, 1, PAGE_SIZE).then((data) => {
+      if (generation !== generationRef.current) return
+      if (!data || !Array.isArray(data.items)) throw new Error('消息响应无效')
+      readableRef.current = true
+      setNotFound(false)
+      setPeer(peerCandidateRef.current)
+      eventAuthorizedRef.current = isSocketConnected()
+      useChatUnreadStore.getState().authorize(conversationId)
+      writableRef.current = data.can_write === true && isSocketConnected()
+      setWritable(writableRef.current)
+      setPage(data.page)
+      setPages(data.pages)
+      setMessages(data.items.slice().reverse().map(toWindowMessage))
+      setNotice(writableRef.current ? null : '当前暂不可发送，请刷新后重试')
+      if (writableRef.current && data.items.length) reportRead(false)
+    }).catch((err: unknown) => {
+      if (generation !== generationRef.current) return
+      if (err instanceof ApiError && err.status === 404 && err.code === 9002) { closeReadable(); setNotFound(true) }
+      else if (!isTokenInvalidError(err)) setError(errorMessage(err, '消息加载失败，请稍后重试'))
+    }).finally(() => {
+      if (generation === generationRef.current) setLoading(false)
+    })
+  }, [conversationId, invalidateWrite, reportRead, closeReadable])
+
+  useEffect(() => {
+    const offDisconnect = onSocketDisconnect(() => {
+      eventAuthorizedRef.current = false
+      setConnected(false)
+      invalidateWrite()
+      setPeerPresence(null)
+      setNotice('连接已中断，正在等待恢复')
+    })
+    const offConnect = onSocketConnect(() => {
+      eventAuthorizedRef.current = false
+      setConnected(true)
+      emitSocketEvent(WS_EVENTS.JOIN, { conversation_id: conversationId })
+      refreshHistory()
+    })
+    const onVisible = () => { if (document.visibilityState === 'visible') refreshHistory() }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      offDisconnect(); offConnect(); document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [conversationId, invalidateWrite, refreshHistory])
 
   // ---- 初始加载：JOIN + 首页历史（反转正序）+ markRead + 会话摘要（peer 展示） ----
   useEffect(() => {
@@ -140,32 +228,42 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
     emitSocketEvent(WS_EVENTS.JOIN, { conversation_id: conversationId })
 
     let cancelled = false
+    const generation = ++generationRef.current
+    writableRef.current = false
     listMessages(conversationId, 1, PAGE_SIZE)
       .then((data) => {
-        if (cancelled) {
+        if (cancelled || generation !== generationRef.current) {
           return
         }
+        if (!data || !Array.isArray(data.items)) throw new Error('消息响应无效')
+        readableRef.current = true
+        setPeer(peerCandidateRef.current)
+        eventAuthorizedRef.current = isSocketConnected()
+        useChatUnreadStore.getState().authorize(conversationId)
+        writableRef.current = data.can_write === true && isSocketConnected()
+        setWritable(writableRef.current)
         setPage(data.page)
         setPages(data.pages)
         setMessages(data.items.slice().reverse().map(toWindowMessage))
         // 历史就绪后上报已读（缺省 = 最新消息；空会话无消息可报，对端首条回复经 NEW 增量路径覆盖）
-        if (data.items.length > 0 && !initialMarkReadDoneRef.current) {
+        if (writableRef.current && data.items.length > 0 && !initialMarkReadDoneRef.current) {
           initialMarkReadDoneRef.current = true
           reportRead(true)
         }
       })
       .catch((err: unknown) => {
-        if (cancelled) {
+        if (cancelled || generation !== generationRef.current) {
           return
         }
-        if (err instanceof ApiError && err.code === 9002) {
+        if (err instanceof ApiError && err.status === 404 && err.code === 9002) {
+          closeReadable()
           setNotFound(true)
         } else if (!isTokenInvalidError(err)) {
           setError(errorMessage(err, '消息加载失败，请稍后重试'))
         }
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && generation === generationRef.current) {
           setLoading(false)
         }
       })
@@ -174,10 +272,11 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
     // （CONVERSATIONS_FULL_SCAN_PAGE_SIZE 登记降级口径：>100 会话时头部降级「会话」，收发不受影响）
     listConversations(1, CONVERSATIONS_FULL_SCAN_PAGE_SIZE)
       .then((data) => {
-        if (cancelled) {
+        if (cancelled || generation !== generationRef.current) {
           return
         }
-        setPeer(data.items.find((conv) => conv.id === conversationId) ?? null)
+        peerCandidateRef.current = data.items.find((conv) => conv.id === conversationId) ?? null
+        if (readableRef.current) setPeer(peerCandidateRef.current)
       })
       .catch(() => {
         // peer 未知时头部降级展示「会话」，消息收发不受影响
@@ -185,8 +284,12 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
 
     return () => {
       cancelled = true
+      generationRef.current += 1
+      readableRef.current = false
+      eventAuthorizedRef.current = false
+      writableRef.current = false
     }
-  }, [conversationId, reportRead])
+  }, [conversationId, reportRead, closeReadable])
 
   // ---- socket 事件订阅（卸载全部解绑） ----
   useEffect(() => {
@@ -197,7 +300,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
 
     unsubs.push(
       onSocketEvent(WS_EVENTS.ACK, (payload: WsAckPayload) => {
-        if (payload.conversation_id !== conversationId) {
+        if (!eventAuthorizedRef.current || !isSocketConnected() || payload.conversation_id !== conversationId) {
           return
         }
         setMessages((prev) =>
@@ -220,9 +323,21 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
 
     unsubs.push(
       onSocketEvent(WS_EVENTS.ERROR, (payload: WsErrorPayload) => {
-        if (payload.client_msg_id == null || payload.conversation_id !== conversationId) {
+        if (payload.conversation_id !== conversationId) return
+        if (payload.code === 9002) {
+          closeReadable()
+          setNotFound(true)
           return
         }
+        if (payload.code === 9003) {
+          const needReadableHistory = !readableRef.current
+          invalidateWrite()
+          setLoading(false)
+          setNotice('当前暂不可发送，请刷新后重试')
+          // JOIN 无 ACK，9003 可早于首个历史响应；丢弃旧请求后以新世代补拉只读历史。
+          if (needReadableHistory) refreshHistory()
+        }
+        if (payload.client_msg_id == null) return
         // 只标红 client_msg_id 对应的一条（连续发送竞态一一对应）
         setMessages((prev) =>
           (prev ?? []).map((item) =>
@@ -236,10 +351,10 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
 
     unsubs.push(
       onSocketEvent(WS_EVENTS.NEW, (payload: WsNewMessagePayload) => {
-        if (payload.conversation_id !== conversationId || payload.sender_id === meId) {
+        if (!readableRef.current || !eventAuthorizedRef.current || !isSocketConnected() || payload.conversation_id !== conversationId || payload.sender_id === meId) {
           return
         }
-        setMessages((prev) => [
+        setMessages((prev) => (prev ?? []).some((item) => item.id === payload.message_id) ? prev : [
           ...(prev ?? []),
           {
             key: `server-${payload.message_id}`,
@@ -263,7 +378,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
 
     unsubs.push(
       onSocketEvent(WS_EVENTS.READ_SYNC, (payload: WsReadSyncPayload) => {
-        if (payload.conversation_id !== conversationId || payload.reader_id === meId) {
+        if (!readableRef.current || !eventAuthorizedRef.current || !isSocketConnected() || payload.conversation_id !== conversationId || payload.reader_id === meId) {
           return
         }
         // 对端已读：自己发送且 id ≤ 已读截止 → 勾选已读
@@ -283,10 +398,10 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
     const peerId = peer?.peer.id ?? null
     unsubs.push(
       onSocketEvent(WS_EVENTS.PRESENCE, (payload: WsPresencePayload) => {
-        if (peerId == null || payload.user_id !== peerId) {
+        if (!readableRef.current || !eventAuthorizedRef.current || !isSocketConnected() || peerId == null || payload.user_id !== peerId) {
           return
         }
-        setPeerPresence(payload.online)
+        setPeerPresence({ online: payload.online, observedAt: Date.now() })
       }),
     )
 
@@ -295,7 +410,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
         unsub()
       }
     }
-  }, [meId, conversationId, peer?.peer.id, reportRead])
+  }, [meId, conversationId, peer?.peer.id, reportRead, closeReadable, invalidateWrite, refreshHistory])
 
   // ---- 滚动：贴底判定监听 + 新消息自动滚动（上翻暂停） ----
   // 消息列表随 StateView 条件渲染（loading / error / 空态期间 children 不挂载，listRef 为 null），
@@ -358,6 +473,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
   }
 
   function sendText(): void {
+    if (!readableRef.current || !writableRef.current || !isSocketConnected()) return
     const text = input.trim()
     if (!text || text.length > MAX_TEXT_LENGTH) {
       return
@@ -385,12 +501,14 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
   function handlePickImage(event: React.ChangeEvent<HTMLInputElement>): void {
     const file = event.target.files?.[0]
     event.target.value = '' // 允许重复选择同一文件
-    if (!file || uploadBusy) {
+    if (!file || uploadBusy || !readableRef.current || !writableRef.current || !isSocketConnected()) {
       return
     }
+    const generation = generationRef.current
     setUploadBusy(true)
     uploadImage(file, 'image_message')
       .then((imageRef) => {
+        if (generation !== generationRef.current || !readableRef.current || !writableRef.current || !isSocketConnected()) return
         const clientMsgId = crypto.randomUUID()
         pushOptimistic(clientMsgId, 'image', null, imageRef)
         emitSocketEvent(WS_EVENTS.SEND, {
@@ -417,11 +535,15 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
       return
     }
     setLoadingEarlier(true)
+    const generation = generationRef.current
     const element = listRef.current
     const prevHeight = element?.scrollHeight ?? 0
     const prevTop = element?.scrollTop ?? 0
     listMessages(conversationId, page + 1, PAGE_SIZE)
       .then((data) => {
+        if (generation !== generationRef.current || !readableRef.current) return
+        if (!data || !Array.isArray(data.items)) throw new Error('消息响应无效')
+        if (data.can_write !== true) invalidateWrite()
         setPage(data.page)
         setPages(data.pages)
         // 窗口期间新到消息会使倒序分页边界右移：prepend 前按服务端 id 去重，避免与已加载头部重叠
@@ -445,6 +567,9 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
         })
       })
       .catch((err: unknown) => {
+        if (generation !== generationRef.current) return
+        if (err instanceof ApiError && err.status === 404 && err.code === 9002) { closeReadable(); setNotFound(true); return }
+        invalidateWrite()
         if (!isTokenInvalidError(err)) {
           setNotice(errorMessage(err, '更早消息加载失败，请稍后重试'))
         }
@@ -460,19 +585,20 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
         <Result
           status="404"
           title="404"
-          subTitle="会话不存在或无权访问"
-          extra={
-            <Button type="primary" onClick={() => navigate('/chat', { replace: true })}>
+          subTitle={error ?? '会话不存在或无权访问'}
+          extra={[
+            <Button key="retry" loading={loading} onClick={refreshHistory}>重新检查</Button>,
+            <Button key="back" type="primary" onClick={() => navigate('/chat', { replace: true })}>
               返回会话列表
-            </Button>
-          }
+            </Button>,
+          ]}
         />
       </div>
     )
   }
 
   const items = messages ?? []
-  const canSend = input.trim().length > 0 && input.length <= MAX_TEXT_LENGTH
+  const canSend = writable && connected && input.trim().length > 0 && input.length <= MAX_TEXT_LENGTH
 
   return (
     <div className="page-container">
@@ -495,37 +621,17 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
             </span>
           )}
           <span className="chat-window__peer-name">{peer?.peer.display_name ?? '会话'}</span>
-          <OnlineDot online={peerPresence} />
+          <OnlineDot online={peerPresence?.online ?? null} observedAt={peerPresence?.observedAt} />
         </span>
       </header>
 
       <StateView
         loading={loading}
         error={error}
-        onRetry={() => {
-          setLoading(true)
-          setError(null)
-          listMessages(conversationId, 1, PAGE_SIZE)
-            .then((data) => {
-              setPage(data.page)
-              setPages(data.pages)
-              setMessages(data.items.slice().reverse().map(toWindowMessage))
-            })
-            .catch((err: unknown) => {
-              if (err instanceof ApiError && err.code === 9002) {
-                setNotFound(true)
-              } else if (!isTokenInvalidError(err)) {
-                setError(errorMessage(err, '消息加载失败，请稍后重试'))
-              }
-            })
-            .finally(() => {
-              setLoading(false)
-            })
-        }}
-        empty={!loading && !error && items.length === 0}
-        emptyDescription="还没有聊天记录，发送第一条消息吧"
+        onRetry={refreshHistory}
       >
         <div className="chat-window">
+          {items.length === 0 && <p>还没有聊天记录</p>}
           {page < pages && (
             <div className="chat-window__earlier">
               <Button size="small" loading={loadingEarlier} onClick={loadEarlier}>
@@ -557,6 +663,9 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
           </ol>
 
           <div className="chat-window__composer">
+            {(!writable || !connected) && <p role="status">当前暂不可发送，请刷新后重试</p>}
+            {!connected && canRetrySocketIdentity() && <Button onClick={retrySocketIdentityProbe}>重试连接</Button>}
+            <Button onClick={refreshHistory} disabled={loading}>刷新会话</Button>
             {notice && (
               <p className="form-field__error" role="alert">
                 {notice}
@@ -587,7 +696,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
                   hidden
                   onChange={handlePickImage}
                 />
-                <Button onClick={() => fileInputRef.current?.click()} loading={uploadBusy}>
+                <Button onClick={() => fileInputRef.current?.click()} loading={uploadBusy} disabled={!writable || !connected}>
                   图片
                 </Button>
                 <Button

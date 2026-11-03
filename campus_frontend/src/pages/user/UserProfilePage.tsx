@@ -7,8 +7,8 @@ import { getPublicProfile, listUserReviews } from '../../api/users'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
 import { useQueryList } from '../../hooks/useQueryList'
-import { useAuthPhase, useAuthStore } from '../../stores/authStore'
-import type { Paginated, ReviewItem } from '../../types'
+import { useAuthPhase, useAuthStore, usePrivacyReadAllowed } from '../../stores/authStore'
+import type { Paginated, PublicReviewItem } from '../../types'
 import { errorMessage, isTokenInvalidError } from '../../utils/apiError'
 import { formatDateTime } from '../../utils/format'
 import '../order/order.css'
@@ -25,6 +25,8 @@ const RATING_KEYS = [5, 4, 3, 2, 1] as const
  */
 export function UserProfilePage() {
   const phase = useAuthPhase()
+  const privacyAllowed = usePrivacyReadAllowed()
+  const identityVersion = useAuthStore((state) => state.identityVersion)
   const location = useLocation()
   const { id } = useParams()
 
@@ -45,7 +47,8 @@ export function UserProfilePage() {
     )
   }
 
-  return <UserProfile key={userId} userId={userId} />
+  if (!privacyAllowed) return <Result status="warning" title="浏览器缓存控制器未验证" subTitle="请停止读取并关闭此页面，在安全环境重开。" />
+  return <UserProfile key={`${identityVersion}-${userId}`} userId={userId} />
 }
 
 function UserProfile({ userId }: { userId: number }) {
@@ -97,7 +100,7 @@ function UserProfile({ userId }: { userId: number }) {
   } = useQueryList(fetchProfile)
 
   const fetchReviews = useCallback(
-    (): Promise<Paginated<ReviewItem>> => listUserReviews(userId, page, PAGE_SIZE),
+    (): Promise<Paginated<PublicReviewItem>> => listUserReviews(userId, page, PAGE_SIZE),
     [userId, page],
   )
   const {
@@ -239,21 +242,16 @@ function UserProfile({ userId }: { userId: number }) {
                       {reviewsFetching ? ' · 更新中…' : ''}
                     </p>
                     <ul className="user-profile__review-list" aria-busy={reviewsFetching || undefined}>
-                      {reviews.items.map((review) => (
-                        <li className="user-profile__review" key={review.id}>
+                      {reviews.items.map((review, index) => (
+                        <li className="user-profile__review" key={`${reviews.page}-${index}`}>
                           <div className="user-profile__review-head">
                             <Rate
                               disabled
                               value={review.rating}
-                              aria-label={`${review.reviewer.display_name} 评了 ${review.rating} 星`}
+                              aria-label={`买家评了 ${review.rating} 星`}
                             />
-                            <p className="user-profile__reviewer">{review.reviewer.display_name}</p>
+                            <p className="user-profile__reviewer">{review.reviewer}</p>
                           </div>
-                          {review.product_title && (
-                            <p className="user-profile__review-product">
-                              交易商品：{review.product_title}
-                            </p>
-                          )}
                           {review.content && (
                             <p className="user-profile__review-content">{review.content}</p>
                           )}

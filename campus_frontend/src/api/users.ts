@@ -2,12 +2,13 @@ import type {
   Paginated,
   PasswordChangeInput,
   ProfileUpdateInput,
-  ReviewItem,
+  PublicReviewItem,
   UserPublicProfile,
   UserProfile,
 } from '../types'
+import { useAuthStore } from '../stores/authStore'
 import { USE_MOCK } from './config'
-import { http } from './http'
+import { ApiError, http } from './http'
 import {
   mockChangePassword,
   mockGetMe,
@@ -18,11 +19,20 @@ import {
 } from './mock/users'
 
 /** GET /api/users/me：当前登录用户完整资料（个人中心首屏） */
-export function getMe(): Promise<UserProfile> {
+export function getMe(options?: { callerHandlesIdentityErrors?: boolean }): Promise<UserProfile> {
   if (USE_MOCK) {
-    return mockGetMe()
+    return mockGetMe(options)
   }
-  return http.get<UserProfile>('/users/me').then((res) => res.data)
+  const requestedToken = useAuthStore.getState().token
+  const identityVersion = useAuthStore.getState().identityVersion
+  return http.get<UserProfile>('/users/me', options?.callerHandlesIdentityErrors
+    ? { validateStatus: () => true }
+    : undefined).then((res) => {
+      if (requestedToken !== useAuthStore.getState().token || identityVersion !== useAuthStore.getState().identityVersion) {
+        throw new ApiError(-1, '请求已失效', null)
+      }
+      return res.data
+    })
 }
 
 /** PUT /api/users/me：更新资料（三字段可选，仅更新出现的字段；phone 空串 = 清除） */
@@ -66,12 +76,12 @@ export function listUserReviews(
   id: number,
   page = 1,
   pageSize = 20,
-): Promise<Paginated<ReviewItem>> {
+): Promise<Paginated<PublicReviewItem>> {
   if (USE_MOCK) {
     return mockListUserReviews(id, page, pageSize)
   }
   return http
-    .get<Paginated<ReviewItem>>(`/users/${id}/reviews`, {
+    .get<Paginated<PublicReviewItem>>(`/users/${id}/reviews`, {
       params: { page, page_size: pageSize },
     })
     .then((res) => res.data)

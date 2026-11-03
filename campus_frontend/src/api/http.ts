@@ -11,19 +11,21 @@ type Envelope = SuccessEnvelope | ErrorEnvelope
 export class ApiError extends Error {
   readonly code: number
   readonly data: unknown
+  readonly status: number | undefined
 
-  constructor(code: number, message: string, data: unknown) {
+  constructor(code: number, message: string, data: unknown, status?: number) {
     super(message)
     this.name = 'ApiError'
     this.code = code
     this.data = data
+    this.status = status
   }
 }
 
 /** 运行时识别契约统一响应体 { code, message, data } */
 function isEnvelope(value: unknown): value is Envelope {
   if (typeof value !== 'object' || value === null) return false
-  if (!('code' in value) || !('message' in value)) return false
+  if (!('code' in value) || !('message' in value) || !('data' in value)) return false
   return typeof value.code === 'number' && typeof value.message === 'string'
 }
 
@@ -44,8 +46,32 @@ function isGuestPath(pathname: string): boolean {
  * http 响应拦截器与 mock 会话缺失路径共用，保证契约「令牌失效 → 清令牌并引导重新登录」
  * 在真实请求与 mock 两条链路上一致成立。
  */
-export function handleTokenInvalid(): void {
+let identityHandling = false
+let certificationHandling = false
+useAuthStore.subscribe((state, previous) => {
+  if (state.token && state.token !== previous.token) {
+    identityHandling = false
+    certificationHandling = false
+  }
+  if (state.user?.auth_status === 'approved' && previous.user?.auth_status !== 'approved') certificationHandling = false
+})
+
+export function handleTokenInvalid(notice?: string): void {
+  if (identityHandling) return
+  identityHandling = true
   useAuthStore.getState().clearAuth()
+  if (notice) window.alert(notice)
+  if (!isGuestPath(window.location.pathname)) {
+    window.location.assign('/login')
+  }
+}
+
+/** 与令牌失效分账，先向当前用户明确提示，再跳转登录。 */
+export function handleBannedUser(): void {
+  if (identityHandling) return
+  identityHandling = true
+  useAuthStore.getState().clearAuth()
+  window.alert('账号已被封禁')
   if (!isGuestPath(window.location.pathname)) {
     window.location.assign('/login')
   }
@@ -63,9 +89,11 @@ const CERTIFICATION_PATH = '/certification'
  */
 export function handleCertificationRequired(): void {
   const pathname = window.location.pathname
-  if (isGuestPath(pathname) || pathname === CERTIFICATION_PATH) {
+  if (isGuestPath(pathname) || pathname === CERTIFICATION_PATH || certificationHandling) {
     return
   }
+  certificationHandling = true
+  window.alert('请先完成校园认证')
   const from = `${pathname}${window.location.search}`
   window.location.assign(
     `${CERTIFICATION_PATH}?from=${encodeURIComponent(from)}`,
@@ -77,9 +105,11 @@ export const http = axios.create({
   timeout: 10_000,
 })
 
-// 请求拦截：携带 Bearer 令牌
+// 请求拦截：记录本机身份代际，不向服务端新增请求字段。
+const requestIdentityVersions = new WeakMap<object, number>()
 http.interceptors.request.use((config) => {
-  const { token } = useAuthStore.getState()
+  const { token, identityVersion } = useAuthStore.getState()
+  requestIdentityVersions.set(config, identityVersion)
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
   }
@@ -89,7 +119,17 @@ http.interceptors.request.use((config) => {
 // 响应拦截：解 { code, message, data } envelope；code != 0 抛 ApiError
 http.interceptors.response.use(
   (response: AxiosResponse) => {
+    // 调用方显式处理身份错误时，HTTP 失败仍不得被当作成功资料。
+    if (response.status >= 400) {
+      const body: unknown = response.data
+      throw isEnvelope(body)
+        ? new ApiError(body.code, body.message, body.data ?? null, response.status)
+        : new ApiError(-1, '请求失败，请稍后重试', null, response.status)
+    }
     if (!isEnvelope(response.data)) {
+      if (response.config.method?.toLowerCase() === 'post' && response.config.url === '/orders') {
+        throw new ApiError(-1, '下单结果未确定，请勿重复提交', null, response.status)
+      }
       // 非 envelope 响应（如文件流）原样返回
       return response
     }
@@ -106,17 +146,40 @@ http.interceptors.response.use(
         // 契约约定：错误响应 HTTP 层为语义化状态码，body 仍为 envelope
         const body: unknown = error.response.data
         if (isEnvelope(body)) {
-          if (isTokenInvalidCode(body.code)) {
-            handleTokenInvalid()
+          const status = error.response.status
+          const requestToken = error.config?.headers?.Authorization
+          const currentToken = useAuthStore.getState().token
+          const sameIdentity = !!currentToken && requestToken === `Bearer ${currentToken}` && !!error.config &&
+            requestIdentityVersions.get(error.config) === useAuthStore.getState().identityVersion
+          const unknownOrder = status >= 500 && error.config?.method?.toLowerCase() === 'post' && error.config?.url === '/orders'
+          if (sameIdentity && !unknownOrder) {
+            if (status === 401 && isTokenInvalidCode(body.code)) handleTokenInvalid(body.code === 1003 ? '登录已注销，请重新登录' : undefined)
+            else if (status === 403 && body.code === 2006) handleBannedUser()
+            else if (status === 403 && body.code === 1004) {
+              void import('./users').then(({ getMe }) => getMe({ callerHandlesIdentityErrors: true }))
+                .then((profile) => {
+                  if (useAuthStore.getState().token !== currentToken) return
+                  if (!profile || profile.id !== useAuthStore.getState().user?.id || profile.role !== 'student' ||
+                      profile.status !== 'active' || !['unverified', 'pending', 'approved', 'rejected'].includes(profile.auth_status) ||
+                      typeof profile.username !== 'string' || typeof profile.student_no !== 'string' ||
+                      typeof profile.email !== 'string' || typeof profile.nickname !== 'string' ||
+                      typeof profile.display_name !== 'string' || typeof profile.created_at !== 'string' ||
+                      !Number.isFinite(Date.parse(profile.created_at))) throw new Error('无效身份')
+                  useAuthStore.getState().setUser(profile)
+                  handleCertificationRequired()
+                })
+                .catch((probeError: unknown) => {
+                  if (useAuthStore.getState().token !== currentToken) return
+                  if (probeError instanceof ApiError && probeError.status === 403 && probeError.code === 2006) handleBannedUser()
+                  else if (probeError instanceof ApiError && probeError.status === 401 && probeError.code === 1003) handleTokenInvalid('登录已注销，请重新登录')
+                  else handleTokenInvalid()
+                })
+            }
           }
-          // 1004（未通过校园认证）：非游客页/非认证页时统一引导认证页（防循环）
-          if (body.code === 1004) {
-            handleCertificationRequired()
-          }
-          return Promise.reject(new ApiError(body.code, body.message, body.data ?? null))
+          return Promise.reject(new ApiError(body.code, body.message, body.data ?? null, status))
         }
         return Promise.reject(
-          new ApiError(-1, `请求失败（HTTP ${error.response.status}）`, null),
+          new ApiError(-1, `请求失败（HTTP ${error.response.status}）`, null, error.response.status),
         )
       }
       if (error.code === 'ECONNABORTED') {

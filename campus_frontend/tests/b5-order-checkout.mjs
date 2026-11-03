@@ -1,0 +1,96 @@
+// 本测试覆盖 HTTP 拦截、身份代际和前端 in-flight 合并；不替代浏览器未知结果验收。
+import assert from 'node:assert/strict'
+import { mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { AxiosError } from 'axios'
+import { build } from 'vite'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const temp = await mkdtemp(join(tmpdir(), 'b5fe-checkout-test-'))
+const resolvedTemp = await realpath(temp)
+const resolvedRoot = await realpath(tmpdir())
+assert.ok(resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-checkout-test-'))
+try {
+  const entry = join(temp, 'entry.ts')
+  await writeFile(entry, [
+    `export { http } from ${JSON.stringify(join(root, 'src/api/http.ts'))}`,
+    `export { payIntent } from ${JSON.stringify(join(root, 'src/api/orders.ts'))}`,
+    `export { useAuthStore, setOrderCheckRequired, isOrderCheckRequired } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
+  ].join('\n'))
+  await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
+  await symlink(join(root, 'node_modules'), join(temp, 'node_modules'))
+  await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+    define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('false') },
+    build: { ssr: entry, outDir: temp, emptyOutDir: false },
+  })
+  const user = { id: 1002, username: 'student02', student_no: '2024010102', email: 'x@example.edu.cn', nickname: '小明', display_name: '小明', phone: null, avatar: null, school: { id: 1, name: '示例大学', multi_campus: true }, campus: null, role: 'student', auth_status: 'approved', status: 'active', credit_score: null, created_at: '2026-09-01T09:30:00+08:00' }
+  const saved = JSON.stringify({ state: { token: 'same-token', user, identityVersion: 1 }, version: 0 })
+  const flags = new Map()
+  let alerts = 0
+  let redirects = 0
+  globalThis.window = { localStorage: { getItem: (key) => key === 'campus-auth' ? saved : null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: (key) => flags.get(key) ?? null, setItem: (key, value) => flags.set(key, value), removeItem: (key) => flags.delete(key) },
+    dispatchEvent() {}, location: { pathname: '/orders/checkout', search: '', assign() { redirects += 1 } }, alert() { alerts += 1 } }
+  const { http, payIntent, useAuthStore, setOrderCheckRequired, isOrderCheckRequired } = await import(pathToFileURL(join(temp, 'entry.js')).href)
+  assert.equal(setOrderCheckRequired(true), true)
+  assert.equal(isOrderCheckRequired(), true)
+  assert.deepEqual([...flags.values()], ['1'])
+  assert.equal(setOrderCheckRequired(false), true)
+  assert.equal(isOrderCheckRequired(), false)
+  for (const code of [1003, 1004, 2006]) {
+    http.defaults.adapter = async (config) => {
+      const response = { status: 502, statusText: 'Bad Gateway', headers: {}, config, data: { code, message: '伪身份错误', data: null } }
+      throw new AxiosError('502', 'ERR_BAD_RESPONSE', config, {}, response)
+    }
+    await assert.rejects(http.post('/orders', { product_id: 1, expected_price: 1 }), (error) => error.status === 502 && error.code === code)
+    assert.equal(useAuthStore.getState().token, 'same-token')
+    assert.equal(alerts, 0)
+    assert.equal(redirects, 0)
+  }
+  let rejectOld
+  http.defaults.adapter = (config) => new Promise((_, reject) => {
+    rejectOld = () => reject(new AxiosError('401', 'ERR_BAD_RESPONSE', config, {}, { status: 401, statusText: 'Unauthorized', headers: {}, config, data: { code: 1003, message: '登录已注销，请重新登录', data: null } }))
+  })
+  const stale = http.get('/orders')
+  await new Promise((resolveTurn) => setImmediate(resolveTurn))
+  useAuthStore.getState().setAuth('same-token', { ...user, id: 1009 })
+  rejectOld()
+  await assert.rejects(stale)
+  assert.equal(useAuthStore.getState().user.id, 1009)
+  assert.equal(useAuthStore.getState().token, 'same-token')
+  assert.equal(alerts, 0)
+  assert.equal(redirects, 0)
+
+  const requests = []
+  http.defaults.adapter = (config) => new Promise((resolveRequest, rejectRequest) => requests.push({ config, resolveRequest, rejectRequest }))
+  const turn = () => new Promise((resolveTurn) => setImmediate(resolveTurn))
+  const finish = (request) => request.resolveRequest({ status: 200, statusText: 'OK', headers: {}, config: request.config, data: { code: 0, message: 'ok', data: { order_id: 1 } } })
+  const first = payIntent(1, 'wechat')
+  assert.equal(first, payIntent(1, 'wechat'))
+  await turn(); assert.equal(requests.length, 1); finish(requests.shift()); await first
+  const failed = payIntent(1, 'wechat')
+  await turn(); requests.shift().rejectRequest(new AxiosError('network', 'ERR_NETWORK')); await assert.rejects(failed)
+  const retry = payIntent(1, 'wechat')
+  assert.notEqual(retry, failed)
+  await turn(); finish(requests.shift()); await retry
+  const channel1 = payIntent(1, 'wechat')
+  const channel2 = payIntent(1, 'alipay')
+  assert.notEqual(channel1, channel2)
+  await turn(); assert.equal(requests.length, 2); requests.splice(0).forEach(finish); await Promise.all([channel1, channel2])
+  const old = payIntent(1, 'wechat')
+  await turn(); useAuthStore.getState().setAuth('another-token', user)
+  const fresh = payIntent(1, 'wechat')
+  assert.notEqual(old, fresh)
+  await turn(); assert.equal(requests.length, 2); requests.splice(0).forEach(finish); await Promise.all([old, fresh])
+  const unmounted = payIntent(1, 'wechat')
+  await turn(); const remounted = payIntent(1, 'wechat'); assert.equal(unmounted, remounted)
+  finish(requests.shift()); await remounted
+  const after = payIntent(1, 'wechat'); assert.notEqual(after, remounted)
+  await turn(); finish(requests.shift()); await after
+  console.log('订单 502 伪身份码、旧身份响应、中性标记及支付 in-flight 生命周期测试通过。')
+  console.log('不声称服务端幂等、跨标签去重，也未覆盖真实 React 挂载或浏览器。')
+} finally {
+  if (resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-checkout-test-')) await rm(resolvedTemp, { recursive: true })
+}

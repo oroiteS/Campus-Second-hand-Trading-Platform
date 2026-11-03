@@ -8,8 +8,9 @@ import type {
   PaymentChannel,
   PayStatusData,
   ReviewCreateInput,
-  ReviewItem,
+  OrderReview,
 } from '../types'
+import { useAuthStore } from '../stores/authStore'
 import { USE_MOCK } from './config'
 import { http } from './http'
 import {
@@ -54,14 +55,19 @@ export function getOrder(id: number): Promise<OrderDetail> {
   return http.get<OrderDetail>(`/orders/${id}`).then((res) => res.data)
 }
 
+// 仅合并同身份同参数的并发请求，不声称服务端幂等或重放保证。
+const pendingPayIntents = new Map<string, Promise<PayIntentData>>()
 /** POST /api/orders/{id}/pay-intent：发起模拟支付（channel 缺省 wechat；body 可省略） */
 export function payIntent(id: number, channel?: PaymentChannel): Promise<PayIntentData> {
-  if (USE_MOCK) {
-    return mockPayIntent(id, channel ?? 'wechat')
-  }
-  const body: Record<string, PaymentChannel> | undefined =
-    channel != null ? { channel } : undefined
-  return http.post<PayIntentData>(`/orders/${id}/pay-intent`, body).then((res) => res.data)
+  const key = `${useAuthStore.getState().identityVersion}:${id}:${channel ?? 'wechat'}`
+  const pending = pendingPayIntents.get(key)
+  if (pending) return pending
+  const body: Record<string, PaymentChannel> | undefined = channel != null ? { channel } : undefined
+  const request = (USE_MOCK ? mockPayIntent(id, channel ?? 'wechat') :
+    http.post<PayIntentData>(`/orders/${id}/pay-intent`, body).then((res) => res.data))
+    .finally(() => { pendingPayIntents.delete(key) })
+  pendingPayIntents.set(key, request)
+  return request
 }
 
 /** GET /api/orders/{id}/pay-status：查询支付状态（模拟支付恒 paid；轮询 1s × ≤10 次） */
@@ -89,9 +95,9 @@ export function cancelOrder(id: number): Promise<OrderDetail> {
 }
 
 /** POST /api/orders/{id}/review：提交评价（rating 1–5 必填；重复 9003 / 超窗 4001） */
-export function reviewOrder(id: number, body: ReviewCreateInput): Promise<ReviewItem> {
+export function reviewOrder(id: number, body: ReviewCreateInput): Promise<OrderReview> {
   if (USE_MOCK) {
     return mockReviewOrder(id, body)
   }
-  return http.post<ReviewItem>(`/orders/${id}/review`, body).then((res) => res.data)
+  return http.post<OrderReview>(`/orders/${id}/review`, body).then((res) => res.data)
 }

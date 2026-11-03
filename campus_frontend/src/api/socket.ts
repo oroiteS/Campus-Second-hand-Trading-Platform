@@ -2,12 +2,14 @@ import { io, type Socket } from 'socket.io-client'
 import { useAuthStore } from '../stores/authStore'
 import type { ChatContentType, ImageRef } from '../types'
 import { USE_MOCK } from './config'
-import { handleTokenInvalid } from './http'
+import { ApiError, handleBannedUser, handleCertificationRequired, handleTokenInvalid } from './http'
+import { getMe } from './users'
 import {
   connectMockSocket,
   disconnectMockSocket,
   emitMockSocketEvent,
   onMockSocketEvent,
+  registerMockDisconnectListener,
 } from './mock/socket'
 
 /**
@@ -33,6 +35,13 @@ export const WS_EVENTS = {
 } as const
 
 export type WsEventName = (typeof WS_EVENTS)[keyof typeof WS_EVENTS]
+
+/** 收包时间仅为本机历史观测，不代表实时状态。 */
+export function presenceLabel(online: boolean | null, observedAt?: number | null): string {
+  if (online == null || observedAt == null || !Number.isFinite(observedAt)) return '当前状态未知'
+  const time = new Date(observedAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+  return `最近收到${online ? '在线' : '离线'}信号：本机 ${time}（历史观测，当前状态未知）`
+}
 
 // ---- 事件载荷类型（websocket-事件.md v0.2.0「事件字段级 schema」节 TS 形态） ----
 
@@ -110,6 +119,84 @@ export type WsClientPayloads = {
 // ---- 真实连接（单例）+ 订阅注册表 ----
 
 let socket: Socket | null = null
+let connectionGeneration = 0
+let probing = false
+let requiresIdentityProbe = false
+let identityReconnectAttempted = false
+let connected = false
+const disconnectHandlers = new Set<(reason: string) => void>()
+const connectHandlers = new Set<() => void>()
+
+export function isSocketConnected(): boolean { return connected }
+export function onSocketDisconnect(handler: (reason: string) => void): () => void {
+  disconnectHandlers.add(handler)
+  return () => { disconnectHandlers.delete(handler) }
+}
+export function onSocketConnect(handler: () => void): () => void {
+  connectHandlers.add(handler)
+  return () => { connectHandlers.delete(handler) }
+}
+function connectedNow(): void {
+  connected = true
+  requiresIdentityProbe = false
+  identityReconnectAttempted = false
+  for (const handler of connectHandlers) handler()
+}
+function disconnectedNow(reason: string): void {
+  connected = false
+  if (reason === 'io server disconnect') requiresIdentityProbe = true
+  for (const handler of disconnectHandlers) handler(reason)
+  if (reason === 'io server disconnect') void probeIdentity()
+}
+registerMockDisconnectListener(disconnectedNow)
+
+export function canRetrySocketIdentity(): boolean { return requiresIdentityProbe }
+export function retrySocketIdentityProbe(): void {
+  if (requiresIdentityProbe && !probing) {
+    identityReconnectAttempted = false
+    void probeIdentity()
+  }
+}
+
+async function probeIdentity(): Promise<void> {
+  if (probing) return
+  const { token, user } = useAuthStore.getState()
+  if (!token || !user || user.role !== 'student') return
+  const generation = connectionGeneration
+  probing = true
+  try {
+    const profile = await getMe({ callerHandlesIdentityErrors: true })
+    if (generation !== connectionGeneration || useAuthStore.getState().token !== token) return
+    if (!profile || profile.id !== user.id || profile.role !== 'student' || profile.status !== 'active' ||
+        !['unverified', 'pending', 'approved', 'rejected'].includes(profile.auth_status) ||
+        typeof profile.username !== 'string' || typeof profile.student_no !== 'string' ||
+        typeof profile.email !== 'string' || typeof profile.nickname !== 'string' ||
+        typeof profile.display_name !== 'string' || typeof profile.created_at !== 'string' ||
+        !Number.isFinite(Date.parse(profile.created_at)) ||
+        (profile.auth_status === 'approved' && (!profile.school || !Number.isInteger(profile.school.id) ||
+          typeof profile.school.name !== 'string' || typeof profile.school.multi_campus !== 'boolean'))) {
+      throw new Error('身份信息无效')
+    }
+    useAuthStore.getState().setUser(profile)
+    if (profile.auth_status !== 'approved') {
+      handleCertificationRequired()
+      return
+    }
+    if (identityReconnectAttempted) {
+      window.alert('连接未恢复，请稍后手动重试')
+      return
+    }
+    identityReconnectAttempted = true
+    connectSocket(token)
+  } catch (error) {
+    if (generation !== connectionGeneration || useAuthStore.getState().token !== token) return
+    if (error instanceof ApiError && error.status === 401 && error.code === 1003) handleTokenInvalid('登录已注销，请重新登录')
+    else if (error instanceof ApiError && error.status === 403 && error.code === 2006) handleBannedUser()
+    else window.alert('连接已中断，身份核验失败，请稍后重试')
+  } finally {
+    probing = false
+  }
+}
 
 /** 统一 handler 存储：具体载荷类型的 handler 经逆变安全存取 */
 type RealEventHandler = (payload: never) => void
@@ -151,14 +238,24 @@ function connectRealSocket(token: string): void {
       socket.on(event, handler as (...args: unknown[]) => void)
     }
   }
+  socket.on('connect', connectedNow)
+  socket.on('disconnect', disconnectedNow)
   socket.on('connect_error', (err: Error & { data?: ConnectErrorPayload }) => {
     const code = err.data?.code
     if (code === 1001 || code === 1002 || code === 1003) {
-      // 令牌失效：断开连接并接入既有兜底链（清令牌 + 引导登录）
       disconnectSocket()
-      handleTokenInvalid()
+      handleTokenInvalid(code === 1003 ? '登录已注销，请重新登录' : undefined)
+    } else if (code === 2006) {
+      disconnectSocket()
+      handleBannedUser()
+    } else if (code === 1004) {
+      teardownRealSocket()
+      requiresIdentityProbe = true
+      disconnectedNow('identity required')
+      void probeIdentity()
+    } else if (code === 9003) {
+      disconnectSocket()
     }
-    // 其余拒连码（2006 封禁 / 9003 管理员 / 1004 未认证）由页面守卫与登录链路负责
   })
 }
 
@@ -169,8 +266,11 @@ function connectRealSocket(token: string): void {
  * 重建会丢弃旧实例监听，活跃订阅经 realHandlers 注册表在新连接上自动重挂（S-4）。
  */
 export function connectSocket(token: string): void {
+  const user = useAuthStore.getState().user
+  if (!user || user.role !== 'student' || user.auth_status !== 'approved') return
+  connectionGeneration += 1
   if (USE_MOCK) {
-    connectMockSocket(token)
+    if (connectMockSocket(token)) connectedNow()
     return
   }
   connectRealSocket(token)
@@ -178,6 +278,10 @@ export function connectSocket(token: string): void {
 
 /** 断开连接并清理全部监听（logout / 令牌失效统一路径） */
 export function disconnectSocket(): void {
+  requiresIdentityProbe = false
+  identityReconnectAttempted = false
+  connectionGeneration += 1
+  if (connected) disconnectedNow('io client disconnect')
   if (USE_MOCK) {
     disconnectMockSocket()
     return
@@ -247,10 +351,9 @@ export function initSocketLifecycle(): void {
     connectSocket(token)
   }
   useAuthStore.subscribe((state, prev) => {
-    if (state.token === prev.token) {
-      return
-    }
-    if (state.token) {
+    if (state.token === prev.token && state.user?.id === prev.user?.id &&
+        state.user?.role === prev.user?.role && state.user?.auth_status === prev.user?.auth_status) return
+    if (state.token && state.user?.role === 'student' && state.user.auth_status === 'approved') {
       connectSocket(state.token)
     } else {
       disconnectSocket()

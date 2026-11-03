@@ -1,5 +1,5 @@
 import { Button, Input, Result } from 'antd'
-import { useCallback, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { createOrder } from '../../api/orders'
 import { getProduct } from '../../api/products'
@@ -7,7 +7,7 @@ import { ApiError } from '../../api/http'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
 import { useQueryList } from '../../hooks/useQueryList'
-import { useAuthPhase, useAuthStore } from '../../stores/authStore'
+import { isOrderCheckRequired, setOrderCheckRequired, useAuthPhase, useAuthStore, usePrivacyReadAllowed } from '../../stores/authStore'
 import type { ProductDetail } from '../../types'
 import { errorMessage, extractFieldErrors, isTokenInvalidError } from '../../utils/apiError'
 import { formatPrice } from '../../utils/format'
@@ -30,6 +30,8 @@ const BUYER_REMARK_MAX = 200
  */
 export function OrderCheckoutPage() {
   const phase = useAuthPhase()
+  const privacyAllowed = usePrivacyReadAllowed()
+  const identityVersion = useAuthStore((state) => state.identityVersion)
   const location = useLocation()
 
   // 页面入口守卫（与路由层 RequireStudent 双层拦截）
@@ -43,19 +45,24 @@ export function OrderCheckoutPage() {
     return <Navigate to="/" replace />
   }
 
-  return <OrderCheckout />
+  if (!privacyAllowed) return <Result status="warning" title="浏览器缓存控制器未验证" subTitle="请停止读取并关闭此页面；若曾提交订单，请用原账号认证后查看我买到的订单，勿重复提交。" />
+  return <OrderCheckout key={identityVersion} />
 }
 
 function OrderCheckout() {
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
   const currentUser = useAuthStore((s) => s.user)
+  const identityVersion = useAuthStore((s) => s.identityVersion)
 
   const productId = Number(searchParams.get('productId'))
   const validId = Number.isInteger(productId) && productId > 0
 
   // fetcher 按 productId memoize（useQueryList 以引用为依赖；非法 id 时 enabled=false 不发请求）
-  const fetchProduct = useCallback(() => getProduct(productId), [productId])
+  const fetchProduct = useCallback(() => {
+    if (navigator.serviceWorker?.controller) return Promise.reject(new Error('浏览器缓存控制器未验证，已停止读取'))
+    return getProduct(productId, { fresh: true })
+  }, [productId])
   const { data: product, loading, error, retry } = useQueryList(fetchProduct, validId)
 
   // 非法 id（缺参/非正整数）：直接 404 语义
@@ -101,7 +108,7 @@ function OrderCheckout() {
             />
           </div>
         ) : (
-          product && <CheckoutForm key={product.id} product={product} />
+          product && <CheckoutForm key={`${identityVersion}-${currentUser?.id}-${product.id}`} product={product} />
         )}
       </StateView>
     </div>
@@ -116,6 +123,52 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [confirmed, setConfirmed] = useState<ProductDetail | null>(product)
+  const [refreshing, setRefreshing] = useState(false)
+  const [unknown, setUnknown] = useState(isOrderCheckRequired)
+  const [blocked, setBlocked] = useState(!!navigator.serviceWorker?.controller)
+  const requestSeq = useRef(0)
+  const submitLock = useRef(false)
+
+  useEffect(() => {
+    const onControllerChange = () => {
+      requestSeq.current += 1
+      setConfirmed(null)
+      setBlocked(true)
+      if (submitLock.current) setUnknown(true)
+    }
+    navigator.serviceWorker?.addEventListener('controllerchange', onControllerChange)
+    return () => {
+      requestSeq.current += 1
+      navigator.serviceWorker?.removeEventListener('controllerchange', onControllerChange)
+    }
+  }, [])
+
+  async function refreshPrice(): Promise<void> {
+    if (unknown || submitting || refreshing) return
+    const sequence = ++requestSeq.current
+    const token = useAuthStore.getState().token
+    setConfirmed(null)
+    if (navigator.serviceWorker?.controller) {
+      setBlocked(true)
+      return
+    }
+    setRefreshing(true)
+    setFormError(null)
+    try {
+      const result = await getProduct(product.id, { fresh: true })
+      if (sequence !== requestSeq.current || token !== useAuthStore.getState().token || navigator.serviceWorker?.controller) return
+      if (result.id !== product.id || result.status !== 'on_sale' || !Number.isFinite(result.price) ||
+          result.seller?.id === useAuthStore.getState().user?.id) {
+        throw new Error('商品当前不可购买')
+      }
+      setConfirmed(result)
+    } catch (err) {
+      if (sequence === requestSeq.current && token === useAuthStore.getState().token) setFormError(errorMessage(err, '刷新失败，请重试'))
+    } finally {
+      if (sequence === requestSeq.current) setRefreshing(false)
+    }
+  }
 
   function clearFieldError(field: string): void {
     setFieldErrors((prev) => {
@@ -130,7 +183,9 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault()
-    if (submitting) return
+    if (submitLock.current || submitting || refreshing || unknown || blocked || !confirmed || navigator.serviceWorker?.controller) return
+    const sequence = requestSeq.current
+    const token = useAuthStore.getState().token
     // 客户端预检（validators 同源；非法拦截不发请求）
     const nextErrors: Record<string, string> = {}
     const placeError = validateDealPlaceOptional(dealPlace)
@@ -143,24 +198,62 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
     }
     setFieldErrors({})
     setFormError(null)
+    if (!setOrderCheckRequired(true)) {
+      setUnknown(true)
+      setFormError('无法保存人工核查提醒，请停止下单')
+      return
+    }
+    submitLock.current = true
     setSubmitting(true)
     createOrder({
       product_id: product.id,
-      ...(dealPlace.trim() !== '' ? { deal_place: dealPlace } : {}),
-      ...(buyerRemark.trim() !== '' ? { buyer_remark: buyerRemark } : {}),
+      expected_price: confirmed.price,
+      ...(dealPlace !== '' ? { deal_place: dealPlace } : {}),
+      ...(buyerRemark !== '' ? { buyer_remark: buyerRemark } : {}),
     })
       .then((order) => {
+        if (sequence !== requestSeq.current || token !== useAuthStore.getState().token) return
+        const snapshot = order?.product
+        const validResponse = order && Number.isInteger(order.id) && order.id > 0 &&
+          typeof order.order_no === 'string' && order.order_no.length > 0 &&
+          order.viewer_role === 'buyer' && order.status === 'pending_payment' &&
+          typeof order.amount === 'number' && Number.isFinite(order.amount) && order.amount === confirmed.price &&
+          typeof order.created_at === 'string' && Number.isFinite(Date.parse(order.created_at)) &&
+          snapshot?.snapshot_state === 'available' && typeof snapshot.title === 'string' &&
+          typeof snapshot.condition === 'string' && typeof snapshot.cover?.url === 'string' &&
+          (order.deal_place === null || typeof order.deal_place === 'string') &&
+          (order.buyer_remark === null || typeof order.buyer_remark === 'string') &&
+          (order.pay_deadline === null || typeof order.pay_deadline === 'string') &&
+          Array.isArray(order.timeline) && order.timeline.every((item) => item && item.operator?.label === '操作方不可确定' && item.note === '订单状态已更新') &&
+          order.payment === null && order.review === null && !('buyer' in order) && !('seller' in order)
+        if (!validResponse) {
+          setUnknown(true)
+          setConfirmed(null)
+          return
+        }
+        setOrderCheckRequired(false)
         navigate(`/orders/${order.id}`, { replace: true })
       })
       .catch((err: unknown) => {
-        if (err instanceof ApiError && err.code === 9001) {
+        if (sequence !== requestSeq.current || token !== useAuthStore.getState().token) return
+        if (!(err instanceof ApiError) || err.status == null || err.status >= 500 || err.code === -1) {
+          setUnknown(true)
+          setConfirmed(null)
+        } else if (err.status === 409 && err.code === 9003 && err.message === '商品价格已变化，请刷新后重新确认') {
+          setOrderCheckRequired(false)
+          setConfirmed(null)
+          setFormError(err.message)
+        } else if (err.code === 9001) {
+          setOrderCheckRequired(false)
           setFieldErrors(extractFieldErrors(err) ?? {})
         } else if (!isTokenInvalidError(err)) {
+          setOrderCheckRequired(false)
           setFormError(errorMessage(err, '下单失败，请稍后重试'))
         }
       })
       .finally(() => {
-        setSubmitting(false)
+        submitLock.current = false
+        if (sequence === requestSeq.current && token === useAuthStore.getState().token) setSubmitting(false)
       })
   }
 
@@ -180,7 +273,7 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
         )}
         <div className="order-checkout__product-info">
           <h2 className="order-checkout__product-title">{product.title}</h2>
-          <p className="order-checkout__product-price">{formatPrice(product.price)}</p>
+          <p className="order-checkout__product-price">{confirmed ? formatPrice(confirmed.price) : '价格待确认'}</p>
           <p className="order-checkout__product-meta">
             {CONDITION_TEXT[product.condition]}
             {product.campus ? ` · ${product.campus.name}` : ''}
@@ -204,12 +297,12 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
             }}
             aria-invalid={fieldErrors.deal_place ? true : undefined}
             aria-describedby={
-              fieldErrors.deal_place ? 'checkout-deal-place-error' : 'checkout-deal-place-hint'
+              fieldErrors.deal_place ? 'checkout-deal-place-hint checkout-deal-place-error' : 'checkout-deal-place-hint'
             }
             status={fieldErrors.deal_place ? 'error' : undefined}
           />
           <p id="checkout-deal-place-hint" className="form-field__hint">
-            线下面交地点，0–{DEAL_PLACE_MAX} 字符（{dealPlace.length}/{DEAL_PLACE_MAX}）
+            线下面交地点，0–{DEAL_PLACE_MAX} 字符（{dealPlace.length}/{DEAL_PLACE_MAX}）。请勿填写个人敏感信息。
           </p>
           {fieldErrors.deal_place && (
             <p id="checkout-deal-place-error" className="form-field__error" role="alert">
@@ -233,13 +326,13 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
             aria-invalid={fieldErrors.buyer_remark ? true : undefined}
             aria-describedby={
               fieldErrors.buyer_remark
-                ? 'checkout-buyer-remark-error'
+                ? 'checkout-buyer-remark-hint checkout-buyer-remark-error'
                 : 'checkout-buyer-remark-hint'
             }
             status={fieldErrors.buyer_remark ? 'error' : undefined}
           />
           <p id="checkout-buyer-remark-hint" className="form-field__hint">
-            给卖家的留言，0–{BUYER_REMARK_MAX} 字符（{buyerRemark.length}/{BUYER_REMARK_MAX}）
+            给卖家的留言，0–{BUYER_REMARK_MAX} 字符（{buyerRemark.length}/{BUYER_REMARK_MAX}）。请勿填写个人敏感信息。
           </p>
           {fieldErrors.buyer_remark && (
             <p id="checkout-buyer-remark-error" className="form-field__error" role="alert">
@@ -248,6 +341,8 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
           )}
         </div>
 
+        {unknown && <p role="alert">下单结果未确定，请勿重复提交；使用原账号重新登录并完成所需认证后查看我买到的订单</p>}
+        {blocked && <p role="alert">浏览器缓存控制器未验证，请停止操作并关闭此页面。</p>}
         {formError && (
           <p className="form-field__error" role="alert">
             {formError}
@@ -259,10 +354,12 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
             type="primary"
             htmlType="submit"
             loading={submitting}
+            disabled={!confirmed || refreshing || unknown || blocked}
             aria-busy={submitting}
           >
-            提交订单（{formatPrice(product.price)}）
+            提交订单{confirmed ? `（${formatPrice(confirmed.price)}）` : ''}
           </Button>
+          <Button onClick={() => void refreshPrice()} disabled={submitting || refreshing || unknown || blocked} loading={refreshing}>刷新价格</Button>
           <Link to={`/products/${product.id}`}>返回商品详情</Link>
         </div>
       </form>

@@ -7,9 +7,10 @@ import { PAY_SUCCESS_ANIM_MS, QrPayPanel, type PayPanelPhase } from '../../compo
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
 import { usePayPolling } from '../../hooks/usePayPolling'
-import { useAuthPhase } from '../../stores/authStore'
+import { useAuthPhase, useAuthStore, usePrivacyReadAllowed } from '../../stores/authStore'
 import type { OrderDetail, PayIntentData } from '../../types'
 import { errorMessage, isTokenInvalidError } from '../../utils/apiError'
+import { errorText } from '../../utils/errors'
 import { ORDER_STATUS_TEXT } from '../../utils/statusText'
 import './order.css'
 
@@ -25,6 +26,8 @@ const SUCCESS_REDIRECT_DELAY_MS = 900
  */
 export function OrderPayPage() {
   const phase = useAuthPhase()
+  const privacyAllowed = usePrivacyReadAllowed()
+  const identityVersion = useAuthStore((state) => state.identityVersion)
   const location = useLocation()
   const { id } = useParams()
 
@@ -48,7 +51,8 @@ export function OrderPayPage() {
     )
   }
 
-  return <OrderPay key={orderId} orderId={orderId} />
+  if (!privacyAllowed) return <Result status="warning" title="浏览器缓存控制器未验证" subTitle="请停止读取并关闭此页面，在安全环境重开。" />
+  return <OrderPay key={`${identityVersion}-${orderId}`} orderId={orderId} />
 }
 
 /** 终态（非待支付）：{ status, message } —— 9003 中断轮询 / payIntent 拒绝时呈现 */
@@ -79,11 +83,13 @@ function OrderPay({ orderId }: { orderId: number }) {
   /** 9003 终态文案区分：已支付给入口，已取消/已关闭给终态提示 */
   const resolveTerminal = useCallback(
     (message: string): void => {
+      const identityVersion = useAuthStore.getState().identityVersion
       getOrder(orderId)
         .then((orderData) => {
+          if (!mountedRef.current || useAuthStore.getState().identityVersion !== identityVersion) return
           setOrder(orderData)
           if (orderData.status === 'paid') {
-            setTerminal({ title: '订单已支付', message: '无需重复支付，可直接前往订单详情确认完成' })
+            setTerminal({ title: '订单已支付', message })
           } else {
             setTerminal({
               title: `订单当前为「${ORDER_STATUS_TEXT[orderData.status]}」`,
@@ -92,6 +98,7 @@ function OrderPay({ orderId }: { orderId: number }) {
           }
         })
         .catch(() => {
+          if (!mountedRef.current || useAuthStore.getState().identityVersion !== identityVersion) return
           setTerminal({ title: '订单不可支付', message: message || '该订单不允许发起支付' })
         })
     },
@@ -100,22 +107,27 @@ function OrderPay({ orderId }: { orderId: number }) {
 
   /** 发起支付请求（payIntent 创建 pending 支付记录）；effect 与重试共用，不同步置态 */
   const loadPayRequest = useCallback((): void => {
+    const identityVersion = useAuthStore.getState().identityVersion
+    const current = () => mountedRef.current && useAuthStore.getState().identityVersion === identityVersion
     Promise.all([getOrder(orderId), payIntent(orderId)])
       .then(([orderData, intentData]) => {
+        if (!current()) return
         setOrder(orderData)
         setIntent(intentData)
       })
       .catch((err: unknown) => {
+        if (!current()) return
         if (err instanceof ApiError && err.code === 9002) {
           setNotFound(true)
         } else if (err instanceof ApiError && err.code === 9003) {
-          resolveTerminal(err.message)
+          resolveTerminal(errorText({ operation: 'createPayIntent', status: err.status, code: err.code,
+            message: err.message, role: useAuthStore.getState().user?.role }))
         } else if (!isTokenInvalidError(err)) {
           setLoadError(errorMessage(err, '支付发起失败，请稍后重试'))
         }
       })
       .finally(() => {
-        setLoading(false)
+        if (current()) setLoading(false)
       })
   }, [orderId, resolveTerminal])
 
@@ -164,7 +176,8 @@ function OrderPay({ orderId }: { orderId: number }) {
       }, PAY_SUCCESS_ANIM_MS)
     })
     // 卸载守卫：清理 effect 先于 then 链续行执行时为 false，直接终止续链
-    const alive = (): boolean => mountedRef.current
+    const identityVersion = useAuthStore.getState().identityVersion
+    const alive = (): boolean => mountedRef.current && useAuthStore.getState().identityVersion === identityVersion
     startPolling()
       .then(() => animation.then())
       .then(() => {
@@ -181,7 +194,8 @@ function OrderPay({ orderId }: { orderId: number }) {
           if (err instanceof ApiError && err.code === 9003) {
             // 订单已取消/已关闭/未发起支付：终态提示，中断轮询
             setPanelPhase('idle')
-            resolveTerminal(err.message)
+            resolveTerminal(errorText({ operation: 'getPayStatus', status: err.status, code: err.code,
+              message: err.message, role: useAuthStore.getState().user?.role }))
             return
           }
           setPanelPhase('exhausted')

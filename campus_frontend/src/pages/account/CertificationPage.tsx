@@ -2,6 +2,7 @@ import { Alert, Button, Input, Select, Tag } from 'antd'
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { submitApplication } from '../../api/certification'
+import { ApiError } from '../../api/http'
 import { USE_MOCK } from '../../api/config'
 import { getMyApplications } from '../../api/certification'
 import { listSchools } from '../../api/schools'
@@ -11,6 +12,7 @@ import { useAuthStore } from '../../stores/authStore'
 import type { AuthApplication, SchoolWithCampuses } from '../../types'
 import { useAsyncData } from '../../hooks/useAsyncData'
 import { errorMessage, extractFieldErrors, isTokenInvalidError } from '../../utils/apiError'
+import { errorText } from '../../utils/errors'
 import { formatDateTime } from '../../utils/format'
 import { isInternalPath } from '../../utils/routeState'
 import { AUTH_STATUS_TEXT } from '../../utils/statusText'
@@ -340,8 +342,10 @@ function CertificationForm({
           onError(errorMessage(err, '提交失败，请稍后重试'))
         }
       } else if (!isTokenInvalidError(err)) {
-        // 9003 状态冲突等表单级反馈
-        onError(errorMessage(err, '提交失败，请稍后重试'))
+        // 仅明确的管理员准入错误统一文案，学生与其他业务错误不变。
+        const role = useAuthStore.getState().user?.role
+        onError(role === 'admin' && err instanceof ApiError ? errorText({ operation: 'submitAuthApplication',
+          status: err.status, code: err.code, message: err.message, role }) : errorMessage(err, '提交失败，请稍后重试'))
       }
     } finally {
       setSubmitting(false)

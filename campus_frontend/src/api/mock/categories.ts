@@ -8,19 +8,28 @@ import { requireVerifiedSession } from './users'
  * 本文件是分类数据的唯一持有处，products mock 引用同一常量做 9001 复验，
  * 避免两处漂移。
  */
-export const MOCK_CATEGORIES: CategoryRef[] = [
-  { id: 1, name: '数码电子' },
-  { id: 2, name: '图书教材' },
-  { id: 3, name: '生活用品' },
-  { id: 4, name: '运动户外' },
-  { id: 5, name: '服饰鞋包' },
-  { id: 6, name: '其他' },
+export type MockCategory = CategoryRef & {
+  status: 'enabled' | 'disabled'
+  sort_order: number
+  created_at: string
+}
+
+export const MOCK_CATEGORIES: MockCategory[] = [
+  { id: 1, name: '数码电子', status: 'enabled', sort_order: 1, created_at: '2026-09-01T08:00:00+08:00' },
+  { id: 2, name: '图书教材', status: 'enabled', sort_order: 2, created_at: '2026-09-01T08:00:00+08:00' },
+  { id: 3, name: '生活用品', status: 'enabled', sort_order: 3, created_at: '2026-09-01T08:00:00+08:00' },
+  { id: 4, name: '运动户外', status: 'enabled', sort_order: 4, created_at: '2026-09-01T08:00:00+08:00' },
+  { id: 5, name: '服饰鞋包', status: 'enabled', sort_order: 5, created_at: '2026-09-01T08:00:00+08:00' },
+  { id: 6, name: '其他', status: 'enabled', sort_order: 6, created_at: '2026-09-01T08:00:00+08:00' },
+  { id: 7, name: '停用分类', status: 'disabled', sort_order: 7, created_at: '2026-09-01T08:00:00+08:00' },
 ]
 
 export function mockListCategories(): Promise<CategoryRef[]> {
   return delay(250).then(() => {
     // 契约鉴权口径 verified（与商品域准入线一致）：未认证 → 403/1004 引导
     requireVerifiedSession()
-    return MOCK_CATEGORIES.map((category) => ({ ...category }))
+    return MOCK_CATEGORIES.filter((category) => category.status === 'enabled')
+      .slice().sort((a, b) => a.sort_order - b.sort_order || a.id - b.id)
+      .map(({ id, name }) => ({ id, name }))
   })
 }

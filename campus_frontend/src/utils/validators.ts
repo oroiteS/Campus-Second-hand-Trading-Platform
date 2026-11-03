@@ -195,10 +195,19 @@ export function validatePriceRange(min: string, max: string): string | null {
 
 /** 商品标题：1–50 字符 */
 export function validateTitle(value: string): string | null {
-  if (!value.trim()) {
+  // 与 Python 3.12 str.isspace 冻结集合一致；FEFF 并非空白。
+  const whitespace = (code: number): boolean =>
+    (code >= 0x09 && code <= 0x0d) || (code >= 0x1c && code <= 0x20) ||
+    code === 0x85 || code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000
+  if (Array.from(value).every((character) => whitespace(character.codePointAt(0) ?? 0))) {
     return '请输入标题'
   }
-  if (value.length > 50) {
+  if (Array.from(value).some((character) => {
+    const code = character.codePointAt(0) ?? 0
+    return code >= 0xd800 && code <= 0xdfff
+  })) return '标题包含无效字符'
+  if (Array.from(value).length > 50) {
     return '标题长度不得超过 50 个字符'
   }
   return null

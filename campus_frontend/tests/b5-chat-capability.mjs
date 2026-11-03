@@ -1,0 +1,205 @@
+// 本测试覆盖共享可读资格与隔离 mock SID，不替代 React 页面或真实 Socket.IO 验收。
+// 本地 Node 支持 TypeScript 类型剥离时：node tests/b5-chat-capability.mjs
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { build } from 'vite'
+import { recheckUnknownConversation, useChatUnreadStore as store } from '../src/stores/chatUnreadStore.ts'
+
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail })
+  return { promise, resolve, reject }
+}
+let current = true
+let callbacks = 0
+let reads = 0
+function check(id, result) {
+  recheckUnknownConversation(id, () => { reads += 1; return result.promise }, () => current, () => { callbacks += 1 })
+}
+
+// 未知事件只触发一次重查；404 确证后在途旧 200 和迟到事件均不复活。
+store.getState().reset()
+let result = deferred()
+check(10, result)
+check(10, result)
+await nextTurn()
+assert.equal(reads, 1)
+store.getState().deny(10)
+result.resolve('readable')
+await nextTurn()
+assert.equal(store.getState().readable[10], false)
+store.getState().addOne(10)
+assert.equal(store.getState().counts[10], undefined)
+check(10, deferred())
+await nextTurn()
+assert.equal(reads, 1)
+assert.equal(callbacks, 0)
+
+// 新世代历史 200 可恢复；迟到的旧 404 不得覆盖新授权。
+store.getState().reset()
+result = deferred()
+check(11, result)
+await nextTurn()
+store.getState().authorize(11)
+result.resolve('not-found')
+await nextTurn()
+assert.equal(store.getState().readable[11], true)
+
+// 404 为关闭；网络失败为未知，后续可重新检查。
+store.getState().reset()
+result = deferred()
+check(12, result)
+result.resolve('not-found')
+await nextTurn()
+assert.equal(store.getState().readable[12], false)
+store.getState().reset()
+result = deferred()
+check(13, result)
+result.reject(new Error('network'))
+await nextTurn()
+assert.equal(store.getState().readable[13], undefined)
+result = deferred()
+check(13, result)
+result.resolve('readable')
+await nextTurn()
+assert.equal(store.getState().readable[13], true)
+
+// 断线/切身份后旧结果无效；清空前已确认的未读不在断线后保留。
+store.getState().addOne(13)
+assert.equal(store.getState().counts[13], 1)
+result = deferred()
+check(14, result)
+await nextTurn()
+store.getState().suspend()
+result.resolve('readable')
+await nextTurn()
+assert.equal(store.getState().readable[14], undefined)
+assert.equal(store.getState().counts[13], undefined)
+store.getState().reset()
+result = deferred()
+check(15, result)
+current = false
+result.resolve('readable')
+await nextTurn()
+assert.equal(store.getState().readable[15], undefined)
+
+// 两个独立构建上下文模拟同一用户的两个 SID；不把单 Map 覆盖视为多连接。
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const temp = await mkdtemp(join(tmpdir(), 'b5fe-chat-test-'))
+const resolvedTemp = await realpath(temp)
+const resolvedRoot = await realpath(tmpdir())
+assert.ok(resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-chat-test-'))
+const contexts = []
+try {
+  const entryText = [
+    `import ${JSON.stringify(join(root, 'src/api/mock/auth.ts'))}`,
+    `export { connectSocket, disconnectSocket, onSocketEvent, emitSocketEvent, WS_EVENTS } from ${JSON.stringify(join(root, 'src/api/socket.ts'))}`,
+    `export { mockUploadImage, mockPreviewUpload } from ${JSON.stringify(join(root, 'src/api/mock/uploads.ts'))}`,
+    `export { createMockPresenceProbe } from ${JSON.stringify(join(root, 'src/api/mock/socket.ts'))}`,
+    `export { findMockConversation, mockListMessages, mockMarkRead } from ${JSON.stringify(join(root, 'src/api/mock/conversations.ts'))}`,
+    `export { setMockAuthStatus } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
+    `export { useAuthStore } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
+  ].join('\n')
+  const user = { id: 1002, username: 'student02', student_no: '2024010102', email: 'x@example.edu.cn', nickname: '小明', display_name: '小明', phone: null, avatar: null, school: { id: 1, name: '示例大学', multi_campus: true }, campus: { id: 1, school_id: 1, name: '东校区' }, role: 'student', auth_status: 'approved', status: 'active', credit_score: null, created_at: '2026-09-01T09:30:00+08:00' }
+  const saved = JSON.stringify({ state: { token: 'mock-test-token', user, identityVersion: 1 }, version: 0 })
+  globalThis.window = { localStorage: { getItem: (key) => key === 'campus-auth' ? saved : null, setItem() {}, removeItem() {} }, location: { pathname: '/chat', search: '', assign() {} }, alert() {} }
+  for (const name of ['sid-a', 'sid-b']) {
+    const dir = join(temp, name)
+    await mkdir(dir)
+    const entry = join(dir, 'entry.ts')
+    await writeFile(entry, entryText)
+    await writeFile(join(dir, 'package.json'), '{"type":"module"}\n')
+    await symlink(join(root, 'node_modules'), join(dir, 'node_modules'))
+    await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+      define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('true') },
+      build: { ssr: entry, outDir: dir, emptyOutDir: false },
+    })
+    const ctx = await import(pathToFileURL(join(dir, 'entry.js')).href)
+    ctx.connectSocket('mock-test-token')
+    contexts.push(ctx)
+  }
+  const [a, b] = contexts
+  const receivedA = []
+  const receivedB = []
+  const offA = a.onSocketEvent(a.WS_EVENTS.PRESENCE, (payload) => receivedA.push(payload))
+  const offB = b.onSocketEvent(b.WS_EVENTS.PRESENCE, (payload) => receivedB.push(payload))
+  const convA = a.findMockConversation(501)
+  const convB = b.findMockConversation(501)
+  assert.ok(convA && convB)
+  // 第一阶段：提交前 pending/suspended/invalidated/断线分别 fail closed。
+  let probe = a.createMockPresenceProbe(3001, true)
+  convA.historyAuditState = 'pending'
+  assert.equal(probe.submit(), false)
+  const otherConv = a.findMockConversation(502)
+  assert.ok(otherConv)
+  otherConv.historyAuditState = 'verified'
+  const allowedOther = a.createMockPresenceProbe(3004, true)
+  assert.equal(allowedOther.submit(), true)
+  assert.equal(allowedOther.deliver(), true)
+  receivedA.length = 0
+  convA.historyAuditState = 'verified'
+  probe = a.createMockPresenceProbe(3001, true)
+  a.setMockAuthStatus(3001, 'unverified')
+  assert.equal(probe.submit(), false)
+  a.setMockAuthStatus(3001, 'approved')
+  probe = a.createMockPresenceProbe(3001, true)
+  convA.invalidated = true
+  assert.equal(probe.submit(), false)
+  convA.invalidated = false
+  // 另一隔离连接和会话不被错误屏蔽。
+  let other = b.createMockPresenceProbe(3001, true)
+  assert.equal(other.submit(), true)
+  assert.equal(other.deliver(), true)
+  assert.equal(receivedB.length, 1)
+  // 第二阶段：verified 已提交，再转 pending，合法迟到帧仍可交付。
+  probe = a.createMockPresenceProbe(3001, false)
+  assert.equal(probe.submit(), true)
+  convA.historyAuditState = 'pending'
+  assert.equal(probe.deliver(), true)
+  assert.deepEqual(receivedA, [{ user_id: 3001, online: false }])
+  convA.historyAuditState = 'verified'
+  // 提交后切号/断线，不得向旧身份或旧连接交付。
+  probe = a.createMockPresenceProbe(3001, true)
+  assert.equal(probe.submit(), true)
+  a.useAuthStore.getState().setAuth('new-token', { ...user, id: 1009 })
+  assert.equal(probe.deliver(), false)
+  other = b.createMockPresenceProbe(3001, false)
+  assert.equal(other.submit(), true)
+  const notYetSubmitted = b.createMockPresenceProbe(3001, true)
+  b.disconnectSocket()
+  assert.equal(notYetSubmitted.submit(), false)
+  assert.equal(other.deliver(), false)
+  assert.equal(receivedB.length, 1)
+  offA(); offB()
+
+  // 聊天图片关联仅在可读会话有效，pending 禁写但保留读资格。
+  a.useAuthStore.getState().setAuth('again-token', user)
+  a.connectSocket('again-token')
+  globalThis.FileReader = class { result = 'data:image/png;base64,AA=='; readAsDataURL() { queueMicrotask(() => this.onload()) } }
+  const image = await a.mockUploadImage(new File(['x'], 'test.png', { type: 'image/png' }), 'image_message')
+  const errors = []
+  const offErrors = a.onSocketEvent(a.WS_EVENTS.ERROR, (error) => errors.push(error))
+  convA.historyAuditState = 'pending'
+  const readonlyHistory = await a.mockListMessages(501, 1, 20)
+  assert.equal(readonlyHistory.can_write, false)
+  assert.ok(readonlyHistory.items.length > 0)
+  await assert.rejects(a.mockMarkRead(501), (error) => error.code === 9003 && error.status === 409)
+  a.emitSocketEvent(a.WS_EVENTS.SEND, { client_msg_id: 'pending-image', conversation_id: 501, content_type: 'image', content: null, image_id: image.id })
+  await new Promise((resolveWait) => setTimeout(resolveWait, 350))
+  assert.equal(errors.at(-1)?.code, 9003)
+  convA.historyAuditState = 'verified'
+  a.emitSocketEvent(a.WS_EVENTS.SEND, { client_msg_id: 'verified-image', conversation_id: 501, content_type: 'image', content: null, image_id: image.id })
+  assert.equal(a.mockPreviewUpload(image.id).id, image.id)
+  a.setMockAuthStatus(3001, 'unverified')
+  assert.throws(() => a.mockPreviewUpload(image.id), (error) => error.code === 9002 && error.status === 404)
+  offErrors()
+  console.log('聊天资格交错、两隔离 mock SID 的 presence 双阶段与聊天图关联测试通过；不替代真实浏览器与 Socket.IO。')
+} finally {
+  for (const ctx of contexts) ctx.disconnectSocket()
+  if (resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-chat-test-')) await rm(resolvedTemp, { recursive: true })
+}

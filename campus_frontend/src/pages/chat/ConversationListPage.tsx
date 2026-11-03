@@ -2,13 +2,14 @@ import { Pagination } from 'antd'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, Navigate, useLocation } from 'react-router-dom'
 import { listConversations } from '../../api/conversations'
-import { onSocketEvent, WS_EVENTS, type WsNewMessagePayload } from '../../api/socket'
+import { isSocketConnected, onSocketConnect, onSocketDisconnect, onSocketEvent, presenceLabel, WS_EVENTS, type WsNewMessagePayload } from '../../api/socket'
 import { OnlineDot } from '../../components/OnlineDot'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
 import { ForbiddenPage } from '../../pages/ForbiddenPage'
 import { useQueryList } from '../../hooks/useQueryList'
 import { useAuthPhase, useAuthStore } from '../../stores/authStore'
+import { useChatUnreadStore } from '../../stores/chatUnreadStore'
 import type { ConversationSummary, Paginated } from '../../types'
 import { formatRelativeTime } from './chatTime'
 import './chat.css'
@@ -24,6 +25,8 @@ const PAGE_SIZE = 20
  */
 export function ConversationListPage() {
   const phase = useAuthPhase()
+  const identityVersion = useAuthStore((state) => state.identityVersion)
+  const readableRevision = useChatUnreadStore((state) => state.revision)
   const location = useLocation()
 
   // 页面入口守卫（与路由层 RequireStudent 双层拦截；管理员无聊天能力 → 403）
@@ -37,12 +40,14 @@ export function ConversationListPage() {
     return <ForbiddenPage />
   }
 
-  return <ConversationList />
+  return <ConversationList key={`${identityVersion}-${readableRevision}`} />
 }
 
 function ConversationList() {
   const [page, setPage] = useState(1)
   const meId = useAuthStore((s) => s.user?.id ?? null)
+  const readable = useChatUnreadStore((state) => state.readable)
+  const readableRevision = useChatUnreadStore((state) => state.revision)
 
   const fetchPage = useCallback((): Promise<Paginated<ConversationSummary>> => {
     return listConversations(page, PAGE_SIZE)
@@ -56,7 +61,8 @@ function ConversationList() {
     source: Paginated<ConversationSummary> | null
     items: ConversationSummary[]
   } | null>(null)
-  const [presence, setPresence] = useState<Record<number, boolean | null>>({})
+  const [presence, setPresence] = useState<Record<number, { online: boolean; observedAt: number; revision: number }>>({})
+  const observation = (id: number) => presence[id]?.revision === readableRevision ? presence[id] : undefined
 
   const dataRef = useRef<Paginated<ConversationSummary> | null>(null)
   const effectiveItemsRef = useRef<ConversationSummary[]>([])
@@ -64,7 +70,8 @@ function ConversationList() {
     dataRef.current = data
   }, [data])
 
-  const items = live && live.source === data ? live.items : (data?.items ?? [])
+  const items = (live && live.source === data ? live.items : (data?.items ?? []))
+    .filter((item) => readable[item.id] !== false)
 
   useEffect(() => {
     effectiveItemsRef.current = items
@@ -75,8 +82,12 @@ function ConversationList() {
       return
     }
     const unsubNew = onSocketEvent(WS_EVENTS.NEW, (payload: WsNewMessagePayload) => {
-      if (payload.sender_id === meId) {
+      if (!isSocketConnected() || payload.sender_id === meId) {
         // 自己发送的消息不计入自己的未读（sender 维度判定）
+        return
+      }
+      if (useChatUnreadStore.getState().readable[payload.conversation_id] !== true) {
+        retry()
         return
       }
       const known = effectiveItemsRef.current.some((conv) => conv.id === payload.conversation_id)
@@ -117,11 +128,21 @@ function ConversationList() {
       })
     })
     const unsubPresence = onSocketEvent(WS_EVENTS.PRESENCE, (payload) => {
-      setPresence((prev) => ({ ...prev, [payload.user_id]: payload.online }))
+      if (!isSocketConnected() || !effectiveItemsRef.current.some((conv) => conv.peer.id === payload.user_id &&
+          useChatUnreadStore.getState().readable[conv.id] === true)) return
+      const received = { online: payload.online, observedAt: Date.now(), revision: useChatUnreadStore.getState().revision }
+      setPresence((prev) => ({ ...prev, [payload.user_id]: received }))
     })
+    const offDisconnect = onSocketDisconnect(() => { setPresence({}); setLive(null) })
+    const offConnect = onSocketConnect(() => { setLive(null); retry() })
+    const onVisible = () => { if (document.visibilityState === 'visible') { setLive(null); retry() } }
+    document.addEventListener('visibilitychange', onVisible)
     return () => {
       unsubNew()
       unsubPresence()
+      offDisconnect()
+      offConnect()
+      document.removeEventListener('visibilitychange', onVisible)
     }
   }, [meId, retry])
 
@@ -150,7 +171,8 @@ function ConversationList() {
                   className="chat-list__card"
                   aria-label={
                     `打开与 ${conv.peer.display_name} 的会话` +
-                    (conv.unread_count > 0 ? `，${conv.unread_count} 条未读` : '')
+                    (conv.unread_count > 0 ? `，${conv.unread_count} 条未读` : '') +
+                    `，${presenceLabel(observation(conv.peer.id)?.online ?? null, observation(conv.peer.id)?.observedAt)}`
                   }
                 >
                   <span className="chat-list__avatar-wrap">
@@ -167,7 +189,7 @@ function ConversationList() {
                         {conv.peer.nickname.slice(0, 1)}
                       </span>
                     )}
-                    <OnlineDot online={presence[conv.peer.id] ?? null} />
+                    <OnlineDot online={observation(conv.peer.id)?.online ?? null} observedAt={observation(conv.peer.id)?.observedAt} />
                   </span>
                   <span className="chat-list__main">
                     <span className="chat-list__name">{conv.peer.display_name}</span>

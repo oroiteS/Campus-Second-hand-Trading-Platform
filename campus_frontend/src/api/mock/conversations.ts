@@ -13,6 +13,7 @@ import { delay } from '../../utils/delay'
 import { ApiError } from '../http'
 import { svgDataUrl } from './imageData'
 import { paginate } from './paginate'
+import { registerMockUploadResolver } from './uploads'
 import { lookupProfileForPublic, nowIso, requireVerifiedSession, toUserSummary } from './users'
 
 /**
@@ -29,12 +30,14 @@ import { lookupProfileForPublic, nowIso, requireVerifiedSession, toUserSummary }
  */
 
 /** 会话池内部形态（响应时逐字段映射为契约 ConversationSummary / ChatMessage） */
-interface MockConversation {
+export interface MockConversation {
   id: number
   /** 规范化用户对：userAId < userBId（uk_user_pair 同构） */
   userAId: number
   userBId: number
   schoolId: number
+  historyAuditState: 'pending' | 'verified'
+  invalidated: boolean
   createdAt: string
   /** 正序 append（id 与时间递增）；last_message_at 即末位消息时间 */
   messages: MockChatMessage[]
@@ -88,6 +91,8 @@ function chatImagePlaceholder(label: string, fill: string): { id: number; url: s
     userAId: 1002,
     userBId: 3001,
     schoolId: 1,
+    historyAuditState: 'verified',
+    invalidated: false,
     createdAt: at(60 * 24 * 2),
     messages: [
       {
@@ -139,6 +144,8 @@ function chatImagePlaceholder(label: string, fill: string): { id: number; url: s
     userAId: 1002,
     userBId: 3004,
     schoolId: 1,
+    historyAuditState: 'pending',
+    invalidated: false,
     createdAt: at(30),
     messages: [],
   }
@@ -165,6 +172,33 @@ export function isParticipant(conv: MockConversation, userId: number): boolean {
   return conv.userAId === userId || conv.userBId === userId
 }
 
+/** 四态计算：认证通过后迁校形成不可逆墓碑，未知身份保守不可读。 */
+/** 认证审核落地时，未知历史且有消息的会话进入待核验；已知迁校形成墓碑。 */
+export function onMockCertificationApproved(userId: number, schoolId: number, lastSchoolId: number | undefined, historyKnown: boolean): void {
+  for (const conv of CONVERSATIONS) {
+    if (!isParticipant(conv, userId) || conv.invalidated) continue
+    if (conv.schoolId !== schoolId || (historyKnown && lastSchoolId !== undefined && lastSchoolId !== schoolId)) {
+      conv.invalidated = true
+    } else if (!historyKnown) {
+      conv.historyAuditState = 'pending'
+    }
+  }
+}
+
+export function mockConversationState(conv: MockConversation): 'invalidated' | 'suspended' | 'pending' | 'verified' {
+  if (conv.invalidated) return 'invalidated'
+  const a = lookupProfileForPublic(conv.userAId)
+  const b = lookupProfileForPublic(conv.userBId)
+  if (!a || !b) return 'suspended'
+  if ((a.auth_status === 'approved' && a.school?.id !== conv.schoolId) ||
+      (b.auth_status === 'approved' && b.school?.id !== conv.schoolId)) {
+    conv.invalidated = true
+    return 'invalidated'
+  }
+  if (a.auth_status !== 'approved' || b.auth_status !== 'approved') return 'suspended'
+  return conv.historyAuditState
+}
+
 /** 当前用户参与的会话（任意用户视角通用） */
 function conversationsOf(userId: number): MockConversation[] {
   return CONVERSATIONS.filter((conv) => isParticipant(conv, userId))
@@ -172,9 +206,19 @@ function conversationsOf(userId: number): MockConversation[] {
 
 /** 我全部会话的对端用户 id 去重列表（socket mock 的 presence 推送范围同构） */
 export function peerIdsOfUser(userId: number): number[] {
-  const ids = conversationsOf(userId).map((conv) => peerIdOf(conv, userId))
+  const ids = conversationsOf(userId).filter((conv) => mockConversationState(conv) === 'verified').map((conv) => peerIdOf(conv, userId))
   return [...new Set(ids)]
 }
+export function mayMockDeliverPresence(userId: number, peerId: number): boolean {
+  return conversationsOf(userId).some((conv) => peerIdOf(conv, userId) === peerId && mockConversationState(conv) === 'verified')
+}
+registerMockUploadResolver('image_message', (imageId, viewer) => {
+  if (viewer.role !== 'student') return false
+  return conversationsOf(viewer.id).some((conv) => {
+    const state = mockConversationState(conv)
+    return (state === 'pending' || state === 'verified') && conv.messages.some((message) => message.image?.id === imageId)
+  })
+})
 
 /** 对端用户 id */
 function peerIdOf(conv: MockConversation, viewerId: number): number {
@@ -318,8 +362,8 @@ function requireParticipantConversation(id: number, action: string): {
 } {
   const me = requireChatStudent(action)
   const conv = findMockConversation(id)
-  if (!conv || !isParticipant(conv, me.id)) {
-    throw new ApiError(9002, '会话不存在', null)
+  if (!conv || !isParticipant(conv, me.id) || ['invalidated', 'suspended'].includes(mockConversationState(conv))) {
+    throw new ApiError(9002, '会话不存在', null, 404)
   }
   return { me, conv }
 }
@@ -328,7 +372,10 @@ function requireParticipantConversation(id: number, action: string): {
 export function mockListConversations(page = 1, pageSize = 20): Promise<Paginated<ConversationSummary>> {
   return delay(300).then(() => {
     const me = requireChatStudent('查看会话列表')
-    const sorted = conversationsOf(me.id).sort(byListOrder)
+    const sorted = conversationsOf(me.id).filter((conv) => {
+      const state = mockConversationState(conv)
+      return state === 'verified' || state === 'pending'
+    }).sort(byListOrder)
     const paged = paginate(sorted.map((conv) => toSummary(conv, me.id)), page, pageSize)
     return paged
   })
@@ -362,6 +409,8 @@ export function mockCreateConversation(peerId: number): Promise<ConversationSumm
       (conv) => conv.userAId === userAId && conv.userBId === userBId,
     )
     if (existing) {
+      const state = mockConversationState(existing)
+      if (state === 'invalidated' || state === 'suspended') throw new ApiError(9002, '会话不存在', null, 404)
       return toSummary(existing, me.id)
     }
     const conv: MockConversation = {
@@ -369,6 +418,8 @@ export function mockCreateConversation(peerId: number): Promise<ConversationSumm
       userAId,
       userBId,
       schoolId: me.school?.id ?? 1,
+      historyAuditState: 'verified',
+      invalidated: false,
       createdAt: nowIso(),
       messages: [],
     }
@@ -382,12 +433,12 @@ export function mockListMessages(
   conversationId: number,
   page = 1,
   pageSize = 20,
-): Promise<Paginated<ChatMessage>> {
+): Promise<Paginated<ChatMessage> & { can_write: boolean }> {
   return delay(300).then(() => {
     const { conv } = requireParticipantConversation(conversationId, '查看聊天记录')
     const desc = [...conv.messages].sort((a, b) => b.id - a.id)
     const paged = paginate(desc, page, pageSize)
-    return { ...paged, items: paged.items.map(toChatMessage) }
+    return { ...paged, items: paged.items.map(toChatMessage), can_write: mockConversationState(conv) === 'verified' }
   })
 }
 
@@ -398,6 +449,7 @@ export function mockMarkRead(
 ): Promise<MarkReadData> {
   return delay(250).then(() => {
     const { me, conv } = requireParticipantConversation(conversationId, '上报已读')
+    if (mockConversationState(conv) !== 'verified') throw new ApiError(9003, '会话当前不可操作，请稍后刷新重试', null, 409)
     if (lastMessageId != null && !conv.messages.some((m) => m.id === lastMessageId)) {
       throw new ApiError(9001, '参数校验失败', {
         fields: { last_message_id: '已读截止消息 id 须为该会话内已存在的消息' },

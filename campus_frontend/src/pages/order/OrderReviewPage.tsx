@@ -6,9 +6,10 @@ import { ApiError } from '../../api/http'
 import { OrderStatusTag } from '../../components/OrderStatusTag'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
-import { useAuthPhase, useAuthStore } from '../../stores/authStore'
+import { useAuthPhase, useAuthStore, usePrivacyReadAllowed } from '../../stores/authStore'
 import type { OrderDetail } from '../../types'
 import { errorMessage, extractFieldErrors, isTokenInvalidError } from '../../utils/apiError'
+import { errorText } from '../../utils/errors'
 import { formatDateTime, formatPrice } from '../../utils/format'
 import { validateReviewContentOptional } from '../../utils/validators'
 import './order.css'
@@ -22,6 +23,8 @@ const CONTENT_MAX = 500
  */
 export function OrderReviewPage() {
   const phase = useAuthPhase()
+  const privacyAllowed = usePrivacyReadAllowed()
+  const identityVersion = useAuthStore((state) => state.identityVersion)
   const location = useLocation()
   const { id } = useParams()
 
@@ -45,12 +48,13 @@ export function OrderReviewPage() {
     )
   }
 
-  return <OrderReview key={orderId} orderId={orderId} />
+  if (!privacyAllowed) return <Result status="warning" title="浏览器缓存控制器未验证" subTitle="请停止读取并关闭此页面，在安全环境重开。" />
+  return <OrderReview key={`${identityVersion}-${orderId}`} orderId={orderId} />
 }
 
 /** 评价窗口态：completed+未评 可评；其余分别文案 */
-function reviewBlockReason(order: OrderDetail, currentUserId: number | null): string | null {
-  if (order.buyer.id !== currentUserId) {
+function reviewBlockReason(order: OrderDetail): string | null {
+  if (order.viewer_role !== 'buyer') {
     return 'NOT_BUYER'
   }
   if (order.review != null) {
@@ -64,7 +68,6 @@ function reviewBlockReason(order: OrderDetail, currentUserId: number | null): st
 
 function OrderReview({ orderId }: { orderId: number }) {
   const navigate = useNavigate()
-  const currentUser = useAuthStore((s) => s.user)
 
   const [order, setOrder] = useState<OrderDetail | null>(null)
   const [loading, setLoading] = useState(true)
@@ -118,7 +121,7 @@ function OrderReview({ orderId }: { orderId: number }) {
     setSubmitting(true)
     reviewOrder(orderId, {
       rating,
-      ...(content.trim() !== '' ? { content: content } : {}),
+      ...(content !== '' ? { content } : {}),
     })
       .then(() => {
         navigate(`/orders/${orderId}`, { replace: true })
@@ -132,7 +135,9 @@ function OrderReview({ orderId }: { orderId: number }) {
           // 评价期已过：终态提示（区分于状态冲突）
           setFormError('评价期已过：订单完成已超过 30 天，无法再提交评价')
         } else if (err instanceof ApiError && err.code === 9003) {
-          setFormError(err.message || '该订单已评价过，或当前状态不允许评价')
+          setFormError(errorText({ operation: 'reviewOrder', status: err.status, code: err.code,
+            message: err.message, role: useAuthStore.getState().user?.role }))
+          if (err.status === 409) load()
         } else if (!isTokenInvalidError(err)) {
           setFormError(errorMessage(err, '评价提交失败，请稍后重试'))
         }
@@ -159,11 +164,12 @@ function OrderReview({ orderId }: { orderId: number }) {
     )
   }
 
-  const blockReason = order ? reviewBlockReason(order, currentUser?.id ?? null) : null
+  const blockReason = order ? reviewBlockReason(order) : null
 
   return (
     <div className="page-container">
       <PageHeader title="评价订单" description="评价卖家本次交易；一单一评，提交后不可修改" />
+      <p>订单操作需双方满足订单所属学校的认证条件；条件满足且订单状态允许时可重试</p>
 
       <StateView
         loading={loading}
@@ -200,9 +206,9 @@ function OrderReview({ orderId }: { orderId: number }) {
                 <span className="order-detail__no">{formatDateTime(order.created_at)}</span>
               </div>
               <p className="order-detail__product-title">
-                {order.product?.title ?? '商品信息已删除'} · {formatPrice(order.amount)}
+                {order.product.title ?? '历史快照不可用'} · {formatPrice(order.amount)}
               </p>
-              <p className="product-detail__seller-sub">评价对象（卖家）：{order.seller.display_name}</p>
+              <p className="product-detail__seller-sub">评价对象：卖家</p>
             </section>
 
             <form className="order-review__form" onSubmit={handleSubmit} noValidate>
@@ -244,15 +250,13 @@ function OrderReview({ orderId }: { orderId: number }) {
                   }}
                   aria-invalid={contentError ? true : undefined}
                   aria-describedby={
-                    contentError ? 'review-content-error' : 'review-content-hint'
+                    contentError ? 'review-content-hint review-content-error' : 'review-content-hint'
                   }
                   status={contentError ? 'error' : undefined}
                 />
-                {!contentError && (
-                  <p id="review-content-hint" className="form-field__hint">
-                    0–{CONTENT_MAX} 字符，可描述商品成色与交易体验
-                  </p>
-                )}
+                <p id="review-content-hint" className="form-field__hint">
+                  0–{CONTENT_MAX} 字符，可描述商品成色与交易体验。请勿填写个人敏感信息。
+                </p>
                 {contentError && (
                   <p id="review-content-error" className="form-field__error" role="alert">
                     {contentError}
