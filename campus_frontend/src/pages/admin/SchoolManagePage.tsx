@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Alert, Button, Card, Form, Input, Modal, Select, Space, Switch, Table, Tag } from 'antd'
 import { createSchool, importSchools, listSchools, updateSchool } from '../../api/admin'
 import { ApiError } from '../../api/http'
+import { USE_MOCK } from '../../api/config'
 import type { components } from '../../api/types'
 import csvTemplate from '../../assets/school-import-template.csv?url'
 import xlsxTemplate from '../../assets/school-import-template.xlsx?url'
@@ -63,7 +64,9 @@ export default function SchoolManagePage() {
   return <section className="school-manage" aria-busy={loading || busy}>
     <header><h1>学校管理</h1><Button type="primary" onClick={() => begin(null)}>新增学校</Button></header>
     {error && <Alert type="error" role="alert" message={error} showIcon closable onClose={() => setError('')} />}
-    <Card title="批量导入学校"><p>≤1000 数据行（不含表头） / ≤2MB / 三列表头：学校名称,是否多校区,校区名称 / 一行一校，多校区用中文分号；或英文分号 ; 分隔。</p><Space wrap><a href={csvTemplate} download="school-import-template.csv">下载 CSV 模板</a><a href={xlsxTemplate} download="school-import-template.xlsx">下载 XLSX 模板</a><label>选择文件 <input type="file" accept=".csv,.xlsx" disabled={busy} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void upload(file) }} /></label></Space>
+    <Card title="批量导入学校"><p>≤1000 数据行（不含表头） / ≤2MB / 三列表头：学校名称,是否多校区,校区名称 / 一行一校，多校区用中文分号；或英文分号 ; 分隔。</p>
+      {USE_MOCK && <p id="school-import-mock-warning">模拟模式仅处理可信的本地样例文件，不适用于不可信文件；请勿选择来源不明或未经信任的文件。</p>}
+      <Space wrap><a href={csvTemplate} download="school-import-template.csv">下载 CSV 模板</a><a href={xlsxTemplate} download="school-import-template.xlsx">下载 XLSX 模板</a><label>选择文件 <input type="file" accept=".csv,.xlsx" aria-describedby={USE_MOCK ? 'school-import-mock-warning' : undefined} disabled={busy} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void upload(file) }} /></label></Space>
       {importError && <Alert type="error" role="alert" message={importError} />}
       {result && <div><p role="status">共 {result.total_rows} 行，成功 {result.success_count} 行，失败 {result.failure_count} 行</p><Table size="small" pagination={false} rowKey={(row) => String(row.row)} dataSource={result.failures} columns={[{ title: '原始结束行号', dataIndex: 'row' }, { title: '原因', dataIndex: 'reason' }]} scroll={{ x: true }} /></div>}
     </Card>
