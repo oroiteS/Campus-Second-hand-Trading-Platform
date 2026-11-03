@@ -1,0 +1,6 @@
+.school-manage { display: grid; gap: var(--space-5); min-width: 0; }
+.school-manage > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.school-manage__list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: var(--space-4); }
+.school-manage__disabled { background: var(--color-surface-variant); color: var(--color-text-secondary); }
+.school-manage input[type='file'] { max-width: 100%; }
+.school-manage button:focus-visible, .school-manage a:focus-visible, .school-manage input:focus-visible { outline: var(--focus-outline); outline-offset: var(--focus-offset); }

@@ -1,0 +1,7 @@
+.admin-stats { display: grid; gap: var(--space-5); min-width: 0; }
+.admin-stats__metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: var(--space-4); }
+.admin-stats__table { overflow-x: auto; }
+.admin-stats table { border-collapse: collapse; width: 100%; }
+.admin-stats th, .admin-stats td { border-bottom: 1px solid var(--color-border); padding: var(--space-2); text-align: start; }
+.admin-stats summary { cursor: pointer; min-height: var(--touch-target); padding-block: var(--space-2); }
+.admin-stats summary:focus-visible, .admin-stats button:focus-visible { outline: var(--focus-outline); outline-offset: var(--focus-offset); }
