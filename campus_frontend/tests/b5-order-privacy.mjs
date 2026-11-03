@@ -135,6 +135,57 @@ try {
   api.removeMockOrderCoverForTest(created.id)
   await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 9002 && error.status === 404)
   assert.equal((await api.mockGetOrder(created.id)).product.cover.url, path)
+  // 受控 hook 调度：分别延迟 effect 与图片响应，验证旧结果不可复活。
+  const hookEntry = join(temp, 'cover-hook.ts')
+  await writeFile(hookEntry, `export { useOrderCover } from ${JSON.stringify(join(root, 'src/api/orders.ts'))}; export { begin, flush } from 'cover-test-react'`)
+  const virtual = {
+    react: `let cursor=0, slots=[], pending=[];
+      export function begin(){ cursor=0 }
+      export function flush(){ const work=pending; pending=[]; for(const fn of work) fn() }
+      export function useState(initial){ const i=cursor++; if(!(i in slots)) slots[i]=initial; return [slots[i], value=>{ slots[i]=value }] }
+      const same=(a,b)=>a && a.length===b.length && a.every((x,i)=>Object.is(x,b[i]));
+      export function useMemo(fn,deps){ const i=cursor++; if(!slots[i] || !same(slots[i].deps,deps)) slots[i]={deps,value:fn()}; return slots[i].value }
+      export function useEffect(fn,deps){ const i=cursor++; const old=slots[i]; if(!old || !same(old.deps,deps)){ const next={deps,cleanup:null}; slots[i]=next; pending.push(()=>{ old?.cleanup?.(); next.cleanup=fn() }) } }`,
+    auth: `export const useAuthStore = selector => selector(globalThis.__coverState); useAuthStore.getState=()=>globalThis.__coverState;`,
+    config: `export const USE_MOCK=true;`,
+    http: `export const http={};`,
+    orders: `export const mockReadOrderCover=path=>new Promise((resolve,reject)=>globalThis.__coverRequests.push({path,resolve,reject}));
+      export const mockCancelOrder=()=>{}, mockCompleteOrder=()=>{}, mockCreateOrder=()=>{}, mockGetOrder=()=>{}, mockListOrders=()=>{}, mockPayIntent=()=>{}, mockPayStatus=()=>{}, mockReviewOrder=()=>{};`,
+  }
+  const ids = { react: 'react', '../stores/authStore': 'auth', './config': 'config', './http': 'http', './mock/orders': 'orders' }
+  await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+    plugins: [{ name: 'cover-hook-test-doubles', enforce: 'pre', resolveId(source, importer) {
+      if (importer?.includes('/src/api/orders.ts') && ids[source]) return `\0cover-${ids[source]}`
+      if (source === 'cover-test-react') return '\0cover-react'
+    }, load(id) { if (id.startsWith('\0cover-')) return virtual[id.slice(7)] } }],
+    build: { ssr: hookEntry, outDir: join(temp, 'hook'), emptyOutDir: false },
+  })
+  const hook = await import(pathToFileURL(join(temp, 'hook/cover-hook.js')).href)
+  const runner = hook
+  globalThis.__coverRequests = []
+  globalThis.__coverState = { token: 'A', identityVersion: 1, user }
+  const renderCover = (p = path) => { runner.begin(); return hook.useOrderCover(created.id, p) }
+  assert.equal(renderCover(), null); runner.flush()
+  globalThis.__coverRequests[0].resolve('data:image/png;base64,AAAA'); await Promise.resolve(); await Promise.resolve()
+  assert.equal(renderCover(), 'data:image/png;base64,AAAA')
+  globalThis.__coverState = { token: 'B', identityVersion: 2, user: { ...user, id: 1009 } }
+  assert.equal(renderCover(), null); runner.flush()
+  const stale = globalThis.__coverRequests[1]
+  globalThis.__coverState = { token: 'A', identityVersion: 3, user }
+  assert.equal(renderCover(), null); runner.flush()
+  stale.resolve('data:image/png;base64,BBBB'); await Promise.resolve(); await Promise.resolve()
+  assert.equal(renderCover(), null)
+  globalThis.__coverRequests[2].resolve('data:image/png;base64,CCCC'); await Promise.resolve(); await Promise.resolve()
+  assert.equal(renderCover(), 'data:image/png;base64,CCCC')
+  globalThis.__coverState = { ...globalThis.__coverState, user: { ...user, auth_status: 'unverified' } }
+  assert.equal(renderCover(), null); runner.flush()
+  globalThis.__coverState = { ...globalThis.__coverState, user: { ...user } }
+  assert.equal(renderCover(), null); runner.flush()
+  assert.equal(renderCover('/api/images/order-covers/1001'), null); runner.flush()
+  globalThis.__coverRequests[3].resolve('data:image/png;base64,DDDD'); await Promise.resolve(); await Promise.resolve()
+  assert.equal(renderCover('/api/images/order-covers/1001'), null)
+  assert.equal(renderCover(), null); runner.flush()
+  delete globalThis.__coverState; delete globalThis.__coverRequests
   console.log('订单冲突/确认价/匿名快照、普通图三态/重绑/跨资源、切号与跨校防探测测试通过。')
   console.log('不覆盖真实后端并发/锁异常、浏览器未知结果或代理/Service Worker。')
 } finally {

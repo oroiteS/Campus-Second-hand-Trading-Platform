@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type {
   OrderCreateInput,
   OrderDetail,
@@ -38,22 +38,23 @@ export function useOrderCover(orderId: number, path: string | null): string | nu
   const user = useAuthStore((state) => state.user)
   const allowed = !!token && user?.role === 'student' && user.auth_status === 'approved' && user.status === 'active'
   const valid = Number.isSafeInteger(orderId) && orderId > 0 && path === `/api/images/order-covers/${orderId}`
-  const [resolved, setResolved] = useState<{ version: number; path: string; token: string; url: string } | null>(null)
+  // 每次输入变化都得到新桶，旧结果即刻不可见；即使 A→B→A 也不会复用旧桶。
+  const bucket = useMemo(() => ({ version, token, user, allowed, valid, path }), [version, token, user, allowed, valid, path])
+  const [resolved, setResolved] = useState<{ bucket: object; url: string } | null>(null)
   useEffect(() => {
     if (!USE_MOCK || !allowed || !valid || !path || !token) return
     let current = true
-    setResolved(null)
     void mockReadOrderCover(path).then((url) => {
       const state = useAuthStore.getState()
-      if (current && state.identityVersion === version && state.token === token && state.user?.auth_status === 'approved' && state.user.status === 'active') {
-        setResolved({ version, path, token, url })
+      if (current && state.identityVersion === version && state.token === token && state.user === user && state.user?.auth_status === 'approved' && state.user.status === 'active') {
+        setResolved({ bucket, url })
       }
     }).catch(() => { if (current) setResolved(null) })
     return () => { current = false }
-  }, [version, token, allowed, valid, path])
+  }, [bucket, version, token, user, allowed, valid, path])
   if (!allowed || !valid || !path) return null
   if (!USE_MOCK) return path
-  return resolved?.version === version && resolved.path === path && resolved.token === token ? resolved.url : null
+  return resolved?.bucket === bucket ? resolved.url : null
 }
 
 /** POST /api/orders：创建订单（下单即锁商品；自家/非 on_sale → 9003/3001） */
