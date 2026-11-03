@@ -1,5 +1,5 @@
 import { Pagination } from 'antd'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link, Navigate, useLocation } from 'react-router-dom'
 import { listConversations } from '../../api/conversations'
 import { isSocketConnected, onSocketConnect, onSocketDisconnect, onSocketEvent, presenceLabel, WS_EVENTS, type WsNewMessagePayload } from '../../api/socket'
@@ -7,10 +7,9 @@ import { OnlineDot } from '../../components/OnlineDot'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
 import { ForbiddenPage } from '../../pages/ForbiddenPage'
-import { useQueryList } from '../../hooks/useQueryList'
 import { useAuthPhase, useAuthStore } from '../../stores/authStore'
-import { useChatUnreadStore } from '../../stores/chatUnreadStore'
-import type { ConversationSummary, Paginated } from '../../types'
+import { createConversationListCoordinator, useChatUnreadStore } from '../../stores/chatUnreadStore'
+import type { ConversationSummary } from '../../types'
 import { formatRelativeTime } from './chatTime'
 import './chat.css'
 
@@ -26,7 +25,7 @@ const PAGE_SIZE = 20
 export function ConversationListPage() {
   const phase = useAuthPhase()
   const identityVersion = useAuthStore((state) => state.identityVersion)
-  const readableRevision = useChatUnreadStore((state) => state.readableRevision)
+  const lifecycleEpoch = useChatUnreadStore((state) => state.lifecycleEpoch)
   const location = useLocation()
 
   // 页面入口守卫（与路由层 RequireStudent 双层拦截；管理员无聊天能力 → 403）
@@ -40,111 +39,74 @@ export function ConversationListPage() {
     return <ForbiddenPage />
   }
 
-  return <ConversationList key={`${identityVersion}-${readableRevision}`} />
+  return <ConversationList key={`${identityVersion}-${lifecycleEpoch}`} identityVersion={identityVersion} lifecycleEpoch={lifecycleEpoch} />
 }
 
-function ConversationList() {
+function ConversationList({ identityVersion, lifecycleEpoch }: { identityVersion: number; lifecycleEpoch: number }) {
   const [page, setPage] = useState(1)
   const meId = useAuthStore((s) => s.user?.id ?? null)
-  const readable = useChatUnreadStore((state) => state.readable)
-  const readableRevision = useChatUnreadStore((state) => state.readableRevision)
+  const [coordinator] = useState(createConversationListCoordinator)
+  const [, setRender] = useState(0)
+  const [tick, setTick] = useState(0)
+  const [settled, setSettled] = useState<{ page: number; tick: number; error: string | null } | null>(null)
+  const retry = useCallback(() => setTick((value) => value + 1), [])
+  const current = useCallback(() => useAuthStore.getState().identityVersion === identityVersion && useChatUnreadStore.getState().lifecycleEpoch === lifecycleEpoch, [identityVersion, lifecycleEpoch])
 
-  const fetchPage = useCallback((): Promise<Paginated<ConversationSummary>> => {
-    return listConversations(page, PAGE_SIZE)
-  }, [page])
-
-  const { data, loading, error, fetching, retry } = useQueryList(fetchPage)
-
-  // 实时层：以「增量补丁」承接 NEW（键 = 所基于的全量响应引用；翻页/刷新后引用
-  // 变化即自动回落全量数据，增量与全量两条路径最终一致）
-  const [live, setLive] = useState<{
-    source: Paginated<ConversationSummary> | null
-    items: ConversationSummary[]
-  } | null>(null)
-  const [presence, setPresence] = useState<Record<number, { online: boolean; observedAt: number; revision: number }>>({})
-  const observation = (id: number) => presence[id]?.revision === readableRevision ? presence[id] : undefined
-
-  const dataRef = useRef<Paginated<ConversationSummary> | null>(null)
-  const effectiveItemsRef = useRef<ConversationSummary[]>([])
-  useEffect(() => {
-    dataRef.current = data
-  }, [data])
-
-  const items = (live && live.source === data ? live.items : (data?.items ?? []))
-    .filter((item) => readable[item.id] !== false)
+  // store 同步发布时立即清除该会话缓存；全局身份/连接世代变化由外层 key 隔离。
+  useEffect(() => useChatUnreadStore.subscribe((state, previous) => {
+    if (state.readableRevision === previous.readableRevision) return
+    coordinator.reconcile(state)
+    setRender((value) => value + 1)
+    if (state.lifecycleEpoch === lifecycleEpoch) retry()
+  }), [coordinator, lifecycleEpoch, retry])
 
   useEffect(() => {
-    effectiveItemsRef.current = items
-  })
+    let cancelled = false
+    if (!current()) return
+    const ticket = coordinator.begin(useChatUnreadStore.getState())
+    listConversations(page, PAGE_SIZE).then((result) => {
+      if (cancelled || !current() || !coordinator.resolve(ticket, result, useChatUnreadStore.getState())) return
+      setSettled({ page, tick, error: null })
+    }).catch((err: unknown) => {
+      if (cancelled || !current() || !coordinator.fail(ticket, useChatUnreadStore.getState())) return
+      setSettled({ page, tick, error: err instanceof Error && err.message ? err.message : '请求失败，请稍后重试' })
+    })
+    return () => { cancelled = true }
+  }, [coordinator, page, tick, current])
 
   useEffect(() => {
-    if (meId == null) {
-      return
-    }
+    if (meId == null) return
     const unsubNew = onSocketEvent(WS_EVENTS.NEW, (payload: WsNewMessagePayload) => {
-      if (!isSocketConnected() || payload.sender_id === meId) {
-        // 自己发送的消息不计入自己的未读（sender 维度判定）
-        return
-      }
-      if (useChatUnreadStore.getState().readable[payload.conversation_id] !== true) {
-        retry()
-        return
-      }
-      const known = effectiveItemsRef.current.some((conv) => conv.id === payload.conversation_id)
-      if (!known) {
-        // 未知会话（如新会话来了首条消息）→ 全量刷新兜底，与增量路径最终一致
-        retry()
-        return
-      }
-      const source = dataRef.current
-      setLive((prev) => {
-        const base = prev && prev.source === source ? prev.items : effectiveItemsRef.current
-        const index = base.findIndex((conv) => conv.id === payload.conversation_id)
-        if (index === -1) {
-          return prev && prev.source === source
-            ? prev
-            : { source, items: base }
-        }
-        const target = base[index]
-        if (!target) {
-          return { source, items: base }
-        }
-        const updated: ConversationSummary = {
-          ...target,
-          last_message: {
-            message_id: payload.message_id,
-            sender_id: payload.sender_id,
-            content_type: payload.content_type,
-            content: payload.content,
-            image: payload.image,
-            created_at: payload.created_at,
-          },
-          unread_count: target.unread_count + 1,
-        }
-        const next = [...base]
-        next.splice(index, 1)
-        next.unshift(updated)
-        return { source, items: next }
-      })
+      if (!current() || !isSocketConnected() || payload.sender_id === meId) return
+      if (!coordinator.message(payload, useChatUnreadStore.getState())) { retry(); return }
+      setRender((value) => value + 1)
     })
     const unsubPresence = onSocketEvent(WS_EVENTS.PRESENCE, (payload) => {
-      if (!isSocketConnected() || !effectiveItemsRef.current.some((conv) => conv.peer.id === payload.user_id &&
-          useChatUnreadStore.getState().readable[conv.id] === true)) return
-      const received = { online: payload.online, observedAt: Date.now(), revision: useChatUnreadStore.getState().readableRevision }
-      setPresence((prev) => ({ ...prev, [payload.user_id]: received }))
+      if (!current() || !isSocketConnected()) return
+      coordinator.observe(payload.user_id, payload.online, Date.now(), useChatUnreadStore.getState())
+      setRender((value) => value + 1)
     })
-    const offDisconnect = onSocketDisconnect(() => { setPresence({}); setLive(null) })
-    const offConnect = onSocketConnect(() => { setLive(null); retry() })
-    const onVisible = () => { if (document.visibilityState === 'visible') { setLive(null); retry() } }
+    const offDisconnect = onSocketDisconnect(() => {
+      if (!current()) return
+      coordinator.clear(useChatUnreadStore.getState())
+      setRender((value) => value + 1); setSettled(null)
+    })
+    const offConnect = onSocketConnect(() => { if (current()) { coordinator.clearLive(); retry() } })
+    const onVisible = () => { if (current() && document.visibilityState === 'visible') { coordinator.clearLive(); retry() } }
     document.addEventListener('visibilitychange', onVisible)
     return () => {
-      unsubNew()
-      unsubPresence()
-      offDisconnect()
-      offConnect()
-      document.removeEventListener('visibilitychange', onVisible)
+      unsubNew(); unsubPresence(); offDisconnect(); offConnect(); document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [meId, retry])
+  }, [coordinator, current, meId, retry])
+
+  coordinator.reconcile(useChatUnreadStore.getState())
+  const { data, live, presence } = coordinator.view()
+  const fetching = settled?.page !== page || settled.tick !== tick
+  const loading = fetching && data == null
+  const error = fetching ? null : settled?.error ?? null
+  const items = (data?.items ?? []).map((item) => live[item.id]?.item ?? item)
+    .sort((a, b) => (live[b.id]?.order ?? 0) - (live[a.id]?.order ?? 0))
+  const observation = (conversationId: number, peerId: number) => presence[conversationId]?.peerId === peerId ? presence[conversationId] : undefined
 
   return (
     <div className="page-container">
@@ -172,7 +134,7 @@ function ConversationList() {
                   aria-label={
                     `打开与 ${conv.peer.display_name} 的会话` +
                     (conv.unread_count > 0 ? `，${conv.unread_count} 条未读` : '') +
-                    `，${presenceLabel(observation(conv.peer.id)?.online ?? null, observation(conv.peer.id)?.observedAt)}`
+                    `，${presenceLabel(observation(conv.id, conv.peer.id)?.online ?? null, observation(conv.id, conv.peer.id)?.observedAt)}`
                   }
                 >
                   <span className="chat-list__avatar-wrap">
@@ -189,7 +151,7 @@ function ConversationList() {
                         {conv.peer.nickname.slice(0, 1)}
                       </span>
                     )}
-                    <OnlineDot online={observation(conv.peer.id)?.online ?? null} observedAt={observation(conv.peer.id)?.observedAt} />
+                    <OnlineDot online={observation(conv.id, conv.peer.id)?.online ?? null} observedAt={observation(conv.id, conv.peer.id)?.observedAt} />
                   </span>
                   <span className="chat-list__main">
                     <span className="chat-list__name">{conv.peer.display_name}</span>

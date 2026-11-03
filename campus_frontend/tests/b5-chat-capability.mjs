@@ -10,7 +10,7 @@ import { build } from 'vite'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
-import { recheckUnknownConversation, useChatUnreadStore as store } from '../src/stores/chatUnreadStore.ts'
+import { createConversationListCoordinator, recheckUnknownConversation, useChatUnreadStore as store } from '../src/stores/chatUnreadStore.ts'
 
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
 function deferred() {
@@ -19,6 +19,100 @@ function deferred() {
   const promise = new Promise((ok, fail) => { resolve = ok; reject = fail })
   return { promise, resolve, reject }
 }
+// 页面实际消费的协调器：验证状态本体，不只检查 UI 遮罩。
+function listItem(id, peer) {
+  return { id, peer: { id: peer, display_name: `用户${peer}`, nickname: `用户${peer}`, avatar: null }, unread_count: 2, last_message: null, created_at: '2026-01-01T00:00:00Z' }
+}
+const page2 = (items) => ({ items, page: 2, page_size: 20, pages: 2, total: 40 })
+const msg = (id, peer, message) => ({ conversation_id: id, sender_id: peer, message_id: message, content_type: 'text', content: `消息${message}`, image: null, created_at: '2026-01-01T00:00:00Z' })
+// unknown→授权也改变 B 世代：旧列表的 B 不能在授权后继续复用。
+store.getState().reset(); store.getState().authorize(1)
+const authorizationCoordinator = createConversationListCoordinator()
+const unknownRead = authorizationCoordinator.begin(store.getState())
+authorizationCoordinator.resolve(unknownRead, page2([listItem(1, 11), listItem(2, 12)]), store.getState())
+authorizationCoordinator.message(msg(1, 11, 90), store.getState())
+authorizationCoordinator.observe(11, true, 9, store.getState())
+store.getState().authorize(2); authorizationCoordinator.reconcile(store.getState())
+assert.deepEqual(authorizationCoordinator.view().data.items.map((x) => x.id), [1])
+assert.ok(authorizationCoordinator.view().live[1]); assert.ok(authorizationCoordinator.view().presence[1])
+assert.equal(authorizationCoordinator.message(msg(2, 12, 91), store.getState()), false)
+const newerRequest = authorizationCoordinator.begin(store.getState())
+const newestRequest = authorizationCoordinator.begin(store.getState())
+assert.equal(authorizationCoordinator.resolve(newestRequest, page2([listItem(1, 11), listItem(2, 12)]), store.getState()), true)
+assert.equal(authorizationCoordinator.resolve(newerRequest, page2([listItem(1, 11)]), store.getState()), false)
+assert.deepEqual(authorizationCoordinator.view().data.items.map((x) => x.id), [1, 2])
+
+// 与页面相同的真实 store 订阅接线：deny 同步从协调器内存剔除目标。
+store.getState().reset(); store.getState().authorize(1); store.getState().authorize(2)
+const subscribedCoordinator = createConversationListCoordinator()
+const subscribedTicket = subscribedCoordinator.begin(store.getState())
+subscribedCoordinator.resolve(subscribedTicket, page2([listItem(1, 11), listItem(2, 12)]), store.getState())
+subscribedCoordinator.message(msg(2, 12, 92), store.getState())
+subscribedCoordinator.observe(12, true, 10, store.getState())
+const unsubscribeCoordinator = store.subscribe((state, previous) => {
+  if (state.readableRevision !== previous.readableRevision) subscribedCoordinator.reconcile(state)
+})
+store.getState().deny(2)
+assert.deepEqual(subscribedCoordinator.view().data.items.map((x) => x.id), [1])
+assert.equal(subscribedCoordinator.view().live[2], undefined)
+assert.equal(subscribedCoordinator.view().presence[2], undefined)
+unsubscribeCoordinator()
+
+for (const [a, b] of [[1, 2], [2, 1]]) {
+  for (const order of ['deny-before-response', 'response-before-deny']) {
+    store.getState().reset()
+    store.getState().authorize(a); store.getState().authorize(b)
+    store.getState().addOne(a); store.getState().addOne(b)
+    const coordinator = createConversationListCoordinator()
+    const initial = coordinator.begin(store.getState())
+    assert.equal(coordinator.resolve(initial, page2([listItem(a, a + 10), listItem(b, b + 10)]), store.getState()), true)
+    coordinator.message(msg(a, a + 10, 100), store.getState())
+    coordinator.message(msg(b, b + 10, 101), store.getState())
+    coordinator.observe(a + 10, true, 10, store.getState())
+    coordinator.observe(b + 10, true, 11, store.getState())
+    const old = coordinator.begin(store.getState())
+    if (order === 'response-before-deny') coordinator.resolve(old, page2([listItem(a, a + 10), listItem(b, b + 10)]), store.getState())
+    store.getState().deny(b)
+    coordinator.reconcile(store.getState())
+    let view = coordinator.view()
+    assert.equal(view.data.page, 2)
+    assert.deepEqual(view.data.items.map((x) => x.id), [a])
+    assert.ok(view.live[a]); assert.equal(view.live[b], undefined)
+    assert.ok(view.presence[a]); assert.equal(view.presence[b], undefined)
+    assert.equal(store.getState().counts[b], undefined)
+    assert.equal(store.getState().counts[a], 1)
+    assert.equal(coordinator.message(msg(b, b + 10, 102), store.getState()), false)
+    coordinator.observe(b + 10, false, 12, store.getState())
+    assert.equal(coordinator.view().presence[b], undefined)
+    store.getState().authorize(b)
+    coordinator.reconcile(store.getState())
+    if (order === 'deny-before-response') coordinator.resolve(old, page2([listItem(a, a + 10), listItem(b, b + 10)]), store.getState())
+    view = coordinator.view()
+    assert.deepEqual(view.data.items.map((x) => x.id), [a])
+    assert.ok(view.live[a]); assert.equal(view.live[b], undefined)
+    assert.ok(view.presence[a]); assert.equal(view.presence[b], undefined)
+    // 新世代请求失败不得恢复旧 B；后续成功的权威请求才允许 B 列表项回来。
+    const failed = coordinator.begin(store.getState())
+    assert.equal(coordinator.fail(failed, store.getState()), true)
+    assert.deepEqual(coordinator.view().data.items.map((x) => x.id), [a])
+    const fresh = coordinator.begin(store.getState())
+    assert.equal(coordinator.resolve(fresh, page2([listItem(a, a + 10), listItem(b, b + 10)]), store.getState()), true)
+    view = coordinator.view()
+    assert.deepEqual(view.data.items.map((x) => x.id), [a, b])
+    assert.ok(view.live[a]); assert.equal(view.live[b], undefined)
+    assert.ok(view.presence[a]); assert.equal(view.presence[b], undefined)
+    const beforeDisconnect = coordinator.begin(store.getState())
+    store.getState().suspend(); coordinator.reconcile(store.getState())
+    assert.equal(coordinator.resolve(beforeDisconnect, page2([listItem(a, a + 10)]), store.getState()), false)
+    assert.equal(coordinator.view().data, null)
+    assert.deepEqual(coordinator.view().live, {})
+    assert.deepEqual(coordinator.view().presence, {})
+    const beforeSwitch = coordinator.begin(store.getState())
+    store.getState().reset(); coordinator.reconcile(store.getState())
+    assert.equal(coordinator.resolve(beforeSwitch, page2([listItem(a, a + 10)]), store.getState()), false)
+  }
+}
+
 // 模拟布局在请求开始时捕获 revision；旧 GET 返回后按同一门禁丢弃并重拉。
 async function applySnapshot(request, retry) {
   const revision = store.getState().revision
@@ -218,7 +312,7 @@ try {
   const listEntry = join(listDir, 'entry.ts')
   await writeFile(listEntry, [
     `export { ConversationListPage } from ${JSON.stringify(join(root, 'src/pages/chat/ConversationListPage.tsx'))}`,
-    `export { useChatUnreadStore } from ${JSON.stringify(join(root, 'src/stores/chatUnreadStore.ts'))}`,
+    `export { useChatUnreadStore, createConversationListCoordinator } from ${JSON.stringify(join(root, 'src/stores/chatUnreadStore.ts'))}`,
   ].join('\n'))
   await writeFile(join(listDir, 'package.json'), '{"type":"module"}\n')
   await symlink(join(root, 'node_modules'), join(listDir, 'node_modules'))
@@ -228,7 +322,7 @@ try {
       load(id) {
         if (id === '\0virtual:list-auth') return `export const useAuthPhase = () => 'student'; export const useAuthStore = selector => selector({identityVersion: globalThis.__listTestIdentity, user: { id: 5 }});`
         if (id === '\0virtual:list-query') return `export const useQueryList = () => ({data: globalThis.__listTestData, loading: false, fetching: false, error: null, retry() {}});`
-        if (id === '\0virtual:list-unread') return `import { useChatUnreadStore as real } from ${JSON.stringify(join(root, 'src/stores/chatUnreadStore.ts'))}; export const useChatUnreadStore = Object.assign(selector => selector(real.getState()), {getState: real.getState});`
+        if (id === '\0virtual:list-unread') return `import { useChatUnreadStore as real } from ${JSON.stringify(join(root, 'src/stores/chatUnreadStore.ts'))}; export const useChatUnreadStore = Object.assign(selector => selector(real.getState()), {getState: real.getState, subscribe: real.subscribe}); export const createConversationListCoordinator = () => globalThis.__listTestCoordinator;`
       },
       transform(code, id) {
         if (id !== join(root, 'src/pages/chat/ConversationListPage.tsx')) return
@@ -253,17 +347,33 @@ try {
   const listStore = list.useChatUnreadStore
   listStore.getState().reset()
   listStore.getState().authorize(91)
+  listStore.getState().authorize(92)
   globalThis.__listTestPage = 2
-  globalThis.__listTestData = { items: [{ id: 91, peer: { id: 7, display_name: '对端示例', nickname: '示例', avatar: null }, unread_count: 0, last_message: null, created_at: '2026-01-01T00:00:00Z' }], page: 2, pages: 2, total: 40, page_size: 20 }
+  globalThis.__listTestData = { items: [
+    { id: 91, peer: { id: 7, display_name: '对端示例', nickname: '示例', avatar: null }, unread_count: 0, last_message: null, created_at: '2026-01-01T00:00:00Z' },
+    { id: 92, peer: { id: 8, display_name: '对端乙', nickname: '乙', avatar: null }, unread_count: 1, last_message: null, created_at: '2026-01-01T00:00:00Z' },
+  ], page: 2, pages: 2, total: 40, page_size: 20 }
   globalThis.__listTestPresence = { 7: { online: true, observedAt: 1767225600000, revision: listStore.getState().readableRevision } }
+  globalThis.__listTestCoordinator = list.createConversationListCoordinator()
+  const initialListTicket = globalThis.__listTestCoordinator.begin(listStore.getState())
+  globalThis.__listTestCoordinator.resolve(initialListTicket, globalThis.__listTestData, listStore.getState())
+  globalThis.__listTestCoordinator.observe(7, true, 1767225600000, listStore.getState())
+  globalThis.__listTestCoordinator.observe(8, false, 1767225600000, listStore.getState())
+  globalThis.__listTestCoordinator.message(msg(91, 7, 150), listStore.getState())
   function listHtml() { return renderToStaticMarkup(React.createElement(MemoryRouter, null, React.createElement(list.ConversationListPage))) }
   function assertVisibleSecondPage() {
     const html = listHtml()
     assert.ok(html.includes('第 2 / 2 页'))
     assert.ok(html.includes('对端示例'))
     assert.ok(html.includes('最近收到在线信号'))
+    assert.ok(html.includes('消息150'))
   }
   const initialKey = listKey()
+  if (process.env.B5_LIST_BASELINE) {
+    // 指定旧组件时单独验证：B 失权不应改变 A 所在列表的真实 React key。
+    listStore.getState().deny(92)
+    assert.equal(listKey(), initialKey)
+  }
   assertVisibleSecondPage()
   listStore.getState().addOne(91)
   assert.equal(listKey(), initialKey)
@@ -271,9 +381,21 @@ try {
   listStore.getState().clearOne(91)
   assert.equal(listKey(), initialKey)
   assertVisibleSecondPage()
-  listStore.getState().deny(91)
+  listStore.getState().deny(92)
   const denyKey = listKey()
-  assert.notEqual(denyKey, initialKey)
+  assert.equal(denyKey, initialKey)
+  assertVisibleSecondPage()
+  assert.ok(!listHtml().includes('对端乙'))
+  listStore.getState().authorize(92)
+  assert.equal(listKey(), initialKey)
+  assertVisibleSecondPage()
+  assert.ok(!listHtml().includes('对端乙'))
+  const refreshedList = globalThis.__listTestCoordinator.begin(listStore.getState())
+  globalThis.__listTestCoordinator.resolve(refreshedList, globalThis.__listTestData, listStore.getState())
+  assert.ok(listHtml().includes('对端乙'))
+  assert.ok(!listHtml().includes('最近收到离线信号'))
+  assertVisibleSecondPage()
+  listStore.getState().deny(91)
   const deniedHtml = listHtml()
   assert.ok(!deniedHtml.includes('对端示例'))
   assert.ok(!deniedHtml.includes('最近收到在线信号'))
@@ -283,6 +405,7 @@ try {
   delete globalThis.__listTestPage
   delete globalThis.__listTestData
   delete globalThis.__listTestPresence
+  delete globalThis.__listTestCoordinator
 
   const entryText = [
     `import ${JSON.stringify(join(root, 'src/api/mock/auth.ts'))}`,
