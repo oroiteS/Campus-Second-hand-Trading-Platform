@@ -88,7 +88,7 @@ function OrderDetail({ orderId }: { orderId: number }) {
 
   const [order, setOrder] = useState<OrderDetail | null>(null)
   const [coverFailed, setCoverFailed] = useState(false)
-  const coverUrl = useOrderCover(orderId, order?.product.cover?.url ?? null)
+  const cover = useOrderCover(orderId, order?.product.cover?.url ?? null)
   const [loading, setLoading] = useState(true)
   const [notFound, setNotFound] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -272,9 +272,11 @@ function OrderDetail({ orderId }: { orderId: number }) {
               <h2>商品信息</h2>
               {order.product.snapshot_state === 'available' ? (
                 <div className="order-detail__product-link">
-                  {coverUrl && !coverFailed
-                    ? <img className="order-detail__cover" src={coverUrl} alt={order.product.title ?? '订单封面'} loading="lazy" decoding="async" onError={() => setCoverFailed(true)} />
-                    : <span>历史封面不可用</span>}
+                  {cover.status === 'loading'
+                    ? <span role="status">封面加载中…</span>
+                    : cover.status === 'ready' && !coverFailed
+                      ? <img className="order-detail__cover" src={cover.url} alt={order.product.title ?? '订单封面'} loading="lazy" decoding="async" onError={() => setCoverFailed(true)} />
+                      : <span>历史封面不可用</span>}
                   <div className="order-detail__product-info">
                     <p className="order-detail__product-title">{order.product.title}</p>
                     {order.product.condition && <p>{CONDITION_TEXT[order.product.condition]}</p>}

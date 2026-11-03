@@ -1,7 +1,7 @@
 // 本测试只验证单进程 mock 与接口消费者的数据边界，不替代真实后端/代理/浏览器验收。
 // 不安装依赖：node tests/b5-order-privacy.mjs
 import assert from 'node:assert/strict'
-import { mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -19,7 +19,7 @@ try {
     `export { mockCreateOrder, mockGetOrder, mockListOrders, mockPayIntent, mockPayStatus, mockCancelOrder, mockCompleteOrder, mockReviewOrder, allMockOrders, mockReadOrderCover, removeMockOrderCoverForTest } from ${JSON.stringify(join(root, 'src/api/mock/orders.ts'))}`,
     `export { allMockProducts, mockCreateProduct, mockUpdateProduct } from ${JSON.stringify(join(root, 'src/api/mock/products.ts'))}`,
     `export { mockUploadImage, mockPreviewUpload, setMockUploadStateForTest, findMockUpload } from ${JSON.stringify(join(root, 'src/api/mock/uploads.ts'))}`,
-    `export { setMockAuthStatus, lookupProfileForPublic } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
+    `export { setMockAuthStatus, setMockAccountStatus, lookupProfileForPublic } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
     `export { useAuthStore } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
   ].join('\n'))
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
@@ -131,6 +131,17 @@ try {
   api.setMockAuthStatus(user.id, 'unverified')
   await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 1004 && error.status === 403)
   api.setMockAuthStatus(user.id, 'approved')
+  api.useAuthStore.getState().setAuth('admin-token', { ...user, id: 987654, role: 'admin' })
+  await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 9002 && error.status === 404)
+  api.useAuthStore.getState().setAuth('student-ban-token', user)
+  api.setMockAccountStatus(user.id, 'banned')
+  await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 2006 && error.status === 403)
+  api.setMockAccountStatus(user.id, 'active')
+  api.useAuthStore.getState().setAuth('student-logout-token', user)
+  const beforeLogout = api.mockReadOrderCover(path)
+  api.useAuthStore.getState().clearAuth()
+  await assert.rejects(beforeLogout, (error) => error.code === -1)
+  await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 1001)
   api.useAuthStore.getState().setAuth('student-token', user)
   api.removeMockOrderCoverForTest(created.id)
   await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 9002 && error.status === 404)
@@ -165,26 +176,65 @@ try {
   globalThis.__coverRequests = []
   globalThis.__coverState = { token: 'A', identityVersion: 1, user }
   const renderCover = (p = path) => { runner.begin(); return hook.useOrderCover(created.id, p) }
-  assert.equal(renderCover(), null); runner.flush()
+  assert.deepEqual(renderCover(), { status: 'loading' }); runner.flush()
+  assert.deepEqual(renderCover(), { status: 'loading' })
   globalThis.__coverRequests[0].resolve('data:image/png;base64,AAAA'); await Promise.resolve(); await Promise.resolve()
-  assert.equal(renderCover(), 'data:image/png;base64,AAAA')
+  assert.deepEqual(renderCover(), { status: 'ready', url: 'data:image/png;base64,AAAA' })
   globalThis.__coverState = { token: 'B', identityVersion: 2, user: { ...user, id: 1009 } }
-  assert.equal(renderCover(), null); runner.flush()
+  assert.deepEqual(renderCover(), { status: 'loading' }); runner.flush()
   const stale = globalThis.__coverRequests[1]
   globalThis.__coverState = { token: 'A', identityVersion: 3, user }
-  assert.equal(renderCover(), null); runner.flush()
+  assert.deepEqual(renderCover(), { status: 'loading' }); runner.flush()
   stale.resolve('data:image/png;base64,BBBB'); await Promise.resolve(); await Promise.resolve()
-  assert.equal(renderCover(), null)
-  globalThis.__coverRequests[2].resolve('data:image/png;base64,CCCC'); await Promise.resolve(); await Promise.resolve()
-  assert.equal(renderCover(), 'data:image/png;base64,CCCC')
+  assert.deepEqual(renderCover(), { status: 'loading' })
+  globalThis.__coverRequests[2].reject(new Error('missing')); await Promise.resolve(); await Promise.resolve()
+  assert.deepEqual(renderCover(), { status: 'unavailable' })
   globalThis.__coverState = { ...globalThis.__coverState, user: { ...user, auth_status: 'unverified' } }
-  assert.equal(renderCover(), null); runner.flush()
+  assert.deepEqual(renderCover(), { status: 'unavailable' }); runner.flush()
   globalThis.__coverState = { ...globalThis.__coverState, user: { ...user } }
-  assert.equal(renderCover(), null); runner.flush()
-  assert.equal(renderCover('/api/images/order-covers/1001'), null); runner.flush()
+  assert.deepEqual(renderCover(), { status: 'loading' }); runner.flush()
+  assert.deepEqual(renderCover('/api/images/order-covers/1001'), { status: 'unavailable' }); runner.flush()
   globalThis.__coverRequests[3].resolve('data:image/png;base64,DDDD'); await Promise.resolve(); await Promise.resolve()
-  assert.equal(renderCover('/api/images/order-covers/1001'), null)
-  assert.equal(renderCover(), null); runner.flush()
+  assert.deepEqual(renderCover('/api/images/order-covers/1001'), { status: 'unavailable' })
+  assert.deepEqual(renderCover(), { status: 'loading' }); runner.flush()
+  globalThis.__coverRequests[4].resolve('data:image/png;base64,CCCC'); await Promise.resolve(); await Promise.resolve()
+  assert.deepEqual(renderCover(), { status: 'ready', url: 'data:image/png;base64,CCCC' })
+  globalThis.__coverState = { token: 'new-A', identityVersion: 4, user }
+  assert.deepEqual(renderCover(), { status: 'loading' }); runner.flush()
+  globalThis.__coverState = { token: null, identityVersion: 5, user: null }
+  assert.deepEqual(renderCover(), { status: 'unavailable' }); runner.flush()
+  globalThis.__coverRequests[5].resolve('data:image/png;base64,EEEE'); await Promise.resolve(); await Promise.resolve()
+  assert.deepEqual(renderCover(), { status: 'unavailable' })
+  // 静态核对两个消费者分支；不是浏览器渲染或图片加载事件测试。
+  for (const page of ['OrderListPage.tsx', 'OrderDetailPage.tsx']) {
+    const source = await readFile(join(root, 'src/pages/order', page), 'utf8')
+    assert.match(source, /cover\.status === 'loading'[\s\S]*?封面加载中…[\s\S]*?cover\.status === 'ready'[\s\S]*?cover\.url[\s\S]*?历史封面不可用/)
+    assert.match(source, /onError=\{\(\) => setCoverFailed\(true\)\}/)
+  }
+  // 链接名称来自可见子孙文本，避免 aria-label 隐藏角色及快照状态；装饰图不重复标题。
+  const listSource = await readFile(join(root, 'src/pages/order/OrderListPage.tsx'), 'utf8')
+  const card = listSource.slice(listSource.indexOf('function OrderCard('))
+  assert.match(card, /<Link[\s\S]*?<\/Link>/)
+  assert.doesNotMatch(card, /aria-label(?:ledby)?=/)
+  assert.match(card, /<img[\s\S]*?alt=""/)
+  assert.match(card, /历史封面不可用/)
+  assert.match(card, /历史快照不可用/)
+  assert.match(card, /本人角色：\{order\.viewer_role === 'buyer' \? '买家' : '卖家'\}/)
+  // 同一 hook 的真实模式返回服务端路径，不触发 mock 桥或开放无效路径。
+  globalThis.__coverState = { token: 'A', identityVersion: 6, user }
+  virtual.config = 'export const USE_MOCK=false;'
+  await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+    plugins: [{ name: 'cover-real-test-doubles', enforce: 'pre', resolveId(source, importer) {
+      if (importer?.includes('/src/api/orders.ts') && ids[source]) return `\0cover-${ids[source]}`
+      if (source === 'cover-test-react') return '\0cover-react'
+    }, load(id) { if (id.startsWith('\0cover-')) return virtual[id.slice(7)] } }],
+    build: { ssr: hookEntry, outDir: join(temp, 'real-hook'), emptyOutDir: false },
+  })
+  const realHook = await import(pathToFileURL(join(temp, 'real-hook/cover-hook.js')).href)
+  const countBeforeReal = globalThis.__coverRequests.length
+  realHook.begin(); assert.deepEqual(realHook.useOrderCover(created.id, path), { status: 'ready', url: path }); realHook.flush()
+  realHook.begin(); assert.deepEqual(realHook.useOrderCover(created.id, '/api/images/order-covers/1001'), { status: 'unavailable' }); realHook.flush()
+  assert.equal(globalThis.__coverRequests.length, countBeforeReal)
   delete globalThis.__coverState; delete globalThis.__coverRequests
   console.log('订单冲突/确认价/匿名快照、普通图三态/重绑/跨资源、切号与跨校防探测测试通过。')
   console.log('不覆盖真实后端并发/锁异常、浏览器未知结果或代理/Service Worker。')
