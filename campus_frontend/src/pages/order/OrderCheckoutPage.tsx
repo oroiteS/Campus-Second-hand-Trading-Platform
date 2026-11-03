@@ -22,6 +22,13 @@ import './order.css'
 const DEAL_PLACE_MAX = 50
 const BUYER_REMARK_MAX = 200
 
+function needsCheckoutValidationNotice(fields: Record<string, string>): boolean {
+  const keys = Object.keys(fields)
+  return keys.length === 0 || keys.some((key) =>
+    !['deal_place', 'buyer_remark'].includes(key) || !fields[key].trim(),
+  )
+}
+
 /**
  * 下单确认页（/orders/checkout?productId=）：
  * - 读取商品概要 → deal_place(≤50) / buyer_remark(≤200) 表单（客户端预检 + 9001 字段级内联）；
@@ -248,7 +255,9 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
           setFormError(err.message)
         } else if (err.code === 9001) {
           setOrderCheckRequired(false)
-          setFieldErrors(extractFieldErrors(err) ?? {})
+          const fields = extractFieldErrors(err) ?? {}
+          setFieldErrors(fields)
+          if (needsCheckoutValidationNotice(fields)) setFormError('提交信息有误，请检查后重试')
         } else if (!isTokenInvalidError(err)) {
           setOrderCheckRequired(false)
           setFormError(errorMessage(err, '下单失败，请稍后重试'))

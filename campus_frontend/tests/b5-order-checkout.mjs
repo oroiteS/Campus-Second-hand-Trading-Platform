@@ -22,9 +22,11 @@ assert.ok(resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-checkout-test-'))
 try {
   const entry = join(temp, 'entry.ts')
   await writeFile(entry, [
-    `export { http } from ${JSON.stringify(join(root, 'src/api/http.ts'))}`,
+    `export { http, ApiError } from ${JSON.stringify(join(root, 'src/api/http.ts'))}`,
+    `export { extractFieldErrors } from ${JSON.stringify(join(root, 'src/utils/apiError.ts'))}`,
+    `export { needsCheckoutValidationNotice } from ${JSON.stringify(join(root, 'src/pages/order/OrderCheckoutPage.tsx'))}`,
     `export { createOrderDetailLoader } from ${JSON.stringify(join(root, 'src/pages/order/OrderDetailPage.tsx'))}`,
-    `export { createReviewRequestScope, reviewLoadReducer } from ${JSON.stringify(join(root, 'src/pages/order/OrderReviewPage.tsx'))}`,
+    `export { createReviewRequestScope, reviewLoadReducer, needsReviewValidationNotice } from ${JSON.stringify(join(root, 'src/pages/order/OrderReviewPage.tsx'))}`,
     `export { OrderPayPage } from ${JSON.stringify(join(root, 'src/pages/order/OrderPayPage.tsx'))}`,
     `export { payIntent } from ${JSON.stringify(join(root, 'src/api/orders.ts'))}`,
     `export { useAuthStore, setOrderCheckRequired, isOrderCheckRequired } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
@@ -34,7 +36,8 @@ try {
   await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
     // 仅测试构建暴露内部函数，生产模块不增加导出或禁用 Fast Refresh 规则。
     plugins: [{ name: 'order-test-exports', enforce: 'pre', transform(code, id) {
-      if (id === join(root, 'src/pages/order/OrderReviewPage.tsx')) return `${code}\nexport { createReviewRequestScope, reviewLoadReducer }\n`
+      if (id === join(root, 'src/pages/order/OrderReviewPage.tsx')) return `${code}\nexport { createReviewRequestScope, reviewLoadReducer, needsReviewValidationNotice }\n`
+      if (id === join(root, 'src/pages/order/OrderCheckoutPage.tsx')) return `${code}\nexport { needsCheckoutValidationNotice }\n`
       if (id === join(root, 'src/pages/order/OrderDetailPage.tsx')) return `${code}\nexport { createOrderDetailLoader }\n`
     } }],
     define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('false') },
@@ -48,7 +51,30 @@ try {
   globalThis.window = { localStorage: { getItem: (key) => key === 'campus-auth' ? saved : null, setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (key) => flags.get(key) ?? null, setItem: (key, value) => flags.set(key, value), removeItem: (key) => flags.delete(key) },
     dispatchEvent() {}, location: { pathname: '/orders/checkout', search: '', assign() { redirects += 1 } }, alert() { alerts += 1 } }
-  const { http, payIntent, useAuthStore, setOrderCheckRequired, isOrderCheckRequired, createOrderDetailLoader, createReviewRequestScope, reviewLoadReducer, OrderPayPage } = await import(pathToFileURL(join(temp, 'entry.js')).href)
+  const { http, ApiError, extractFieldErrors, needsCheckoutValidationNotice, needsReviewValidationNotice, payIntent, useAuthStore, setOrderCheckRequired, isOrderCheckRequired, createOrderDetailLoader, createReviewRequestScope, reviewLoadReducer, OrderPayPage } = await import(pathToFileURL(join(temp, 'entry.js')).href)
+  // 真实客户端包装/提取与页面内判定函数；不模拟组件提交或 React 挂载。
+  for (const [noticeNeeded, known, unknown] of [
+    [needsCheckoutValidationNotice, 'deal_place', 'product_id'],
+    [needsReviewValidationNotice, 'rating', 'body'],
+  ]) {
+    for (const [data, expected] of [
+      [null, true], [{ fields: {} }, true], [{ fields: { [unknown]: '错误' } }, true],
+      [{ fields: { [known]: '字段错误', [unknown]: '<img onerror=alert(1)>' } }, true],
+      [{ fields: { [known]: '字段错误' } }, false], [{ fields: { [known]: '' } }, true],
+      [{ fields: { [known]: '字段错误', [unknown]: 1 } }, true],
+    ]) {
+      const error = new ApiError(9001, '参数校验失败', data, 422)
+      assert.equal(noticeNeeded(extractFieldErrors(error) ?? {}), expected)
+    }
+  }
+  for (const key of ['expected_price', 'body']) assert.equal(needsCheckoutValidationNotice({ [key]: '错误' }), true)
+  assert.equal(needsReviewValidationNotice({ content: '错误' }), false)
+  assert.match(checkoutSource, /err\.status >= 500[\s\S]*?err\.code === 9001/)
+  assert.match(checkoutSource, /needsCheckoutValidationNotice\(fields\).*setFormError/)
+  const reviewSource = await readFile(join(root, 'src/pages/order/OrderReviewPage.tsx'), 'utf8')
+  assert.match(reviewSource, /needsReviewValidationNotice\(fields\).*setFormError/)
+  assert.match(reviewSource, /err\.status == null \|\| err\.status < 500/)
+  assert.doesNotMatch(checkoutSource + reviewSource, /dangerouslySetInnerHTML/)
   const notice = '订单操作需双方满足订单所属学校的认证条件；条件满足且订单状态允许时可重试'
   // 真实页面入口的服务端渲染；SSR 不执行 effect，不能证明客户端支付各状态。
   for (const url of ['/orders/1/pay', '/orders/invalid/pay']) {
@@ -121,6 +147,21 @@ try {
   assert.deepEqual([...flags.values()], ['1'])
   assert.equal(setOrderCheckRequired(false), true)
   assert.equal(isOrderCheckRequired(), false)
+  for (const status of [422, 502]) {
+    http.defaults.adapter = async (config) => {
+      const response = { status, statusText: 'Error', headers: {}, config, data: { code: 9001, message: '参数校验失败', data: { fields: { product_id: '错误' } } } }
+      throw new AxiosError(String(status), 'ERR_BAD_RESPONSE', config, {}, response)
+    }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await assert.rejects(http.post('/orders', { product_id: 1, expected_price: 1 }), (error) => {
+        assert.equal(error.status, status)
+        assert.equal(error.code, 9001)
+        assert.equal(needsCheckoutValidationNotice(extractFieldErrors(error) ?? {}), true)
+        return true
+      })
+    }
+    assert.equal(useAuthStore.getState().token, 'same-token')
+  }
   for (const code of [1003, 1004, 2006]) {
     http.defaults.adapter = async (config) => {
       const response = { status: 502, statusText: 'Bad Gateway', headers: {}, config, data: { code, message: '伪身份错误', data: null } }
