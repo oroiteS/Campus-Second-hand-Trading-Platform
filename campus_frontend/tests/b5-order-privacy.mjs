@@ -44,11 +44,11 @@ try {
 
   const product = api.allMockProducts().find((item) => item.status === 'on_sale' && item.sellerId !== user.id && item.schoolId === user.school.id && item.images.length)
   assert.ok(product)
-  // 完整 body 的 JSON 边界与前序错误；精确错误字段沿既有后端订单校验。
+  // 完整 body 的 JSON 边界与前序错误；body/ID 字段文案未逐字冻结，仅断言必要形状。
   // 仅能观察导出的商品/订单/上传状态，不声称覆盖私有封面 map、事件或文件系统。
   const fieldError = (field, value) => ({ status: 422, code: 9001, message: '参数校验失败', data: { fields: { [field]: value } } })
-  const bodyError = fieldError('body', '请求体必须为 JSON 对象')
-  const idError = fieldError('product_id', '商品 id 必须为整数')
+  const bodyError = { field: 'body' }
+  const idError = { field: 'product_id' }
   const priceError = fieldError('expected_price', '请提供有效的确认价格')
   const cases = [
     ['undefined body', undefined, bodyError], ['null body', null, bodyError],
@@ -67,21 +67,28 @@ try {
   assert.ok(own && locked)
   cases.push(['own product + missing price', { product_id: own.id }, { status: 409, code: 9003, message: '不能购买自己发布的商品', data: null }])
   cases.push(['locked + missing price', { product_id: locked.id }, { status: 409, code: 3001, message: '商品已被锁定，请稍后重试', data: null }])
-  const failures = [], compatibilityDifferences = []
+  const failures = []
   for (const [label, body, expected] of cases) {
-    const differences = expected === bodyError || expected === idError || label.startsWith('nonexistent integer id') ? compatibilityDifferences : failures
     const beforeState = JSON.stringify({ products: api.allMockProducts(), orders: api.allMockOrders() })
     try {
       let error
       try { await api.mockCreateOrder(body) } catch (caught) { error = caught }
       assert.ok(error, `${label}: expected rejection`)
-      assert.deepEqual({ status: error.status, code: error.code, message: error.message, data: error.data }, expected, label)
-    } catch (error) { differences.push(`${label}: ${error.message}`) }
+      if (expected === bodyError || expected === idError) {
+        assert.deepEqual({ status: error.status, code: error.code, message: error.message },
+          { status: 422, code: 9001, message: '参数校验失败' }, label)
+        assert.ok(error.data && typeof error.data === 'object' && !Array.isArray(error.data), label)
+        assert.ok(error.data.fields && typeof error.data.fields === 'object' && !Array.isArray(error.data.fields), label)
+        assert.equal(typeof error.data.fields[expected.field], 'string', label)
+        assert.ok(error.data.fields[expected.field].length > 0, label)
+      } else {
+        assert.deepEqual({ status: error.status, code: error.code, message: error.message, data: error.data }, expected, label)
+      }
+    } catch (error) { failures.push(`${label}: ${error.message}`) }
     try { assert.equal(JSON.stringify({ products: api.allMockProducts(), orders: api.allMockOrders() }), beforeState, `${label}: state changed`) }
     catch (error) { failures.push(error.message) }
   }
-  // 保留差异到文件末尾报告，避免阻断后续成功快照/回归；body/ID 字段文案
-  // 参考既有后端，并非 OpenAPI 明确逐字冻结；0/负数口径待独立确认。
+  // 收集失败直到文件末尾，继续执行成功快照及既有回归。
   const count = api.allMockOrders().length
   for (const expected_price of [undefined, null, NaN, Infinity, -1, 0, 100000, 1.234]) {
     await assert.rejects(api.mockCreateOrder({ product_id: product.id, expected_price }), (error) => error.code === 9001 && error.status === 422)
@@ -279,9 +286,8 @@ try {
   realHook.begin(); assert.deepEqual(realHook.useOrderCover(created.id, '/api/images/order-covers/1001'), { status: 'unavailable' }); realHook.flush()
   assert.equal(globalThis.__coverRequests.length, countBeforeReal)
   delete globalThis.__coverState; delete globalThis.__coverRequests
-  console.log('订单其余检查完成；下面若失败，见 body/ID 相对既有后端的差异。')
-  assert.deepEqual(failures, [], '订单价格/前序校验及零写入')
-  assert.deepEqual(compatibilityDifferences, [], '订单 body/ID 与既有后端差异及待确认项（非冻结逐字要求）')
+  console.log('订单其余检查完成；下面报告汇总的请求校验失败。')
+  assert.deepEqual(failures, [], '订单 body/价格/前序校验及零写入')
   console.log('订单冲突/确认价/匿名快照、普通图三态/重绑/跨资源、切号与跨校防探测测试通过。')
   console.log('不覆盖真实后端并发/锁异常、浏览器未知结果或代理/Service Worker。')
 } finally {
