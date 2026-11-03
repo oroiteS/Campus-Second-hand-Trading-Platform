@@ -7,6 +7,7 @@ import { useQueryList } from '../../hooks/useQueryList'
 import { AUTH_STATUS_TEXT, USER_ACCOUNT_STATUS_TEXT } from '../../utils/statusText'
 
 type User = components['schemas']['AdminUserItem']
+const ROLE_TEXT: Record<User['role'], string> = { student: '学生', admin: '管理员' }
 
 export function UserManagePage() {
   const [keyword, setKeyword] = useState('')
@@ -42,7 +43,7 @@ export function UserManagePage() {
     <div role="region" aria-label="用户表格，可横向滚动" tabIndex={0}>
       <Table<User> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} scroll={{ x: 1200 }} pagination={{ current: page, pageSize: 20, total: data?.total ?? 0, onChange: setPage, showSizeChanger: false }} columns={[
         { title: '展示名', dataIndex: 'display_name' }, { title: '用户名', dataIndex: 'username' }, { title: '学号', dataIndex: 'student_no' },
-        { title: '学校', render: (_, row) => row.school?.name ?? '—' }, { title: '认证状态', render: (_, row) => <Tag>{AUTH_STATUS_TEXT[row.auth_status]}</Tag> },
+        { title: '学校', render: (_, row) => row.school?.name ?? '—' }, { title: '角色', render: (_, row) => ROLE_TEXT[row.role] }, { title: '认证状态', render: (_, row) => <Tag>{AUTH_STATUS_TEXT[row.auth_status]}</Tag> },
         { title: '账号状态', render: (_, row) => USER_ACCOUNT_STATUS_TEXT[row.status] }, { title: '商品数', dataIndex: 'product_count' }, { title: '订单数', dataIndex: 'order_count' }, { title: '注册时间', dataIndex: 'created_at' },
         { title: '操作', render: (_, row) => <Space wrap><Popconfirm title={row.status === 'active' ? '封禁后其所有登录立即失效；解封后需重新登录' : '确认解封？解封后需重新登录'} onConfirm={() => run(() => setUserStatus(row.id, { action: row.status === 'active' ? 'ban' : 'unban' }))}><Button disabled={busy}>{row.status === 'active' ? '封禁' : '解封'}</Button></Popconfirm>{row.role === 'student' && <Button disabled={busy} onClick={() => setRevoke(row)}>撤销认证</Button>}</Space> },
       ]} />
