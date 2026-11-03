@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Button, Card, Form, Input, Modal, Select, Space, Switch, Table, Tag } from 'antd'
 import { createSchool, importSchools, listSchools, updateSchool } from '../../api/admin'
 import { ApiError } from '../../api/http'
@@ -24,14 +24,23 @@ export default function SchoolManagePage() {
   const [editing, setEditing] = useState<School | null>(null)
   const [open, setOpen] = useState(false)
   const [form] = Form.useForm<Values>()
+  const importController = useRef<AbortController | null>(null)
+  const generation = useRef(0)
   const multi = Form.useWatch('multi_campus', form)
   const campuses = Form.useWatch('campuses', form) || []
   const merging = !!editing?.multi_campus && multi === false
   const load = useCallback(async () => {
+    const current = generation.current
     setLoading(true); setError('')
-    try { setSchools(await listSchools()) } catch (e) { setError(e instanceof Error ? e.message : '加载失败') } finally { setLoading(false) }
+    try { const list = await listSchools(); if (generation.current === current) setSchools(list) } catch (e) { if (generation.current === current) setError(e instanceof Error ? e.message : '加载失败') } finally { if (generation.current === current) setLoading(false) }
   }, [])
-  useEffect(() => { let active = true; void Promise.resolve().then(() => { if (active) void load() }); return () => { active = false } }, [load])
+  useEffect(() => {
+    let active = true
+    const lifetime = generation
+    const pendingImport = importController
+    void Promise.resolve().then(() => { if (active) void load() })
+    return () => { active = false; lifetime.current++; pendingImport.current?.abort(); pendingImport.current = null }
+  }, [load])
   const begin = (school: School | null) => {
     setEditing(school); form.resetFields(); form.setFieldsValue(school ? { name: school.name, multi_campus: school.multi_campus, campuses: school.campuses.map(c => ({ ...c })) } : { name: '', multi_campus: false, campuses: [] }); setOpen(true)
   }
@@ -55,18 +64,33 @@ export default function SchoolManagePage() {
     try { await updateSchool(school.id, body); await load() } catch (e) { showError(e) } finally { setBusy(false) }
   }
   const upload = async (file: File) => {
+    if (importController.current || busy) return
     setImportError(''); setResult(null)
     if (!/\.(csv|xlsx)$/i.test(file.name)) { setImportError('请选择 CSV 或 XLSX 文件'); return }
     if (file.size > 2 * 1024 * 1024) { setImportError('9001：文件超过 2MB 限制'); return }
+    const controller = new AbortController()
+    importController.current = controller
+    const isCurrent = () => importController.current === controller && !controller.signal.aborted
     setBusy(true)
-    try { setResult(await importSchools(file)); await load() } catch (e) { setImportError(e instanceof ApiError && e.code === 6001 ? `6001：文件解析失败、表头错误或数据超过 1000 行。${e.message}` : e instanceof ApiError && e.code === 9001 ? `9001：文件大小或参数不符合要求。${e.message}` : e instanceof Error ? e.message : '导入失败') } finally { setBusy(false) }
+    try {
+      const imported = await importSchools(file, { signal: controller.signal })
+      if (!isCurrent()) return
+      setResult(imported)
+      await load()
+    } catch (e) {
+      if (!isCurrent()) return
+      const detail = e instanceof ApiError && e.code === 6001 ? `6001：文件解析失败、表头错误或数据超过 1000 行。${e.message}` : e instanceof ApiError && e.code === 9001 ? `9001：文件大小或参数不符合要求。${e.message}` : e instanceof Error ? e.message : '导入请求未完成'
+      setImportError(USE_MOCK ? detail : `${detail} 导入结果可能未知，请勿重复导入；请刷新学校列表并查看操作日志核查。`)
+    } finally {
+      if (importController.current === controller) { importController.current = null; setBusy(false) }
+    }
   }
   return <section className="school-manage" aria-busy={loading || busy}>
     <header><h1>学校管理</h1><Button type="primary" onClick={() => begin(null)}>新增学校</Button></header>
     {error && <Alert type="error" role="alert" message={error} showIcon closable onClose={() => setError('')} />}
     <Card title="批量导入学校"><p>≤1000 数据行（不含表头） / ≤2MB / 三列表头：学校名称,是否多校区,校区名称 / 一行一校，多校区用中文分号；或英文分号 ; 分隔。</p>
-      {USE_MOCK && <p id="school-import-mock-warning">模拟模式仅处理可信的本地样例文件，不适用于不可信文件；请勿选择来源不明或未经信任的文件。</p>}
-      <Space wrap><a href={csvTemplate} download="school-import-template.csv">下载 CSV 模板</a><a href={xlsxTemplate} download="school-import-template.xlsx">下载 XLSX 模板</a><label>选择文件 <input type="file" accept=".csv,.xlsx" aria-describedby={USE_MOCK ? 'school-import-mock-warning' : undefined} disabled={busy} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void upload(file) }} /></label></Space>
+      {USE_MOCK ? <p id="school-import-warning">模拟模式仅处理可信的本地样例文件，不适用于不可信文件；请勿选择来源不明或未经信任的文件。</p> : <p id="school-import-warning">导入中离开页面或请求中断时，结果可能未知；取消等待不代表服务端撤销。请勿重复导入，重新进入后核对学校列表及操作日志。</p>}
+      <Space wrap><a href={csvTemplate} download="school-import-template.csv">下载 CSV 模板</a><a href={xlsxTemplate} download="school-import-template.xlsx">下载 XLSX 模板</a><label>选择文件 <input type="file" accept=".csv,.xlsx" aria-describedby="school-import-warning" disabled={busy} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void upload(file) }} /></label></Space>
       {importError && <Alert type="error" role="alert" message={importError} />}
       {result && <div><p role="status">共 {result.total_rows} 行，成功 {result.success_count} 行，失败 {result.failure_count} 行</p><Table size="small" pagination={false} rowKey={(row) => String(row.row)} dataSource={result.failures} columns={[{ title: '原始结束行号', dataIndex: 'row' }, { title: '原因', dataIndex: 'reason' }]} scroll={{ x: true }} /></div>}
     </Card>
