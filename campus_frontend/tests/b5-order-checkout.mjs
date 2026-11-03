@@ -32,6 +32,10 @@ try {
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
   await symlink(join(root, 'node_modules'), join(temp, 'node_modules'))
   await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+    // 仅测试构建暴露内部函数，生产模块不增加导出或禁用 Fast Refresh 规则。
+    plugins: [{ name: 'review-test-exports', enforce: 'pre', transform(code, id) {
+      if (id === join(root, 'src/pages/order/OrderReviewPage.tsx')) return `${code}\nexport { createReviewRequestScope, reviewLoadReducer }\n`
+    } }],
     define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('false') },
     build: { ssr: entry, outDir: temp, emptyOutDir: false },
   })

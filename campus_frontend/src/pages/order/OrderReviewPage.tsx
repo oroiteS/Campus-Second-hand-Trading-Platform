@@ -68,7 +68,7 @@ function reviewBlockReason(order: OrderDetail): string | null {
 
 type ReviewLoadState = { order: OrderDetail | null; loading: boolean; notFound: boolean; error: string | null }
 type ReviewLoadAction = { type: 'start' | 'notFound' | 'invalidIdentity' } | { type: 'success'; order: OrderDetail } | { type: 'failure'; error: string }
-export function reviewLoadReducer(state: ReviewLoadState, action: ReviewLoadAction): ReviewLoadState {
+function reviewLoadReducer(state: ReviewLoadState, action: ReviewLoadAction): ReviewLoadState {
   switch (action.type) {
     case 'start': return { ...state, loading: true, notFound: false, error: null }
     case 'success': return { order: action.order, loading: false, notFound: false, error: null }
@@ -79,7 +79,7 @@ export function reviewLoadReducer(state: ReviewLoadState, action: ReviewLoadActi
 }
 
 // 同一页面的读取与提交共用世代；切号、路由卸载或新请求都会使旧回包失效。
-export function createReviewRequestScope(identity: () => number) {
+function createReviewRequestScope(identity: () => number) {
   const owner = identity()
   let generation = 0
   return {
