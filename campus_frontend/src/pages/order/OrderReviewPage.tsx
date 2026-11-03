@@ -1,5 +1,5 @@
 import { Button, Input, Rate, Result } from 'antd'
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { getOrder, reviewOrder } from '../../api/orders'
 import { ApiError } from '../../api/http'
@@ -66,13 +66,37 @@ function reviewBlockReason(order: OrderDetail): string | null {
   return null
 }
 
+type ReviewLoadState = { order: OrderDetail | null; loading: boolean; notFound: boolean; error: string | null }
+type ReviewLoadAction = { type: 'start' | 'notFound' | 'invalidIdentity' } | { type: 'success'; order: OrderDetail } | { type: 'failure'; error: string }
+function reviewLoadReducer(state: ReviewLoadState, action: ReviewLoadAction): ReviewLoadState {
+  switch (action.type) {
+    case 'start': return { ...state, loading: true, notFound: false, error: null }
+    case 'success': return { order: action.order, loading: false, notFound: false, error: null }
+    case 'notFound': return { order: null, loading: false, notFound: true, error: null }
+    case 'invalidIdentity': return { order: null, loading: false, notFound: false, error: null }
+    case 'failure': return { order: null, loading: false, notFound: false, error: action.error }
+  }
+}
+
+// 同一页面的读取与提交共用世代；切号、路由卸载或新请求都会使旧回包失效。
+function createReviewRequestScope(identity: () => number) {
+  const owner = identity()
+  let generation = 0
+  return {
+    invalidate: () => { generation += 1 },
+    next: () => {
+      const request = ++generation
+      return () => generation === request && identity() === owner
+    },
+  }
+}
+
 function OrderReview({ orderId }: { orderId: number }) {
   const navigate = useNavigate()
 
-  const [order, setOrder] = useState<OrderDetail | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [notFound, setNotFound] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [{ order, loading, notFound, error }, dispatchLoad] = useReducer(reviewLoadReducer, {
+    order: null, loading: true, notFound: false, error: null,
+  })
 
   const [rating, setRating] = useState(0)
   const [content, setContent] = useState('')
@@ -80,31 +104,36 @@ function OrderReview({ orderId }: { orderId: number }) {
   const [contentError, setContentError] = useState<string | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const submitLock = useRef(false)
+  const [scope] = useState(() => createReviewRequestScope(() => useAuthStore.getState().identityVersion))
 
   const load = useCallback((): void => {
+    const current = scope.next()
+    dispatchLoad({ type: 'start' })
     getOrder(orderId)
       .then((data) => {
-        setOrder(data)
+        if (current()) dispatchLoad({ type: 'success', order: data })
       })
       .catch((err: unknown) => {
+        if (!current()) return
         if (err instanceof ApiError && err.code === 9002) {
-          setNotFound(true)
-        } else if (!isTokenInvalidError(err)) {
-          setError(errorMessage(err, '订单加载失败，请稍后重试'))
+          dispatchLoad({ type: 'notFound' })
+        } else if (isTokenInvalidError(err)) {
+          dispatchLoad({ type: 'invalidIdentity' })
+        } else {
+          dispatchLoad({ type: 'failure', error: errorMessage(err, '订单加载失败，请稍后重试') })
         }
       })
-      .finally(() => {
-        setLoading(false)
-      })
-  }, [orderId])
+  }, [orderId, scope])
 
   useEffect(() => {
     load()
-  }, [load])
+    return () => scope.invalidate()
+  }, [load, scope])
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault()
-    if (submitting) return
+    if (submitLock.current || submitting || loading || !order || reviewBlockReason(order) != null) return
     // rating 1–5 必填（客户端预检）；content ≤500
     if (rating < 1 || rating > 5) {
       setRatingError('请先选择 1–5 星评分')
@@ -118,15 +147,18 @@ function OrderReview({ orderId }: { orderId: number }) {
     setRatingError(null)
     setContentError(null)
     setFormError(null)
+    submitLock.current = true
+    const current = scope.next()
     setSubmitting(true)
     reviewOrder(orderId, {
       rating,
       ...(content !== '' ? { content } : {}),
     })
       .then(() => {
-        navigate(`/orders/${orderId}`, { replace: true })
+        if (current()) navigate(`/orders/${orderId}`, { replace: true })
       })
       .catch((err: unknown) => {
+        if (!current()) return
         if (err instanceof ApiError && err.code === 9001) {
           const fields = extractFieldErrors(err) ?? {}
           if (fields.rating != null) setRatingError(fields.rating)
@@ -137,13 +169,13 @@ function OrderReview({ orderId }: { orderId: number }) {
         } else if (err instanceof ApiError && err.code === 9003) {
           setFormError(errorText({ operation: 'reviewOrder', status: err.status, code: err.code,
             message: err.message, role: useAuthStore.getState().user?.role }))
-          if (err.status === 409) load()
+          if (err.status === 409) { submitLock.current = false; setSubmitting(false); load() }
         } else if (!isTokenInvalidError(err)) {
           setFormError(errorMessage(err, '评价提交失败，请稍后重试'))
         }
       })
       .finally(() => {
-        setSubmitting(false)
+        if (current()) { submitLock.current = false; setSubmitting(false) }
       })
   }
 

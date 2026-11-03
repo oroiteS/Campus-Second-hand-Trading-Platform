@@ -2,7 +2,7 @@ import { create } from 'zustand'
 
 /**
  * 聊天未读角标（客户端全局态，非接口缓存）：
- * - 全量路径：登录后 Layout 拉一次会话列表聚合 setCounts；
+ * - 全量路径：登录后 Layout 拉会话列表，按版本校验后提交聚合；
  * - 增量路径：message:new（对端发送且不在该会话窗口）addOne；
  * - 清零路径：进入会话窗口 markRead 成功后 clearOne；登出 reset。
  * 两条路径最终一致（列表重拉/重挂载全量覆盖）。
@@ -17,7 +17,7 @@ interface ChatUnreadState {
   authorize: (conversationId: number) => void
   suspend: () => void
   deny: (conversationId: number) => void
-  setCounts: (counts: Record<number, number>) => void
+  applySnapshot: (revision: number, counts: Record<number, number>) => boolean
   addOne: (conversationId: number) => void
   clearOne: (conversationId: number) => void
   reset: () => void
@@ -27,7 +27,7 @@ export const useChatUnreadStore = create<ChatUnreadState>()((set) => ({
   counts: {},
   readable: {},
   revision: 0,
-  authorize: (conversationId) => set((state) => ({ readable: { ...state.readable, [conversationId]: true }, revision: state.revision + 1 })),
+  authorize: (conversationId) => set((state) => state.readable[conversationId] === true ? state : ({ readable: { ...state.readable, [conversationId]: true }, revision: state.revision + 1 })),
   suspend: () => {
     pendingReadableChecks.clear()
     set((state) => ({ counts: {}, readable: Object.fromEntries(
@@ -39,21 +39,26 @@ export const useChatUnreadStore = create<ChatUnreadState>()((set) => ({
     delete counts[conversationId]
     return { counts, readable: { ...state.readable, [conversationId]: false }, revision: state.revision + 1 }
   }),
-  setCounts: (counts) => set((state) => ({ counts: Object.fromEntries(
-    Object.entries(counts).filter(([id]) => state.readable[Number(id)] !== false),
-  ) })),
+  applySnapshot: (revision, counts) => {
+    let applied = false
+    set((state) => {
+      if (revision !== state.revision) return state
+      applied = true
+      return { counts: Object.fromEntries(Object.entries(counts).filter(([id]) => state.readable[Number(id)] !== false)) }
+    })
+    return applied
+  },
   addOne: (conversationId) =>
     set((state) => state.readable[conversationId] !== true ? state : ({
       counts: { ...state.counts, [conversationId]: (state.counts[conversationId] ?? 0) + 1 },
+      revision: state.revision + 1,
     })),
   clearOne: (conversationId) =>
     set((state) => {
-      if (!(conversationId in state.counts)) {
-        return state
-      }
       const next = { ...state.counts }
       delete next[conversationId]
-      return { counts: next }
+      // 即使本地没有该项，在途全量快照也可能含有已读前的值。
+      return { counts: next, revision: state.revision + 1 }
     }),
   reset: () => {
     pendingReadableChecks.clear()

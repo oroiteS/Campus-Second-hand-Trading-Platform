@@ -25,6 +25,15 @@ const SUCCESS_REDIRECT_DELAY_MS = 900
  * - 轮询耗尽给重试引导；9003（订单已取消/已关闭/非待支付）→ 终态提示。
  */
 export function OrderPayPage() {
+  return (
+    <>
+      <p className="page-container">订单操作需双方满足订单所属学校的认证条件；条件满足且订单状态允许时可重试</p>
+      <OrderPayRoute />
+    </>
+  )
+}
+
+function OrderPayRoute() {
   const phase = useAuthPhase()
   const privacyAllowed = usePrivacyReadAllowed()
   const identityVersion = useAuthStore((state) => state.identityVersion)

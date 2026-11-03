@@ -1,5 +1,5 @@
 import { Button, Modal, Result } from 'antd'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { cancelOrder, completeOrder, getOrder } from '../../api/orders'
 import { ApiError } from '../../api/http'
@@ -60,6 +60,29 @@ export function OrderDetailPage() {
   return <OrderDetail key={`${identityVersion}-${orderId}`} orderId={orderId} />
 }
 
+// 将首次读取和重试共用同一请求世代；结果不得跨身份或失效的组件提交。
+function createOrderDetailLoader<T>(load: () => Promise<T>, identity: () => number, start: () => void, success: (data: T) => void, failure: (error: unknown) => void, finish: () => void) {
+  let sequence = 0
+  const owner = identity()
+  return {
+    invalidate: () => { sequence += 1 },
+    ticket: () => { const request = sequence; return () => request === sequence && identity() === owner },
+    reload: async () => {
+      const request = ++sequence
+      const current = () => request === sequence && identity() === owner
+      start()
+      try {
+        const data = await load()
+        if (current()) success(data)
+      } catch (error) {
+        if (current()) failure(error)
+      } finally {
+        if (current()) finish()
+      }
+    },
+  }
+}
+
 function OrderDetail({ orderId }: { orderId: number }) {
   const navigate = useNavigate()
 
@@ -76,40 +99,25 @@ function OrderDetail({ orderId }: { orderId: number }) {
   const [actionBusy, setActionBusy] = useState<'cancel' | 'complete' | null>(null)
   const [confirmAction, setConfirmAction] = useState<'cancel' | 'complete' | null>(null)
 
-  useEffect(() => {
-    let cancelled = false
-    getOrder(orderId)
-      .then((data) => {
-        if (cancelled) return
-        setOrder(data)
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return
-        if (err instanceof ApiError && err.code === 9002) {
-          setNotFound(true)
-        } else if (!isTokenInvalidError(err)) {
-          setError(errorMessage(err, '订单加载失败，请稍后重试'))
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false)
-        }
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [orderId])
+  const loader = useMemo(() => createOrderDetailLoader(
+    () => getOrder(orderId),
+    () => useAuthStore.getState().identityVersion,
+    () => { setLoading(true); setError(null); setNotFound(false) },
+    (data) => { setOrder(data); setError(null); setNotFound(false) },
+    (err) => {
+      setOrder(null)
+      if (err instanceof ApiError && err.code === 9002) setNotFound(true)
+      else if (!isTokenInvalidError(err)) setError(errorMessage(err, '订单加载失败，请稍后重试'))
+    },
+    () => setLoading(false),
+  ), [orderId])
 
-  function reload(): void {
-    getOrder(orderId)
-      .then((data) => {
-        setOrder(data)
-      })
-      .catch(() => {
-        // 重载失败保留原数据与提示，不打断当前视图
-      })
-  }
+  useEffect(() => {
+    void loader.reload()
+    return () => loader.invalidate()
+  }, [loader])
+
+  function reload(): void { void loader.reload() }
 
   /** 通用动作执行：成功回执 + 重载详情；错误 role="alert" 消费（9003/4001 文案区分） */
   function runAction(kind: 'cancel' | 'complete'): void {
@@ -118,9 +126,12 @@ function OrderDetail({ orderId }: { orderId: number }) {
     setActionError(null)
     setActionNotice(null)
     setActionBusy(kind)
+    loader.invalidate()
+    const current = loader.ticket()
     const request = kind === 'cancel' ? cancelOrder(orderId) : completeOrder(orderId)
     request
       .then((next) => {
+        if (!current()) return
         setOrder(next)
         setActionNotice(
           kind === 'cancel'
@@ -129,7 +140,8 @@ function OrderDetail({ orderId }: { orderId: number }) {
         )
       })
       .catch((err: unknown) => {
-        if (err instanceof ApiError && err.status === 409 && err.code === 9003) reload()
+        if (!current()) return
+        if (err instanceof ApiError && err.status === 409 && err.code === 9003) { setActionBusy(null); reload() }
         if (!isTokenInvalidError(err)) {
           setActionError(err instanceof ApiError ? errorText({ operation: kind === 'cancel' ? 'cancelOrder' : 'completeOrder',
             status: err.status, code: err.code, message: err.message, role: useAuthStore.getState().user?.role })
@@ -137,7 +149,7 @@ function OrderDetail({ orderId }: { orderId: number }) {
         }
       })
       .finally(() => {
-        setActionBusy(null)
+        if (current()) setActionBusy(null)
       })
   }
 

@@ -33,6 +33,7 @@ export function OrderCheckoutPage() {
   const privacyAllowed = usePrivacyReadAllowed()
   const identityVersion = useAuthStore((state) => state.identityVersion)
   const location = useLocation()
+  const [searchParams] = useSearchParams()
 
   // 页面入口守卫（与路由层 RequireStudent 双层拦截）
   if (phase === 'guest') {
@@ -46,7 +47,7 @@ export function OrderCheckoutPage() {
   }
 
   if (!privacyAllowed) return <Result status="warning" title="浏览器缓存控制器未验证" subTitle="请停止读取并关闭此页面；若曾提交订单，请用原账号认证后查看我买到的订单，勿重复提交。" />
-  return <OrderCheckout key={identityVersion} />
+  return <OrderCheckout key={`${identityVersion}:${searchParams.get('productId') ?? ''}`} />
 }
 
 function OrderCheckout() {
@@ -59,9 +60,11 @@ function OrderCheckout() {
   const validId = Number.isInteger(productId) && productId > 0
 
   // fetcher 按 productId memoize（useQueryList 以引用为依赖；非法 id 时 enabled=false 不发请求）
-  const fetchProduct = useCallback(() => {
-    if (navigator.serviceWorker?.controller) return Promise.reject(new Error('浏览器缓存控制器未验证，已停止读取'))
-    return getProduct(productId, { fresh: true })
+  const fetchProduct = useCallback(async () => {
+    if (navigator.serviceWorker?.controller) throw new Error('浏览器缓存控制器未验证，已停止读取')
+    const result = await getProduct(productId, { fresh: true })
+    if (result.id !== productId || !Number.isFinite(result.price) || navigator.serviceWorker?.controller) throw new Error('商品信息无效，请重试')
+    return result
   }, [productId])
   const { data: product, loading, error, retry } = useQueryList(fetchProduct, validId)
 

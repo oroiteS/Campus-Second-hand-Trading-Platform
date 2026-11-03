@@ -15,6 +15,52 @@ function deferred() {
   const promise = new Promise((ok, fail) => { resolve = ok; reject = fail })
   return { promise, resolve, reject }
 }
+// 模拟布局在请求开始时捕获 revision；旧 GET 返回后按同一门禁丢弃并重拉。
+async function applySnapshot(request, retry) {
+  const revision = store.getState().revision
+  const counts = await request.promise
+  if (!store.getState().applySnapshot(revision, counts)) retry()
+}
+store.getState().reset()
+store.getState().authorize(91)
+let retryCount = 0
+let oldGet = deferred()
+let pendingSnapshot = applySnapshot(oldGet, () => { retryCount += 1 })
+store.getState().addOne(91)
+oldGet.resolve({})
+await pendingSnapshot
+assert.equal(store.getState().counts[91], 1)
+assert.equal(retryCount, 1)
+oldGet = deferred()
+pendingSnapshot = applySnapshot(oldGet, () => { retryCount += 1 })
+store.getState().clearOne(91)
+oldGet.resolve({ 91: 1 })
+await pendingSnapshot
+assert.equal(store.getState().counts[91], undefined)
+assert.equal(retryCount, 2)
+// 清零时本地为空，旧服务端快照仍可能包含未读。
+oldGet = deferred()
+pendingSnapshot = applySnapshot(oldGet, () => { retryCount += 1 })
+store.getState().clearOne(91)
+oldGet.resolve({ 91: 2 })
+await pendingSnapshot
+assert.equal(store.getState().counts[91], undefined)
+assert.equal(retryCount, 3)
+const stableRevision = store.getState().revision
+store.getState().authorize(91)
+store.getState().addOne(999) // 未授权事件不能改变状态或打断全量请求
+assert.equal(store.getState().revision, stableRevision)
+assert.equal(store.getState().applySnapshot(stableRevision, { 91: 3 }), true)
+assert.equal(store.getState().revision, stableRevision)
+assert.equal(store.getState().counts[91], 3)
+const beforeDeny = store.getState().revision
+store.getState().deny(91)
+assert.equal(store.getState().applySnapshot(beforeDeny, { 91: 3 }), false)
+const beforeReset = store.getState().revision
+store.getState().reset()
+assert.equal(store.getState().applySnapshot(beforeReset, { 91: 3 }), false)
+assert.deepEqual(store.getState().counts, {})
+
 let current = true
 let callbacks = 0
 let reads = 0
