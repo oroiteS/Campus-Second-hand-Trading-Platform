@@ -2,12 +2,14 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import net from 'node:net'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { AxiosError } from 'axios'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, createMemoryRouter, RouterProvider } from 'react-router-dom'
+import { JSDOM } from 'jsdom'
 import { build } from 'vite'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -28,12 +30,17 @@ try {
     `export { createOrderDetailLoader } from ${JSON.stringify(join(root, 'src/pages/order/OrderDetailPage.tsx'))}`,
     `export { createReviewRequestScope, reviewLoadReducer, needsReviewValidationNotice } from ${JSON.stringify(join(root, 'src/pages/order/OrderReviewPage.tsx'))}`,
     `export { OrderPayPage } from ${JSON.stringify(join(root, 'src/pages/order/OrderPayPage.tsx'))}`,
+    `export { OrderCheckoutPage } from ${JSON.stringify(join(root, 'src/pages/order/OrderCheckoutPage.tsx'))}`,
+    `export { OrderDetailPage } from ${JSON.stringify(join(root, 'src/pages/order/OrderDetailPage.tsx'))}`,
+    `export { OrderReviewPage } from ${JSON.stringify(join(root, 'src/pages/order/OrderReviewPage.tsx'))}`,
     `export { payIntent } from ${JSON.stringify(join(root, 'src/api/orders.ts'))}`,
     `export { useAuthStore, setOrderCheckRequired, isOrderCheckRequired } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
   ].join('\n'))
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
   await symlink(join(root, 'node_modules'), join(temp, 'node_modules'))
+  const originalNodeEnv = process.env.NODE_ENV
   await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+    resolve: { preserveSymlinks: true },
     // 仅测试构建暴露内部函数，生产模块不增加导出或禁用 Fast Refresh 规则。
     plugins: [{ name: 'order-test-exports', enforce: 'pre', transform(code, id) {
       if (id === join(root, 'src/pages/order/OrderReviewPage.tsx')) return `${code}\nexport { createReviewRequestScope, reviewLoadReducer, needsReviewValidationNotice }\n`
@@ -43,6 +50,8 @@ try {
     define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('false') },
     build: { ssr: entry, outDir: temp, emptyOutDir: false },
   })
+  if (originalNodeEnv === undefined) delete process.env.NODE_ENV
+  else process.env.NODE_ENV = originalNodeEnv
   const user = { id: 1002, username: 'student02', student_no: '2024010102', email: 'x@example.edu.cn', nickname: '小明', display_name: '小明', phone: null, avatar: null, school: { id: 1, name: '示例大学', multi_campus: true }, campus: null, role: 'student', auth_status: 'approved', status: 'active', credit_score: null, created_at: '2026-09-01T09:30:00+08:00' }
   const saved = JSON.stringify({ state: { token: 'same-token', user, identityVersion: 1 }, version: 0 })
   const flags = new Map()
@@ -51,7 +60,7 @@ try {
   globalThis.window = { localStorage: { getItem: (key) => key === 'campus-auth' ? saved : null, setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (key) => flags.get(key) ?? null, setItem: (key, value) => flags.set(key, value), removeItem: (key) => flags.delete(key) },
     dispatchEvent() {}, location: { pathname: '/orders/checkout', search: '', assign() { redirects += 1 } }, alert() { alerts += 1 } }
-  const { http, ApiError, extractFieldErrors, needsCheckoutValidationNotice, needsReviewValidationNotice, payIntent, useAuthStore, setOrderCheckRequired, isOrderCheckRequired, createOrderDetailLoader, createReviewRequestScope, reviewLoadReducer, OrderPayPage } = await import(pathToFileURL(join(temp, 'entry.js')).href)
+  const { http, ApiError, extractFieldErrors, needsCheckoutValidationNotice, needsReviewValidationNotice, payIntent, useAuthStore, setOrderCheckRequired, isOrderCheckRequired, createOrderDetailLoader, createReviewRequestScope, reviewLoadReducer, OrderPayPage, OrderCheckoutPage, OrderDetailPage, OrderReviewPage } = await import(pathToFileURL(join(temp, 'entry.js')).href)
   // 真实客户端包装/提取与页面内判定函数；不模拟组件提交或 React 挂载。
   for (const [noticeNeeded, known, unknown] of [
     [needsCheckoutValidationNotice, 'deal_place', 'product_id'],
@@ -212,8 +221,146 @@ try {
   finish(requests.shift()); await remounted
   const after = payIntent(1, 'wechat'); assert.notEqual(after, remounted)
   await turn(); finish(requests.shift()); await after
+  // 以下是真实 React 页面 + hooks/store/HTTP 拦截器。仅 Axios adapter 为可控传输边界；绝不发网。
+  const { createRoot } = await import('react-dom/client')
+  const { act } = React
+  const savedGlobals = new Map()
+  const globals = ['window', 'document', 'navigator', 'Event', 'HTMLElement', 'Element', 'Node', 'SVGElement', 'getComputedStyle', 'MutationObserver', 'ShadowRoot', 'ResizeObserver', 'fetch', 'IS_REACT_ACT_ENVIRONMENT']
+  for (const name of globals) savedGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name))
+  const install = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, writable: true, value })
+  const product = (id, price) => ({ id, price, title: `商品${id}`, status: 'on_sale', condition: 'good', seller: { id: 9, display_name: '卖家' }, cover: null, campus: null })
+  const click = async (element) => { assert.ok(element, '必须找到操作元素'); await act(async () => { element.click(); await turn() }) }
+  const button = (text) => [...document.querySelectorAll('button')].find((el) => el.textContent.replace(/\s/g, '').includes(text))
+  const cases = async (url, exercise) => {
+    const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost' + url })
+    const w = dom.window
+    for (const name of ['window', 'document', 'navigator', 'Event', 'HTMLElement', 'Element', 'Node', 'SVGElement', 'MutationObserver', 'ShadowRoot']) install(name, name === 'window' ? w : w[name])
+    install('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} }) // jsdom 无布局
+    install('fetch', () => { throw new Error('测试禁止网络 fetch') })
+    w.fetch = globalThis.fetch
+    w.XMLHttpRequest = class { constructor() { throw new Error('测试禁止网络 XHR') } }
+    const connect = net.Socket.prototype.connect
+    net.Socket.prototype.connect = function () { throw new Error('测试禁止网络 socket') }
+    install('getComputedStyle', w.getComputedStyle.bind(w))
+    install('IS_REACT_ACT_ENVIRONMENT', true)
+    w.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} })
+    w.alert = () => { throw new Error('unexpected identity alert') }
+    const pendingRequests = []
+    http.defaults.adapter = (config) => new Promise((resolveRequest, rejectRequest) => pendingRequests.push({ config, resolveRequest, rejectRequest }))
+    const take = (method, path) => {
+      const index = pendingRequests.findIndex((r) => r.config.method === method && r.config.url === path)
+      assert.notEqual(index, -1, `缺请求 ${method} ${path}: ${pendingRequests.map((r) => r.config.url)}`)
+      return pendingRequests.splice(index, 1)[0]
+    }
+    const ok = async (req, data) => { await act(async () => { req.resolveRequest({ status: 200, statusText: 'OK', headers: {}, config: req.config, data: { code: 0, message: 'ok', data } }); await turn() }) }
+    const fail = async (req, status, code, message, data = null) => { await act(async () => { const response = status == null ? undefined : { status, statusText: 'Error', headers: {}, config: req.config, data: code == null ? 'bad gateway' : { code, message, data } }; req.rejectRequest(new AxiosError('fake transport', 'ERR_BAD_RESPONSE', req.config, {}, response)); await turn() }) }
+    useAuthStore.getState().setAuth('case-token', user)
+    const router = createMemoryRouter([
+      { path: '/orders/checkout', element: React.createElement(OrderCheckoutPage) },
+      { path: '/orders/:id', element: React.createElement(OrderDetailPage) },
+      { path: '/orders/:id/review', element: React.createElement(OrderReviewPage) },
+      { path: '*', element: React.createElement('p', null, '其他页面') },
+    ], { initialEntries: [url] })
+    const reactRoot = createRoot(w.document.getElementById('root'))
+    try {
+      await act(async () => { reactRoot.render(React.createElement(RouterProvider, { router })); await turn() })
+      await exercise({ take, ok, fail, router, requests: pendingRequests })
+    } finally {
+      await act(async () => { reactRoot.unmount(); await turn() })
+      router.dispose(); dom.window.close(); net.Socket.prototype.connect = connect
+      for (const [name, descriptor] of savedGlobals) descriptor ? Object.defineProperty(globalThis, name, descriptor) : delete globalThis[name]
+    }
+  }
+  const checkFresh = (request, id) => { assert.equal(request.config.url, `/products/${id}`); assert.equal(request.config.params.fresh, 'true'); assert.match(request.config.headers['Cache-Control'], /no-store/) }
+  await cases('/orders/checkout?productId=1', async ({ take, ok, router, requests }) => {
+    const a = take('get', '/products/1'); checkFresh(a, 1)
+    await act(async () => { await router.navigate('/orders/checkout?productId=2'); await turn() })
+    const b = take('get', '/products/2'); checkFresh(b, 2)
+    assert.equal(button('提交订单'), undefined)
+    await ok(b, product(2, 22)); assert.match(document.body.textContent, /商品2/)
+    await ok(a, product(1, 11)); assert.doesNotMatch(document.body.textContent, /商品1/)
+    assert.equal(button('提交订单').disabled, false)
+    await click(button('提交订单'))
+    const post = take('post', '/orders'); assert.deepEqual(JSON.parse(post.config.data), { product_id: 2, expected_price: 22 })
+    assert.equal(requests.length, 0)
+    await ok(post, null) // 畸形成功在页面显示 unknown，不视为提交成功
+    assert.match(document.body.textContent, /下单结果未确定/)
+  })
+  await cases('/orders/checkout?productId=1', async ({ take, ok, fail, requests }) => {
+    await ok(take('get', '/products/1'), product(1, 10))
+    assert.equal(button('提交订单').disabled, false)
+    await click(button('提交订单')); const post = take('post', '/orders')
+    assert.equal(JSON.parse(post.config.data).expected_price, 10)
+    await fail(post, 409, 9003, '商品价格已变化，请刷新后重新确认')
+    assert.match(document.querySelector('[role="alert"]').textContent, /商品价格已变化/)
+    assert.equal(button('提交订单').disabled, true); assert.equal(requests.length, 0)
+    await click(button('刷新价格')); const failedRefresh = take('get', '/products/1'); checkFresh(failedRefresh, 1)
+    await fail(failedRefresh, 500, 9005, '刷新失败')
+    assert.match(document.body.textContent, /刷新失败/); assert.equal(button('提交订单').disabled, true); assert.equal(requests.length, 0)
+    await click(button('刷新价格')); const refresh = take('get', '/products/1'); checkFresh(refresh, 1)
+    assert.equal(button('提交订单').disabled, true)
+    await ok(refresh, product(1, 12)); assert.match(document.body.textContent, /12\.00/); assert.equal(requests.length, 0)
+    assert.equal(button('提交订单').disabled, false); await click(button('提交订单'))
+    const again = take('post', '/orders'); assert.equal(JSON.parse(again.config.data).expected_price, 12)
+    await fail(again, 422, 9001, '参数校验失败', null)
+    assert.match(document.body.textContent, /提交信息有误/)
+  })
+  for (const [status, code] of [[503, 9004], [500, 9005], [502, 1003], [502, 1004], [502, 2006], [502, null], [null, null]]) {
+    await cases('/orders/checkout?productId=1', async ({ take, ok, fail, requests }) => {
+      await ok(take('get', '/products/1'), product(1, 10)); assert.equal(button('提交订单').disabled, false)
+      await click(button('提交订单')); await fail(take('post', '/orders'), status, code, 'fake')
+      assert.match(document.body.textContent, /下单结果未确定/); assert.equal(button('提交订单').disabled, true)
+      await click(button('提交订单')); assert.equal(requests.length, 0); assert.equal(useAuthStore.getState().user.id, user.id)
+    })
+  }
+  for (const fields of [undefined, {}, { product_id: '错误' }, { deal_place: '地点错误', product_id: '错误' }]) {
+    await cases('/orders/checkout?productId=1', async ({ take, ok, fail }) => {
+      await ok(take('get', '/products/1'), product(1, 10)); await click(button('提交订单'))
+      await fail(take('post', '/orders'), 422, 9001, '参数校验失败', fields === undefined ? null : { fields })
+      assert.match(document.body.textContent, /提交信息有误/)
+      if (fields?.deal_place) assert.match(document.body.textContent, /地点错误/)
+      assert.equal(button('提交订单').disabled, false)
+    })
+  }
+  await cases('/orders/checkout?productId=1', async ({ take, ok, fail }) => {
+    await ok(take('get', '/products/1'), product(1, 10)); await click(button('提交订单'))
+    const oldPost = take('post', '/orders')
+    await act(async () => { useAuthStore.getState().setAuth('new-token', { ...user, id: 1009 }); await turn() })
+    const newRead = take('get', '/products/1')
+    await fail(oldPost, 401, 1003, '登录已注销，请重新登录')
+    assert.equal(useAuthStore.getState().user.id, 1009); assert.equal(useAuthStore.getState().token, 'new-token')
+    await ok(newRead, product(1, 12))
+    assert.match(document.body.textContent, /下单结果未确定/); assert.equal(button('提交订单').disabled, true)
+  })
+  const order = { id: 1, order_no: 'ORDER-001', viewer_role: 'buyer', status: 'completed', amount: 10,
+    created_at: '2026-09-01T09:30:00+08:00', pay_deadline: null, deal_place: null, buyer_remark: null,
+    product: { snapshot_state: 'unavailable', title: null, condition: null, cover: null }, payment: null, review: null, timeline: [] }
+  for (const page of ['detail', 'review']) {
+    const url = page === 'detail' ? '/orders/1' : '/orders/1/review'
+    await cases(url, async ({ take, ok, fail }) => {
+      await fail(take('get', '/orders/1'), 500, 9005, '读取失败')
+      assert.match(document.querySelector('[role="alert"]').textContent, /读取失败/)
+      await click(button('重试')); await ok(take('get', '/orders/1'), order)
+      assert.match(document.body.textContent, /ORDER-001/); assert.doesNotMatch(document.body.textContent, /读取失败/)
+      assert.match(document.body.textContent, /订单操作需双方满足/)
+    })
+  }
+  for (const fields of [undefined, {}, { body: '错误' }, { content: '评价错误', body: '错误' }]) {
+    await cases('/orders/1/review', async ({ take, ok, fail }) => {
+      await ok(take('get', '/orders/1'), order)
+      const star = document.querySelector('[role="radio"]'); assert.ok(star, '必须展示真实评分控件')
+      await click(star); await click(button('提交评价'))
+      const post = take('post', '/orders/1/review')
+      assert.ok(JSON.parse(post.config.data).rating >= 1)
+      await fail(post, 422, 9001, '参数校验失败', fields === undefined ? null : { fields })
+      assert.match(document.body.textContent, /提交信息有误/)
+      if (fields?.content) assert.match(document.body.textContent, /评价错误/)
+      assert.equal(button('提交评价').disabled, false)
+    })
+  }
+  console.log('真实 React/jsdom：确认页路由乱序、手动重确认、unknown、切号与 9001；详情/评价读取错误重试及评价 9001。adapter 为假传输。')
   console.log('订单 502 伪身份码、旧身份响应、中性标记及支付 in-flight 生命周期测试通过。')
-  console.log('不声称服务端幂等、跨标签去重，也未覆盖真实 React 挂载或浏览器。')
+  console.log('不声称服务端幂等、跨标签去重、真实浏览器或后端验收。')
 } finally {
   if (resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-checkout-test-')) await rm(resolvedTemp, { recursive: true })
 }
