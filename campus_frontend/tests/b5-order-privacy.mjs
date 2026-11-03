@@ -19,7 +19,7 @@ try {
     `export { mockCreateOrder, mockGetOrder, mockListOrders, mockPayIntent, mockPayStatus, mockCancelOrder, mockCompleteOrder, mockReviewOrder, allMockOrders, mockReadOrderCover, removeMockOrderCoverForTest } from ${JSON.stringify(join(root, 'src/api/mock/orders.ts'))}`,
     `export { allMockProducts, mockCreateProduct, mockUpdateProduct } from ${JSON.stringify(join(root, 'src/api/mock/products.ts'))}`,
     `export { mockUploadImage, mockPreviewUpload, setMockUploadStateForTest, findMockUpload } from ${JSON.stringify(join(root, 'src/api/mock/uploads.ts'))}`,
-    `export { setMockAuthStatus, setMockAccountStatus, lookupProfileForPublic } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
+    `export { setMockAuthStatus, setMockAccountStatus, lookupProfileForPublic, reviewsByUser, MOCK_ACCOUNTS, MOCK_SELLERS } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
     `export { useAuthStore } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
   ].join('\n'))
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
@@ -49,6 +49,55 @@ try {
   }
   assert.equal(JSON.stringify(api.allMockOrders()), original)
   for (const peerId of [3001, 3002, 3003]) api.setMockAuthStatus(peerId, 'approved')
+
+  // 仅单进程 mock：不是真实 HTTP 或数据库；快照覆盖可观察的订单、商品、评价及信誉底值。
+  const reviewSnapshot = () => JSON.stringify({ orders: api.allMockOrders(), products: api.allMockProducts(),
+    reviews: [...api.reviewsByUser], accounts: api.MOCK_ACCOUNTS, sellers: api.MOCK_SELLERS })
+  const envelope = (e) => ({ status: e.status, code: e.code, message: e.message, data: e.data })
+  const checkBodyError = (e) => {
+    assert.deepEqual({ status: e.status, code: e.code, message: e.message },
+      { status: 422, code: 9001, message: '参数校验失败' })
+    assert.ok(e.data && typeof e.data === 'object' && !Array.isArray(e.data))
+    assert.deepEqual(Object.keys(e.data), ['fields'])
+    assert.ok(e.data.fields && typeof e.data.fields === 'object' && !Array.isArray(e.data.fields))
+    assert.deepEqual(Object.keys(e.data.fields), ['body'])
+    assert.equal(typeof e.data.fields.body, 'string')
+    assert.ok(e.data.fields.body.length > 0) // 未冻结逐字文案
+    return true
+  }
+  for (const body of [undefined, null, [], [5], 0, 5, 'x', true]) {
+    const before = reviewSnapshot()
+    await assert.rejects(api.mockReviewOrder(1003, body), checkBodyError)
+    assert.equal(reviewSnapshot(), before)
+  }
+  const beforeReviewErrors = reviewSnapshot()
+  api.useAuthStore.getState().clearAuth()
+  await assert.rejects(api.mockReviewOrder(1003, null), (e) => {
+    assert.deepEqual(envelope(e), { status: undefined, code: 1001, message: '令牌缺失或无效', data: null }); return true
+  })
+  api.useAuthStore.getState().setAuth('student-token', user)
+  const missingOrder = { status: 404, code: 9002, message: '订单不存在', data: null }
+  const orderConflict = { status: 409, code: 9003, message: '订单当前不可操作，请稍后刷新重试', data: null }
+  for (const [id, body, expected] of [
+    [999999999, null, missingOrder], [1008, null, missingOrder], [1001, null, orderConflict],
+    [1004, { rating: 5 }, orderConflict], [1005, { rating: 5 }, { status: 409, code: 4001, message: '评价期已过', data: null }],
+  ]) await assert.rejects(api.mockReviewOrder(id, body), (e) => { assert.deepEqual(envelope(e), expected); return true })
+  // 已评价和超窗检查仍在字段检查之后。
+  for (const id of [1004, 1005]) await assert.rejects(api.mockReviewOrder(id, null), checkBodyError)
+  await assert.rejects(api.mockReviewOrder(1003, {}), (e) => {
+    assert.deepEqual(envelope(e), { status: 422, code: 9001, message: '参数校验失败', data: { fields: { rating: '评分须为 1–5 的整数' } } }); return true
+  })
+  assert.equal(reviewSnapshot(), beforeReviewErrors)
+  api.setMockAuthStatus(3003, 'unverified')
+  const beforeIneligible = reviewSnapshot()
+  await assert.rejects(api.mockReviewOrder(1003, null), (e) => { assert.deepEqual(envelope(e), orderConflict); return true })
+  assert.equal(reviewSnapshot(), beforeIneligible)
+  api.setMockAuthStatus(3003, 'approved')
+  // 合法对象可以正常评价；放在隔离种子订单，不改变 content:null 既有语义。
+  const reviewed = await api.mockReviewOrder(1003, { rating: 5, content: '测试评价' })
+  assert.equal(reviewed.rating, 5)
+  assert.equal(reviewed.content, '测试评价')
+  assert.equal(api.allMockOrders().find((order) => order.id === 1003).review.content, '测试评价')
 
   const product = api.allMockProducts().find((item) => item.status === 'on_sale' && item.sellerId !== user.id && item.schoolId === user.school.id && item.images.length)
   assert.ok(product)
