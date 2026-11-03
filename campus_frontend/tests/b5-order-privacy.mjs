@@ -73,7 +73,7 @@ try {
   const beforeReviewErrors = reviewSnapshot()
   api.useAuthStore.getState().clearAuth()
   await assert.rejects(api.mockReviewOrder(1003, null), (e) => {
-    assert.deepEqual(envelope(e), { status: undefined, code: 1001, message: '令牌缺失或无效', data: null }); return true
+    assert.deepEqual(envelope(e), { status: 401, code: 1001, message: '令牌缺失或无效', data: null }); return true
   })
   api.useAuthStore.getState().setAuth('student-token', user)
   const missingOrder = { status: 404, code: 9002, message: '订单不存在', data: null }
