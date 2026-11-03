@@ -26,9 +26,9 @@ export const AdminDashboardPage = lazy(() =>
 export const CertificationQueuePage = lazy(() => import('../pages/admin/CertificationQueuePage').then((m) => ({ default: m.CertificationQueuePage })))
 export const UserManagePage = lazy(() => import('../pages/admin/UserManagePage').then((m) => ({ default: m.UserManagePage })))
 export const ProductDisposePage = lazy(() => import('../pages/admin/ProductDisposePage').then((m) => ({ default: m.ProductDisposePage })))
-export const SchoolManagePage = lazy(() => import('../pages/admin/SchoolManagePage').then((m) => ({ default: m.SchoolManagePage })))
-export const CategoryManagePage = lazy(() => import('../pages/admin/CategoryManagePage').then((m) => ({ default: m.CategoryManagePage })))
-export const StatsPage = lazy(() => import('../pages/admin/StatsPage').then((m) => ({ default: m.StatsPage })))
+export const SchoolManagePage = lazy(() => import('../pages/admin/SchoolManagePage'))
+export const CategoryManagePage = lazy(() => import('../pages/admin/CategoryManagePage'))
+export const StatsPage = lazy(() => import('../pages/admin/StatsPage'))
 export const AdminLogPage = lazy(() => import('../pages/admin/AdminLogPage').then((m) => ({ default: m.AdminLogPage })))
 export const ProductListPage = lazy(() =>
   import('../pages/product/ProductListPage').then((m) => ({ default: m.ProductListPage })),
