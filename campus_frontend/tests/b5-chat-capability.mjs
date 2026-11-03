@@ -1,11 +1,15 @@
 // 本测试覆盖共享可读资格与隔离 mock SID，不替代 React 页面或真实 Socket.IO 验收。
 // 本地 Node 支持 TypeScript 类型剥离时：node tests/b5-chat-capability.mjs
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build } from 'vite'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { MemoryRouter } from 'react-router-dom'
 import { recheckUnknownConversation, useChatUnreadStore as store } from '../src/stores/chatUnreadStore.ts'
 
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
@@ -23,6 +27,12 @@ async function applySnapshot(request, retry) {
 }
 store.getState().reset()
 store.getState().authorize(91)
+const readableBeforeIncrement = store.getState().readableRevision
+assert.equal(typeof readableBeforeIncrement, 'number')
+store.getState().addOne(91)
+assert.equal(store.getState().readableRevision, readableBeforeIncrement)
+store.getState().clearOne(91)
+assert.equal(store.getState().readableRevision, readableBeforeIncrement)
 let retryCount = 0
 let oldGet = deferred()
 let pendingSnapshot = applySnapshot(oldGet, () => { retryCount += 1 })
@@ -67,6 +77,65 @@ let reads = 0
 function check(id, result) {
   recheckUnknownConversation(id, () => { reads += 1; return result.promise }, () => current, () => { callbacks += 1 })
 }
+
+// 未知会话 A 重查在途，B 的计数变化不能丢弃 A 的合法结果；成功回调触发权威未读重拉。
+for (const operation of ['addOne', 'clearOne']) {
+  store.getState().reset()
+  store.getState().authorize(2)
+  const history = deferred()
+  let reloads = 0
+  let attempts = 0
+  recheckUnknownConversation(1, () => { attempts += 1; return history.promise }, () => true, () => { reloads += 1 })
+  await nextTurn()
+  store.getState()[operation](2)
+  history.resolve('readable')
+  await nextTurn()
+  assert.equal(store.getState().readable[1], true)
+  assert.equal(reloads, 1)
+  assert.equal(attempts, 1)
+  const revision = store.getState().revision
+  assert.equal(store.getState().applySnapshot(revision, { 1: 3 }), true)
+  assert.equal(store.getState().counts[1], 3)
+}
+
+// A/B 不同会话的授权与拒绝必须隔离；同时在途的合法结果各自落地。
+for (const outcome of ['readable', 'not-found']) {
+  store.getState().reset()
+  const a = deferred(), b = deferred()
+  const refreshed = []
+  let attempts = 0
+  recheckUnknownConversation(101, () => { attempts += 1; return a.promise }, () => true, () => refreshed.push(101))
+  recheckUnknownConversation(102, () => { attempts += 1; return b.promise }, () => true, () => refreshed.push(102))
+  await nextTurn()
+  b.resolve(outcome)
+  await nextTurn()
+  a.resolve('readable')
+  await nextTurn()
+  assert.equal(store.getState().readable[101], true)
+  assert.equal(store.getState().readable[102], outcome === 'readable')
+  assert.deepEqual(refreshed, outcome === 'readable' ? [102, 101] : [101])
+  assert.equal(attempts, 2)
+}
+
+// 断线清除 A 旧票据；旧响应不能覆盖新票据或删除其去重登记。
+store.getState().reset()
+const beforeDisconnect = deferred(), afterReconnect = deferred()
+let reconnectReads = 0, reconnectRefreshes = 0
+recheckUnknownConversation(103, () => beforeDisconnect.promise, () => true, () => { throw new Error('旧连接不得授权') })
+await nextTurn()
+store.getState().suspend()
+recheckUnknownConversation(103, () => { reconnectReads += 1; return afterReconnect.promise }, () => true, () => { reconnectRefreshes += 1 })
+await nextTurn()
+beforeDisconnect.resolve('readable')
+await nextTurn()
+recheckUnknownConversation(103, () => { reconnectReads += 1; return Promise.resolve('readable') }, () => true, () => {})
+await nextTurn()
+assert.equal(reconnectReads, 1)
+assert.equal(store.getState().readable[103], undefined)
+afterReconnect.resolve('readable')
+await nextTurn()
+assert.equal(store.getState().readable[103], true)
+assert.equal(reconnectRefreshes, 1)
 
 // 未知事件只触发一次重查；404 确证后在途旧 200 和迟到事件均不复活。
 store.getState().reset()
@@ -142,6 +211,79 @@ const resolvedRoot = await realpath(tmpdir())
 assert.ok(resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-chat-test-'))
 const contexts = []
 try {
+  // SSR 运行真实列表组件；测试适配器注入分页数据和既有 presence 状态并捕获子元素 key。
+  // 不执行 effect，不证明已挂载客户端中的事件、翻页或 presence 交互。
+  const listDir = join(temp, 'list-consumer')
+  await mkdir(listDir)
+  const listEntry = join(listDir, 'entry.ts')
+  await writeFile(listEntry, [
+    `export { ConversationListPage } from ${JSON.stringify(join(root, 'src/pages/chat/ConversationListPage.tsx'))}`,
+    `export { useChatUnreadStore } from ${JSON.stringify(join(root, 'src/stores/chatUnreadStore.ts'))}`,
+  ].join('\n'))
+  await writeFile(join(listDir, 'package.json'), '{"type":"module"}\n')
+  await symlink(join(root, 'node_modules'), join(listDir, 'node_modules'))
+  await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+    plugins: [{ name: 'list-consumer-store-adapters', enforce: 'pre',
+      resolveId(id) { if (id === 'virtual:list-auth' || id === 'virtual:list-unread' || id === 'virtual:list-query') return '\0' + id },
+      load(id) {
+        if (id === '\0virtual:list-auth') return `export const useAuthPhase = () => 'student'; export const useAuthStore = selector => selector({identityVersion: globalThis.__listTestIdentity, user: { id: 5 }});`
+        if (id === '\0virtual:list-query') return `export const useQueryList = () => ({data: globalThis.__listTestData, loading: false, fetching: false, error: null, retry() {}});`
+        if (id === '\0virtual:list-unread') return `import { useChatUnreadStore as real } from ${JSON.stringify(join(root, 'src/stores/chatUnreadStore.ts'))}; export const useChatUnreadStore = Object.assign(selector => selector(real.getState()), {getState: real.getState});`
+      },
+      transform(code, id) {
+        if (id !== join(root, 'src/pages/chat/ConversationListPage.tsx')) return
+        const source = process.env.B5_LIST_BASELINE ? readFileSync(process.env.B5_LIST_BASELINE, 'utf8') : code
+        return source.replace("'../../stores/authStore'", "'virtual:list-auth'")
+          .replace("'../../stores/chatUnreadStore'", "'virtual:list-unread'")
+          .replace("'../../hooks/useQueryList'", "'virtual:list-query'")
+          .replace('const [page, setPage] = useState(1)', 'const [page, setPage] = useState(globalThis.__listTestPage)')
+          .replace('revision: number }>>({})', 'revision: number }>>(globalThis.__listTestPresence)')
+      },
+    }],
+    build: { ssr: listEntry, outDir: listDir, emptyOutDir: false },
+  })
+  const list = await import(pathToFileURL(join(listDir, 'entry.js')).href)
+  globalThis.__listTestIdentity = 1
+  let renderedElement
+  function CaptureList() { renderedElement = list.ConversationListPage(); return null }
+  function listKey() {
+    renderToStaticMarkup(React.createElement(MemoryRouter, null, React.createElement(CaptureList)))
+    return renderedElement.key
+  }
+  const listStore = list.useChatUnreadStore
+  listStore.getState().reset()
+  listStore.getState().authorize(91)
+  globalThis.__listTestPage = 2
+  globalThis.__listTestData = { items: [{ id: 91, peer: { id: 7, display_name: '对端示例', nickname: '示例', avatar: null }, unread_count: 0, last_message: null, created_at: '2026-01-01T00:00:00Z' }], page: 2, pages: 2, total: 40, page_size: 20 }
+  globalThis.__listTestPresence = { 7: { online: true, observedAt: 1767225600000, revision: listStore.getState().readableRevision } }
+  function listHtml() { return renderToStaticMarkup(React.createElement(MemoryRouter, null, React.createElement(list.ConversationListPage))) }
+  function assertVisibleSecondPage() {
+    const html = listHtml()
+    assert.ok(html.includes('第 2 / 2 页'))
+    assert.ok(html.includes('对端示例'))
+    assert.ok(html.includes('最近收到在线信号'))
+  }
+  const initialKey = listKey()
+  assertVisibleSecondPage()
+  listStore.getState().addOne(91)
+  assert.equal(listKey(), initialKey)
+  assertVisibleSecondPage()
+  listStore.getState().clearOne(91)
+  assert.equal(listKey(), initialKey)
+  assertVisibleSecondPage()
+  listStore.getState().deny(91)
+  const denyKey = listKey()
+  assert.notEqual(denyKey, initialKey)
+  const deniedHtml = listHtml()
+  assert.ok(!deniedHtml.includes('对端示例'))
+  assert.ok(!deniedHtml.includes('最近收到在线信号'))
+  globalThis.__listTestIdentity = 2
+  assert.notEqual(listKey(), denyKey)
+  delete globalThis.__listTestIdentity
+  delete globalThis.__listTestPage
+  delete globalThis.__listTestData
+  delete globalThis.__listTestPresence
+
   const entryText = [
     `import ${JSON.stringify(join(root, 'src/api/mock/auth.ts'))}`,
     `export { connectSocket, disconnectSocket, onSocketEvent, emitSocketEvent, WS_EVENTS } from ${JSON.stringify(join(root, 'src/api/socket.ts'))}`,
