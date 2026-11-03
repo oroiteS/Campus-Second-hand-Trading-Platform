@@ -16,7 +16,7 @@ try {
   const entry = join(temp, 'entry.ts')
   await writeFile(entry, [
     `import ${JSON.stringify(join(root, 'src/api/mock/auth.ts'))}`,
-    `export { mockCreateOrder, mockGetOrder, mockListOrders, mockPayIntent, mockPayStatus, mockCancelOrder, mockCompleteOrder, mockReviewOrder, allMockOrders } from ${JSON.stringify(join(root, 'src/api/mock/orders.ts'))}`,
+    `export { mockCreateOrder, mockGetOrder, mockListOrders, mockPayIntent, mockPayStatus, mockCancelOrder, mockCompleteOrder, mockReviewOrder, allMockOrders, mockReadOrderCover, removeMockOrderCoverForTest } from ${JSON.stringify(join(root, 'src/api/mock/orders.ts'))}`,
     `export { allMockProducts, mockCreateProduct, mockUpdateProduct } from ${JSON.stringify(join(root, 'src/api/mock/products.ts'))}`,
     `export { mockUploadImage, mockPreviewUpload, setMockUploadStateForTest, findMockUpload } from ${JSON.stringify(join(root, 'src/api/mock/uploads.ts'))}`,
     `export { setMockAuthStatus, lookupProfileForPublic } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
@@ -59,11 +59,32 @@ try {
   assert.equal(created.product.snapshot_state, 'available')
   assert.ok(!('buyer' in created) && !('seller' in created))
   assert.ok(!('id' in created.product) && !('product_id' in created.product))
+  const path = created.product.cover.url
+  assert.match(path, /^\/api\/images\/order-covers\/[1-9][0-9]*$/)
+  assert.equal(path, `/api/images/order-covers/${created.id}`)
+  const bytes = await api.mockReadOrderCover(path)
+  assert.match(bytes, /^data:image\//)
+  const seed = await api.mockGetOrder(1001)
+  assert.equal(seed.product.cover.url, '/api/images/order-covers/1001')
+  const seedBytes = await api.mockReadOrderCover(seed.product.cover.url)
+  assert.match(seedBytes, /^data:image\//)
+  api.useAuthStore.getState().setAuth('seller-token', structuredClone(api.lookupProfileForPublic(3001)))
+  assert.equal(await api.mockReadOrderCover(seed.product.cover.url), seedBytes)
+  api.useAuthStore.getState().setAuth('student-token', user)
   const originalTitle = created.product.title
   product.title = '修改后的商品标题'
+  product.images = [{ id: 999, url: 'data:image/png;base64,BBBB' }]
+  product.status = 'deleted'
   const reloaded = await api.mockGetOrder(created.id)
   assert.equal(reloaded.product.title, originalTitle)
-  assert.equal((await api.mockGetOrder(1002)).product.snapshot_state, 'unavailable')
+  assert.equal(await api.mockReadOrderCover(path), bytes)
+  const old = await api.mockGetOrder(1002)
+  assert.equal(old.product.snapshot_state, 'unavailable')
+  assert.equal(old.product.cover, null)
+  await assert.rejects(api.mockReadOrderCover('/api/images/order-covers/1002'), (error) => error.code === 9002 && error.status === 404)
+  for (const invalid of ['/api/images/order-covers/0', `/api/images/order-covers/0${created.id}`, path + '?x=1', 'data:image/png;base64,AA==']) {
+    await assert.rejects(api.mockReadOrderCover(invalid), (error) => error.code === 9002 && error.status === 404)
+  }
   assert.equal((await api.mockListOrders({ role: 'bought' })).items.find((item) => item.id === created.id).viewer_role, 'buyer')
 
   // 普通图三态、业务关联、解绑再绑及同一上传跨资源复用。
@@ -101,6 +122,19 @@ try {
   assert.equal(api.allMockOrders().length, before)
   assert.equal(second.status, 'on_sale')
   await assert.rejects(api.mockGetOrder(created.id), (error) => error.code === 9002 && error.status === 404)
+  await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 9002 && error.status === 404)
+  api.useAuthStore.getState().setAuth('student-token', user)
+  const delayedCover = api.mockReadOrderCover(path)
+  api.useAuthStore.getState().setAuth('other-token', { ...user, id: 1009 })
+  api.useAuthStore.getState().setAuth('student-token', user)
+  await assert.rejects(delayedCover, (error) => error.code === -1)
+  api.setMockAuthStatus(user.id, 'unverified')
+  await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 1004 && error.status === 403)
+  api.setMockAuthStatus(user.id, 'approved')
+  api.useAuthStore.getState().setAuth('student-token', user)
+  api.removeMockOrderCoverForTest(created.id)
+  await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 9002 && error.status === 404)
+  assert.equal((await api.mockGetOrder(created.id)).product.cover.url, path)
   console.log('订单冲突/确认价/匿名快照、普通图三态/重绑/跨资源、切号与跨校防探测测试通过。')
   console.log('不覆盖真实后端并发/锁异常、浏览器未知结果或代理/Service Worker。')
 } finally {

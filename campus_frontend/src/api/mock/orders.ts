@@ -32,6 +32,7 @@ import {
   MOCK_SELLERS,
   creditScoreOf,
   requireMockCurrentUser,
+  requireVerifiedSession,
   lookupProfileForPublic,
   reviewsByUser,
   toUserSummary,
@@ -100,6 +101,34 @@ export interface MockOrder {
 }
 
 const ORDERS: MockOrder[] = []
+// 模拟的每单独立字节副本；绝不在订单 JSON 中交付 data URI。
+const ORDER_COVERS = new Map<number, string>()
+const coverPath = (id: number) => `/api/images/order-covers/${id}`
+function copyCover(id: number, source: string): boolean {
+  // 只接受本地 mock 图，绝不跟随商品 URL 发网络请求。
+  if (!/^data:image\/(?:png|jpeg|gif|webp|svg\+xml)[;,]/i.test(source)) return false
+  ORDER_COVERS.set(id, source)
+  return true
+}
+
+/** 仅模拟展示桥：已交付的 data URI 无法撤回，不代表真实源站鉴权。 */
+export function mockReadOrderCover(path: string): Promise<string> {
+  const checkIdentity = captureIdentity()
+  return delay(100).then(() => {
+    checkIdentity()
+    const user = requireVerifiedSession()
+    const match = /^\/api\/images\/order-covers\/([1-9][0-9]*)$/.exec(path)
+    const id = match ? Number(match[1]) : NaN
+    if (user.role !== 'student' || !Number.isSafeInteger(id)) throw new ApiError(9002, '图片不存在', null, 404)
+    const order = ORDERS.find((item) => item.id === id && (item.buyerId === user.id || item.sellerId === user.id))
+    const bytes = order && ORDER_COVERS.get(id)
+    if (!bytes) throw new ApiError(9002, '图片不存在', null, 404)
+    return bytes
+  })
+}
+
+/** 仅供缺图场景测试，模拟已保存文件丢失。 */
+export function removeMockOrderCoverForTest(id: number): void { ORDER_COVERS.delete(id) }
 export function allMockOrders(): readonly MockOrder[] { return ORDERS }
 
 /** 管理统计直接读取订单权威池。 */
@@ -180,7 +209,7 @@ function toOrderSummary(order: MockOrder): OrderSummary {
     order_no: order.orderNo,
     status: order.status,
     amount: order.amount,
-    product: order.snapshot,
+    product: structuredClone(order.snapshot),
     viewer_role: viewer.id === order.buyerId ? 'buyer' : 'seller',
     created_at: order.createdAt,
   }
@@ -389,6 +418,7 @@ function initOrders(): void {
       }
     }
 
+    const hasSeedCover = seed.id === 1001 && !!product.images[0] && copyCover(seed.id, product.images[0].url)
     ORDERS.push({
       id: seed.id,
       orderNo: generateOrderNo(createdAt),
@@ -396,8 +426,8 @@ function initOrders(): void {
       amount: product.price,
       productId: product.id,
       schoolId: product.schoolId,
-      snapshot: seed.id === 1001 && product.images[0]
-        ? { snapshot_state: 'available', title: product.title, condition: product.condition, cover: { url: product.images[0].url } }
+      snapshot: hasSeedCover
+        ? { snapshot_state: 'available', title: product.title, condition: product.condition, cover: { url: coverPath(seed.id) } }
         : { snapshot_state: 'unavailable', title: null, condition: null, cover: null },
       buyerId: seed.buyerId,
       sellerId: seed.sellerId,
@@ -555,6 +585,8 @@ export function mockCreateOrder(body: OrderCreateInput): Promise<OrderDetail> {
     }
     const cover = product.images[0]
     if (!cover) throw new ApiError(9004, '商品封面暂不可用', null, 503)
+    const id = orderSeed + 1
+    if (!copyCover(id, cover.url)) throw new ApiError(9004, '商品封面暂不可用', null, 503)
     const now = dayjs()
     const order: MockOrder = {
       id: nextOrderId(),
@@ -563,7 +595,7 @@ export function mockCreateOrder(body: OrderCreateInput): Promise<OrderDetail> {
       amount: product.price,
       productId: product.id,
       schoolId: product.schoolId,
-      snapshot: { snapshot_state: 'available', title: product.title, condition: product.condition, cover: { url: cover.url } },
+      snapshot: { snapshot_state: 'available', title: product.title, condition: product.condition, cover: { url: coverPath(id) } },
       buyerId: user.id,
       sellerId: product.sellerId,
       dealPlace: body.deal_place ?? null,

@@ -1,7 +1,7 @@
 import { Button, Modal, Result } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
 import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { cancelOrder, completeOrder, getOrder } from '../../api/orders'
+import { cancelOrder, completeOrder, getOrder, useOrderCover } from '../../api/orders'
 import { ApiError } from '../../api/http'
 import { OrderStatusTag } from '../../components/OrderStatusTag'
 import { OrderTimeline } from '../../components/OrderTimeline'
@@ -88,6 +88,7 @@ function OrderDetail({ orderId }: { orderId: number }) {
 
   const [order, setOrder] = useState<OrderDetail | null>(null)
   const [coverFailed, setCoverFailed] = useState(false)
+  const coverUrl = useOrderCover(orderId, order?.product.cover?.url ?? null)
   const [loading, setLoading] = useState(true)
   const [notFound, setNotFound] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -271,8 +272,8 @@ function OrderDetail({ orderId }: { orderId: number }) {
               <h2>商品信息</h2>
               {order.product.snapshot_state === 'available' ? (
                 <div className="order-detail__product-link">
-                  {order.product.cover && !coverFailed
-                    ? <img className="order-detail__cover" src={order.product.cover.url} alt={order.product.title ?? '订单封面'} loading="lazy" decoding="async" onError={() => setCoverFailed(true)} />
+                  {coverUrl && !coverFailed
+                    ? <img className="order-detail__cover" src={coverUrl} alt={order.product.title ?? '订单封面'} loading="lazy" decoding="async" onError={() => setCoverFailed(true)} />
                     : <span>历史封面不可用</span>}
                   <div className="order-detail__product-info">
                     <p className="order-detail__product-title">{order.product.title}</p>
