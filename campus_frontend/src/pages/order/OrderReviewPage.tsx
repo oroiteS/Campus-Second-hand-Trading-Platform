@@ -16,6 +16,13 @@ import './order.css'
 
 const CONTENT_MAX = 500
 
+function needsReviewValidationNotice(fields: Record<string, string>): boolean {
+  const keys = Object.keys(fields)
+  return keys.length === 0 || keys.some((key) =>
+    !['rating', 'content'].includes(key) || !fields[key].trim(),
+  )
+}
+
 /**
  * 订单评价页（/orders/:id/review）：
  * - antd Rate 1–5 必填（键盘可达）+ content ≤500 计数；成功跳订单详情；
@@ -159,10 +166,11 @@ function OrderReview({ orderId }: { orderId: number }) {
       })
       .catch((err: unknown) => {
         if (!current()) return
-        if (err instanceof ApiError && err.code === 9001) {
+        if (err instanceof ApiError && err.code === 9001 && (err.status == null || err.status < 500)) {
           const fields = extractFieldErrors(err) ?? {}
           if (fields.rating != null) setRatingError(fields.rating)
           if (fields.content != null) setContentError(fields.content)
+          if (needsReviewValidationNotice(fields)) setFormError('提交信息有误，请检查后重试')
         } else if (err instanceof ApiError && err.code === 4001) {
           // 评价期已过：终态提示（区分于状态冲突）
           setFormError('评价期已过：订单完成已超过 30 天，无法再提交评价')
