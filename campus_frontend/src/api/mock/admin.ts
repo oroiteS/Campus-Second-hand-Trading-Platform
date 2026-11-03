@@ -38,9 +38,20 @@ function conflict(message = '当前状态不允许该操作'): never { throw new
 function invalid(field: string, message: string): never {
   throw new ApiError(9001, '参数校验失败', { fields: { [field]: message } }, 422)
 }
-function pageOf<T>(items: T[], page = 1, size = 20): Paginated<T> {
-  if (!Number.isInteger(page) || page < 1) invalid('page', 'page 须为正整数')
-  if (!Number.isInteger(size) || size < 1 || size > 100) invalid('page_size', 'page_size 须为 1–100 的整数')
+function pageOf<T>(items: T[], rawPage: unknown = 1, rawSize: unknown = 20): Paginated<T> {
+  const parse = (value: unknown, fallback: number, field: 'page' | 'page_size'): number => {
+    if (value === '' || value === undefined || value === null) return fallback
+    if ((typeof value !== 'number' && typeof value !== 'string') ||
+        (typeof value === 'string' && !/^[+-]?\d+$/u.test(value.trim())) || !Number.isInteger(Number(value))) {
+      return invalid(field, field === 'page' ? '页码必须为整数' : '每页条数必须为整数')
+    }
+    const number = Number(value)
+    if (number < 1) return invalid(field, field === 'page' ? '页码不得小于 1' : '每页条数不得小于 1')
+    if (field === 'page_size' && number > 100) return invalid(field, '每页条数不得大于 100')
+    return number
+  }
+  const page = parse(rawPage, 1, 'page')
+  const size = parse(rawSize, 20, 'page_size')
   return { items: items.slice((page - 1) * size, page * size), page, page_size: size, total: items.length, pages: Math.ceil(items.length / size) }
 }
 function log(targetType: S['AdminLogItem']['target_type'], id: number, label: string, action: S['AdminLogItem']['action'], reason: string | null = null): void {
@@ -93,9 +104,10 @@ export async function listCertifications(query: Query<'listAdminCertifications'>
 }
 export async function reviewCertification(id: number, body: S['CertificationReviewInput']): Promise<S['CertificationAdminItem']> {
   requireAdmin()
-  if (!body || (body.action !== 'approve' && body.action !== 'reject')) return invalid('action', 'action 取值非法')
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return invalid('body', '请求体必须是 JSON 对象')
+  if (body.action !== 'approve' && body.action !== 'reject') return invalid('action', 'action 取值非法')
   if ((body.action === 'reject' || body.reason !== undefined) &&
-      (typeof body.reason !== 'string' || !body.reason.trim() || Array.from(body.reason).length > 200)) return invalid('reason', '审核原因须为 1–200 字符')
+      (typeof body.reason !== 'string' || !body.reason.trim() || Array.from(body.reason).length > 200)) return invalid('reason', '请填写原因（1–200 字符）')
   const row = mockAllApplications().find(({ application }) => application.id === id)
   if (!row) return notFound()
   if (row.application.status !== 'pending') return conflict()
@@ -122,10 +134,10 @@ export async function reviewCertification(id: number, body: S['CertificationRevi
 }
 export async function listAdminUsers(query: Query<'listAdminUsers'>): Promise<Paginated<S['AdminUserItem']>> {
   requireAdmin()
-  if (query.school_id !== undefined && (!Number.isSafeInteger(query.school_id) || query.school_id < 1)) invalid('school_id', 'school_id 须为正整数')
+  if (query.school_id !== undefined && (!Number.isSafeInteger(query.school_id) || query.school_id < 1)) invalid('school_id', 'school_id 必须为正整数')
   if (query.auth_status !== undefined && !['unverified', 'pending', 'approved', 'rejected'].includes(query.auth_status)) invalid('auth_status', 'auth_status 取值非法')
   if (query.status !== undefined && !['active', 'banned'].includes(query.status)) invalid('status', 'status 取值非法')
-  if (query.keyword !== undefined && (typeof query.keyword !== 'string' || query.keyword.length > 100)) invalid('keyword', 'keyword 须为不超过 100 字符的文本')
+  if (query.keyword !== undefined && (typeof query.keyword !== 'string' || query.keyword.length > 100)) invalid('keyword', '关键词长度不得超过 100 字符')
   const rows = allProfiles().filter((profile) => (!query.school_id || profile.school?.id === query.school_id) &&
     (!query.auth_status || profile.auth_status === query.auth_status) && (!query.status || profile.status === query.status) &&
     (!query.keyword || [profile.display_name, profile.username, profile.student_no].some((value) => value.includes(query.keyword!))))
@@ -135,7 +147,8 @@ export async function listAdminUsers(query: Query<'listAdminUsers'>): Promise<Pa
 }
 export async function setUserStatus(id: number, body: S['UserStatusInput']): Promise<S['AdminUserItem']> {
   const admin = requireAdmin()
-  if (!body || (body.action !== 'ban' && body.action !== 'unban')) return invalid('action', 'action 取值非法')
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return invalid('body', '请求体必须是 JSON 对象')
+  if (body.action !== 'ban' && body.action !== 'unban') return invalid('action', 'action 取值非法')
   const profile = lookupProfileForPublic(id)
   if (!profile) return notFound()
   if (id === admin.id) return conflict()
@@ -162,10 +175,10 @@ export async function revokeCertification(id: number): Promise<S['AdminUserItem'
 }
 export async function listAdminProducts(query: Query<'listAdminProducts'>): Promise<Paginated<S['AdminProductItem']>> {
   requireAdmin()
-  if (query.school_id !== undefined && (!Number.isSafeInteger(query.school_id) || query.school_id < 1)) invalid('school_id', 'school_id 须为正整数')
+  if (query.school_id !== undefined && (!Number.isSafeInteger(query.school_id) || query.school_id < 1)) invalid('school_id', 'school_id 必须为正整数')
   if (query.status !== undefined && !['on_sale', 'trading', 'sold', 'off_sale'].includes(query.status)) invalid('status', 'status 取值非法')
   if (query.moderation_status !== undefined && !['normal', 'pending_review', 'handled'].includes(query.moderation_status)) invalid('moderation_status', 'moderation_status 取值非法')
-  if (query.keyword !== undefined && (typeof query.keyword !== 'string' || query.keyword.length > 100)) invalid('keyword', 'keyword 须为不超过 100 字符的文本')
+  if (query.keyword !== undefined && (typeof query.keyword !== 'string' || query.keyword.length > 100)) invalid('keyword', '关键词长度不得超过 100 字符')
   const rows = allMockProducts().filter((product) => product.status !== 'deleted' &&
     (!query.school_id || product.schoolId === query.school_id) && (!query.status || product.status === query.status) &&
     (!query.moderation_status || product.moderationStatus === query.moderation_status) &&
@@ -175,9 +188,10 @@ export async function listAdminProducts(query: Query<'listAdminProducts'>): Prom
 }
 export async function takedownProduct(id: number, body: S['TakedownInput']): Promise<S['AdminProductItem']> {
   requireAdmin()
-  if (!body || (body.action !== 'force_off' && body.action !== 'restore' && body.action !== 'dismiss')) return invalid('action', 'action 取值非法')
-  if (body.reason !== undefined && (typeof body.reason !== 'string' || Array.from(body.reason).length > 200)) return invalid('reason', '原因不得超过 200 字符')
-  if (body.action === 'force_off' && (typeof body.reason !== 'string' || !body.reason.trim())) return invalid('reason', '原因须为 1–200 字符')
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return invalid('body', '请求体必须是 JSON 对象')
+  if (body.action !== 'force_off' && body.action !== 'restore' && body.action !== 'dismiss') return invalid('action', 'action 取值非法')
+  if (body.reason !== undefined && (typeof body.reason !== 'string' || Array.from(body.reason).length > 200)) return invalid('reason', '请填写原因（1–200 字符）')
+  if (body.action === 'force_off' && (typeof body.reason !== 'string' || !body.reason.trim())) return invalid('reason', '请填写原因（1–200 字符）')
   const product = findProduct(id)
   if (!product || product.status === 'deleted') return notFound()
   if (body.action === 'force_off') {
@@ -200,7 +214,8 @@ export async function takedownProduct(id: number, body: S['TakedownInput']): Pro
 }
 export async function deleteAdminProduct(id: number, body: S['AdminProductDeleteInput']): Promise<S['AdminDeletedResult']> {
   requireAdmin()
-  if (!body || typeof body.reason !== 'string' || !body.reason.trim() || Array.from(body.reason).length > 200) return invalid('reason', '原因须为 1–200 字符')
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return invalid('body', '请求体必须是 JSON 对象')
+  if (typeof body.reason !== 'string' || !body.reason.trim() || Array.from(body.reason).length > 200) return invalid('reason', '请填写原因（1–200 字符）')
   const product = findProduct(id)
   if (!product || product.status === 'deleted') return notFound()
   if (product.status === 'sold' || activeOrderCountOf(id)) return conflict()
@@ -214,29 +229,29 @@ function schoolItem(school: MockSchool): S['SchoolManageItem'] {
     campuses: school.campuses.map(({ id, name, status }) => ({ id, name, status })) }
 }
 function checkSchool(body: S['SchoolUpsertInput'], existing?: MockSchool): void {
-  if (!body || typeof body !== 'object') return invalid('body', '请求体无效')
-  if (typeof body.multi_campus !== 'boolean') invalid('multi_campus', '请选择是否多校区')
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return invalid('body', '请求体必须是 JSON 对象')
+  if (typeof body.multi_campus !== 'boolean') invalid('multi_campus', 'multi_campus 必须为布尔值')
   if (body.status !== undefined && body.status !== 'enabled' && body.status !== 'disabled') invalid('status', 'status 取值非法')
-  if (body.campuses !== undefined && !Array.isArray(body.campuses)) invalid('campuses', '校区集合无效')
-  if (typeof body.name !== 'string' || !body.name.trim() || body.name.length > 50) invalid('name', '学校名称须为 1–50 字符')
-  if (MOCK_SCHOOLS.some((item) => item.id !== existing?.id && item.name === body.name)) conflict('学校名称已存在')
-  if (body.multi_campus && (!body.campuses || !body.campuses.length)) invalid('campuses', '多校区学校须提供校区')
-  if (!existing && !body.multi_campus && body.campuses?.length) invalid('campuses', '单校区学校不得提供校区')
-  if (existing?.multi_campus && !body.multi_campus) {
-    if (!body.merge_campus_id || !body.campuses?.some((campus) => campus.id === body.merge_campus_id)) invalid('merge_campus_id', '请选择本次提交集合中的保留校区')
-  } else if (body.merge_campus_id !== undefined) invalid('merge_campus_id', '当前操作不能指定保留校区')
+  if (body.campuses !== undefined && !Array.isArray(body.campuses)) invalid('campuses', '多校区学校须提交校区，单校区新建不得提交非空校区')
+  if (typeof body.name !== 'string' || !body.name.trim() || Array.from(body.name).length > 50) invalid('name', '名称长度须为 1–50 字符')
+  if (body.multi_campus && (!body.campuses || !body.campuses.length)) invalid('campuses', '多校区学校须提交校区，单校区新建不得提交非空校区')
+  if (!existing && !body.multi_campus && body.campuses?.length) invalid('campuses', '多校区学校须提交校区，单校区新建不得提交非空校区')
   const ids = new Set<number>()
   const names = new Set<string>()
-  for (const campus of body.campuses ?? []) {
-    if (!campus || typeof campus.name !== 'string' || !campus.name.trim() || campus.name.length > 64) invalid('campuses', '校区名称须为 1–64 字符')
+  for (const [index, campus] of (body.campuses ?? []).entries()) {
+    if (!campus || typeof campus.name !== 'string' || !campus.name.trim() || Array.from(campus.name).length > 64) invalid(`campuses[${index}].name`, '校区名称长度须为 1–64 字符')
     if (names.has(campus.name)) invalid('campuses', '校区名称不得重复')
     names.add(campus.name)
-    if (campus.status !== undefined && campus.status !== 'enabled' && campus.status !== 'disabled') invalid('campuses', '校区 status 取值非法')
-    if (campus.id != null) {
-      if (ids.has(campus.id) || !existing?.campuses.some((item) => item.id === campus.id)) invalid('campuses', '校区 id 无效或重复')
+    if (campus.status !== undefined && campus.status !== 'enabled' && campus.status !== 'disabled') invalid(`campuses[${index}].status`, '校区状态取值非法')
+    if (campus.id !== undefined) {
+      if (!Number.isSafeInteger(campus.id) || campus.id < 1 || ids.has(campus.id) || !existing?.campuses.some((item) => item.id === campus.id)) invalid(`campuses[${index}].id`, '校区必须属于本校且不得重复')
       ids.add(campus.id)
     }
   }
+  if (existing?.multi_campus && !body.multi_campus) {
+    if (!body.merge_campus_id || !body.campuses?.some((campus) => campus.id === body.merge_campus_id)) invalid('merge_campus_id', '请选择本次提交的保留校区')
+  } else if (body.merge_campus_id !== undefined) invalid('merge_campus_id', '请选择本次提交的保留校区')
+  if (MOCK_SCHOOLS.some((item) => item.id !== existing?.id && item.name === body.name)) conflict('学校名称已存在')
 }
 export async function listSchools(): Promise<S['SchoolManageItem'][]> {
   requireAdmin()
@@ -319,10 +334,10 @@ export async function listAdminCategories(): Promise<S['CategoryManageItem'][]> 
   return MOCK_CATEGORIES.slice().sort((a, b) => a.sort_order - b.sort_order || a.id - b.id).map(categoryItem)
 }
 function checkCategory(body: S['CategoryUpsertInput'], id?: number): void {
-  if (!body || typeof body !== 'object') return invalid('body', '请求体无效')
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return invalid('body', '请求体必须是 JSON 对象')
   if (body.status !== undefined && body.status !== 'enabled' && body.status !== 'disabled') invalid('status', 'status 取值非法')
-  if (typeof body.name !== 'string' || !body.name.trim() || body.name.length > 50) invalid('name', '分类名称须为 1–50 字符')
-  if (body.sort_order !== undefined && (!Number.isInteger(body.sort_order) || body.sort_order < 0)) invalid('sort_order', '排序须为非负整数')
+  if (typeof body.name !== 'string' || !body.name.trim() || Array.from(body.name).length > 50) invalid('name', '名称长度须为 1–50 字符')
+  if (body.sort_order !== undefined && (!Number.isInteger(body.sort_order) || body.sort_order < 0)) invalid('sort_order', 'sort_order 必须为非负整数')
   if (MOCK_CATEGORIES.some((item) => item.name === body.name && item.id !== id)) conflict('分类名称已存在')
 }
 export async function createCategory(body: S['CategoryUpsertInput']): Promise<S['CategoryManageItem']> {
@@ -363,7 +378,7 @@ export async function getStatsOverview(): Promise<S['StatsOverview']> {
 export async function getStatsTrend(query: Query<'getAdminStatsTrend'>): Promise<S['StatsTrend']> {
   requireAdmin()
   const days = query.days ?? 7
-  if (!Number.isInteger(days) || days < 1 || days > 30) return invalid('days', 'days 须为 1–30 的整数')
+  if (!Number.isInteger(days) || days < 1 || days > 30) return invalid('days', 'days 必须为 1–30 的整数')
   const nowChina = new Date(Date.now() + 8 * 60 * 60 * 1000)
   const start = Date.UTC(nowChina.getUTCFullYear(), nowChina.getUTCMonth(), nowChina.getUTCDate())
   const profiles = allProfiles()
@@ -524,7 +539,7 @@ export async function importSchools(file: File, options?: { signal?: AbortSignal
 export async function listAdminLogs(query: Query<'listAdminLogs'>): Promise<Paginated<S['AdminLogItem']>> {
   requireAdmin()
   if (query.target_type !== undefined && !['certification', 'user', 'product', 'school', 'category', 'import'].includes(query.target_type)) invalid('target_type', 'target_type 取值非法')
-  if (query.operator_id !== undefined && (!Number.isSafeInteger(query.operator_id) || query.operator_id < 1)) invalid('operator_id', 'operator_id 须为正整数')
+  if (query.operator_id !== undefined && (!Number.isSafeInteger(query.operator_id) || query.operator_id < 1)) invalid('operator_id', 'operator_id 必须为正整数')
   const selected = logs.filter((item) => (!query.target_type || item.target_type === query.target_type) &&
     (!query.operator_id || item.operator.id === query.operator_id))
     .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
