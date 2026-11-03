@@ -19,7 +19,7 @@ try {
     `export { mockCreateOrder, mockGetOrder, mockListOrders, mockPayIntent, mockPayStatus, mockCancelOrder, mockCompleteOrder, mockReviewOrder, allMockOrders, mockReadOrderCover, removeMockOrderCoverForTest } from ${JSON.stringify(join(root, 'src/api/mock/orders.ts'))}`,
     `export { allMockProducts, mockCreateProduct, mockUpdateProduct } from ${JSON.stringify(join(root, 'src/api/mock/products.ts'))}`,
     `export { mockUploadImage, mockPreviewUpload, setMockUploadStateForTest, findMockUpload } from ${JSON.stringify(join(root, 'src/api/mock/uploads.ts'))}`,
-    `export { setMockAuthStatus, lookupProfileForPublic } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
+    `export { setMockAuthStatus, setMockAccountStatus, lookupProfileForPublic } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
     `export { useAuthStore } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
   ].join('\n'))
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
@@ -131,6 +131,17 @@ try {
   api.setMockAuthStatus(user.id, 'unverified')
   await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 1004 && error.status === 403)
   api.setMockAuthStatus(user.id, 'approved')
+  api.useAuthStore.getState().setAuth('admin-token', { ...user, id: 987654, role: 'admin' })
+  await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 9002 && error.status === 404)
+  api.useAuthStore.getState().setAuth('student-ban-token', user)
+  api.setMockAccountStatus(user.id, 'banned')
+  await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 2006 && error.status === 403)
+  api.setMockAccountStatus(user.id, 'active')
+  api.useAuthStore.getState().setAuth('student-logout-token', user)
+  const beforeLogout = api.mockReadOrderCover(path)
+  api.useAuthStore.getState().clearAuth()
+  await assert.rejects(beforeLogout, (error) => error.code === -1)
+  await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 1001)
   api.useAuthStore.getState().setAuth('student-token', user)
   api.removeMockOrderCoverForTest(created.id)
   await assert.rejects(api.mockReadOrderCover(path), (error) => error.code === 9002 && error.status === 404)
@@ -188,13 +199,29 @@ try {
   assert.deepEqual(renderCover(), { status: 'loading' }); runner.flush()
   globalThis.__coverRequests[4].resolve('data:image/png;base64,CCCC'); await Promise.resolve(); await Promise.resolve()
   assert.deepEqual(renderCover(), { status: 'ready', url: 'data:image/png;base64,CCCC' })
+  globalThis.__coverState = { token: 'new-A', identityVersion: 4, user }
+  assert.deepEqual(renderCover(), { status: 'loading' }); runner.flush()
+  globalThis.__coverState = { token: null, identityVersion: 5, user: null }
+  assert.deepEqual(renderCover(), { status: 'unavailable' }); runner.flush()
+  globalThis.__coverRequests[5].resolve('data:image/png;base64,EEEE'); await Promise.resolve(); await Promise.resolve()
+  assert.deepEqual(renderCover(), { status: 'unavailable' })
   // 静态核对两个消费者分支；不是浏览器渲染或图片加载事件测试。
   for (const page of ['OrderListPage.tsx', 'OrderDetailPage.tsx']) {
     const source = await readFile(join(root, 'src/pages/order', page), 'utf8')
     assert.match(source, /cover\.status === 'loading'[\s\S]*?封面加载中…[\s\S]*?cover\.status === 'ready'[\s\S]*?cover\.url[\s\S]*?历史封面不可用/)
     assert.match(source, /onError=\{\(\) => setCoverFailed\(true\)\}/)
   }
+  // 链接名称来自可见子孙文本，避免 aria-label 隐藏角色及快照状态；装饰图不重复标题。
+  const listSource = await readFile(join(root, 'src/pages/order/OrderListPage.tsx'), 'utf8')
+  const card = listSource.slice(listSource.indexOf('function OrderCard('))
+  assert.match(card, /<Link[\s\S]*?<\/Link>/)
+  assert.doesNotMatch(card, /aria-label(?:ledby)?=/)
+  assert.match(card, /<img[\s\S]*?alt=""/)
+  assert.match(card, /历史封面不可用/)
+  assert.match(card, /历史快照不可用/)
+  assert.match(card, /本人角色：\{order\.viewer_role === 'buyer' \? '买家' : '卖家'\}/)
   // 同一 hook 的真实模式返回服务端路径，不触发 mock 桥或开放无效路径。
+  globalThis.__coverState = { token: 'A', identityVersion: 6, user }
   virtual.config = 'export const USE_MOCK=false;'
   await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
     plugins: [{ name: 'cover-real-test-doubles', enforce: 'pre', resolveId(source, importer) {
