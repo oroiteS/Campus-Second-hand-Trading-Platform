@@ -528,6 +528,9 @@ function validateOrderInput(body: OrderCreateInput): void {
 
 /** 校验评价请求体（rating 1–5 必填、content ≤500；9001 data.fields） */
 function validateReviewInput(body: ReviewCreateInput): void {
+  if (body == null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ApiError(9001, '参数校验失败', { fields: { body: '请提供有效的请求体' } }, 422)
+  }
   const fields: Record<string, string> = {}
   if (!Number.isInteger(body.rating) || body.rating < 1 || body.rating > 5) {
     fields.rating = '评分须为 1–5 的整数'
