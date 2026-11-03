@@ -41,11 +41,12 @@ export function createSchool(body: S['SchoolUpsertInput']): Promise<S['SchoolMan
 export function updateSchool(id: number, body: S['SchoolUpsertInput']): Promise<S['SchoolManageItem']> {
   return USE_MOCK ? mock.updateSchool(id, body) : http.put(`/admin/schools/${id}`, body).then(r => r.data)
 }
-export function importSchools(file: File): Promise<S['SchoolImportResult']> {
-  if (USE_MOCK) return mock.importSchools(file)
+/** 中止只停止客户端等待；请求发出后的服务端结果可能未知，不能自动重试。 */
+export function importSchools(file: File, options?: { signal?: AbortSignal }): Promise<S['SchoolImportResult']> {
+  if (USE_MOCK) return mock.importSchools(file, options)
   const form = new FormData()
   form.append('file', file)
-  return http.post('/admin/schools/import', form).then(r => r.data)
+  return http.post('/admin/schools/import', form, { signal: options?.signal }).then(r => r.data)
 }
 export function listAdminCategories(): Promise<S['CategoryManageItem'][]> {
   return USE_MOCK ? mock.listAdminCategories() : http.get('/admin/categories').then(r => r.data)
