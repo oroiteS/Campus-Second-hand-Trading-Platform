@@ -39,12 +39,19 @@ try {
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
   await symlink(join(root, 'node_modules'), join(temp, 'node_modules'))
   const originalNodeEnv = process.env.NODE_ENV
-  await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+  await build({ configFile: false, root, logLevel: 'silent', publicDir: false, cacheDir: join(temp, 'vite-cache'),
     resolve: { preserveSymlinks: true },
     // 仅测试构建暴露内部函数，生产模块不增加导出或禁用 Fast Refresh 规则。
     plugins: [{ name: 'order-test-exports', enforce: 'pre', transform(code, id) {
       if (id === join(root, 'src/pages/order/OrderReviewPage.tsx')) return `${code}\nexport { createReviewRequestScope, reviewLoadReducer, needsReviewValidationNotice }\n`
-      if (id === join(root, 'src/pages/order/OrderCheckoutPage.tsx')) return `${code}\nexport { needsCheckoutValidationNotice }\n`
+      if (id === join(root, 'src/pages/order/OrderCheckoutPage.tsx')) {
+        if (process.env.B5_MUTATE_CHECKOUT_KEY === '1') {
+          const original = "<OrderCheckout key={`${identityVersion}:${searchParams.get('productId') ?? ''}`} />"
+          assert.ok(code.includes(original), '变异目标未命中')
+          code = code.replace(original, '<OrderCheckout />')
+        }
+        return `${code}\nexport { needsCheckoutValidationNotice }\n`
+      }
       if (id === join(root, 'src/pages/order/OrderDetailPage.tsx')) return `${code}\nexport { createOrderDetailLoader }\n`
     } }],
     define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('false') },
@@ -268,10 +275,35 @@ try {
     } finally {
       await act(async () => { reactRoot.unmount(); await turn() })
       router.dispose(); dom.window.close(); net.Socket.prototype.connect = connect
-      for (const [name, descriptor] of savedGlobals) descriptor ? Object.defineProperty(globalThis, name, descriptor) : delete globalThis[name]
+      for (const [name, descriptor] of savedGlobals) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor)
+        else delete globalThis[name]
+      }
     }
   }
   const checkFresh = (request, id) => { assert.equal(request.config.url, `/products/${id}`); assert.equal(request.config.params.fresh, 'true'); assert.match(request.config.headers['Cache-Control'], /no-store/) }
+  // R1：A 已确认后才切 B；B 未决时尝试提交，不能再利用 A 的价格资格。
+  await cases('/orders/checkout?productId=1', async ({ take, ok, router, requests }) => {
+    const a = take('get', '/products/1'); checkFresh(a, 1)
+    await ok(a, product(1, 11))
+    assert.match(document.body.textContent, /商品1/)
+    assert.equal(button('提交订单').disabled, false, 'A 必须确实处于可提交状态')
+    await act(async () => { await router.navigate('/orders/checkout?productId=2'); await turn() })
+    const b = take('get', '/products/2'); checkFresh(b, 2)
+    const submit = button('提交订单')
+    if (submit) await click(submit)
+    assert.equal(requests.filter((r) => r.config.method === 'post').length, 0, 'B 未决时不得提交旧 A')
+    assert.doesNotMatch(document.body.textContent, /商品1/, 'B 未决时不得展示旧 A')
+    assert.ok(!submit || submit.disabled, 'B 未决时不得保有旧确认资格')
+    await ok(b, product(2, 22))
+    assert.match(document.body.textContent, /商品2/)
+    assert.equal(button('提交订单').disabled, false)
+    await click(button('提交订单'))
+    const post = take('post', '/orders')
+    assert.deepEqual(JSON.parse(post.config.data), { product_id: 2, expected_price: 22 })
+    await ok(post, null)
+    assert.match(document.body.textContent, /下单结果未确定/)
+  })
   await cases('/orders/checkout?productId=1', async ({ take, ok, router, requests }) => {
     const a = take('get', '/products/1'); checkFresh(a, 1)
     await act(async () => { await router.navigate('/orders/checkout?productId=2'); await turn() })
