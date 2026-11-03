@@ -1,4 +1,4 @@
-// 本测试覆盖共享可读资格与隔离 mock SID，不替代 React 页面或真实 Socket.IO 验收。
+// 包含共享可读资格、隔离 mock SID 与真实聊天页面的 jsdom 测试；不替代真实浏览器或 Socket.IO 验收。
 // 本地 Node 支持 TypeScript 类型剥离时：node tests/b5-chat-capability.mjs
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -299,12 +299,21 @@ assert.equal(store.getState().readable[15], undefined)
 
 // 两个独立构建上下文模拟同一用户的两个 SID；不把单 Map 覆盖视为多连接。
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+// 可将已安装依赖目录以只读方式提供给新 worktree；不向共享 node_modules 写缓存。
+const dependencies = process.env.B5_NODE_MODULES ?? join(root, 'node_modules')
 const temp = await mkdtemp(join(tmpdir(), 'b5fe-chat-test-'))
 const resolvedTemp = await realpath(temp)
 const resolvedRoot = await realpath(tmpdir())
 assert.ok(resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-chat-test-'))
 const contexts = []
+let bootstrapDOM
 try {
+  // React DOM 的特性探测发生在首次加载 antd 时；先提供 DOM，避免被前面的 SSR 测试固定成无 DOM 环境。
+  const { JSDOM: BootstrapDOM } = await import('jsdom')
+  bootstrapDOM = new BootstrapDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
+  globalThis.window = bootstrapDOM.window
+  globalThis.document = bootstrapDOM.window.document
+  globalThis.getComputedStyle = bootstrapDOM.window.getComputedStyle.bind(bootstrapDOM.window)
   // SSR 运行真实列表组件；测试适配器注入分页数据和既有 presence 状态并捕获子元素 key。
   // 不执行 effect，不证明已挂载客户端中的事件、翻页或 presence 交互。
   const listDir = join(temp, 'list-consumer')
@@ -315,8 +324,8 @@ try {
     `export { useChatUnreadStore, createConversationListCoordinator } from ${JSON.stringify(join(root, 'src/stores/chatUnreadStore.ts'))}`,
   ].join('\n'))
   await writeFile(join(listDir, 'package.json'), '{"type":"module"}\n')
-  await symlink(join(root, 'node_modules'), join(listDir, 'node_modules'))
-  await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+  await symlink(dependencies, join(listDir, 'node_modules'))
+  await build({ configFile: false, root, cacheDir: join(temp, 'vite-cache'), logLevel: 'silent', publicDir: false,
     plugins: [{ name: 'list-consumer-store-adapters', enforce: 'pre',
       resolveId(id) { if (id === 'virtual:list-auth' || id === 'virtual:list-unread' || id === 'virtual:list-query') return '\0' + id },
       load(id) {
@@ -334,7 +343,7 @@ try {
           .replace('revision: number }>>({})', 'revision: number }>>(globalThis.__listTestPresence)')
       },
     }],
-    build: { ssr: listEntry, outDir: listDir, emptyOutDir: false },
+    build: { ssr: listEntry, outDir: listDir, emptyOutDir: false, rolldownOptions: { external: (id) => /^[^./\0]/.test(id) && !id.startsWith('virtual:') } },
   })
   const list = await import(pathToFileURL(join(listDir, 'entry.js')).href)
   globalThis.__listTestIdentity = 1
@@ -425,10 +434,10 @@ try {
     const entry = join(dir, 'entry.ts')
     await writeFile(entry, entryText)
     await writeFile(join(dir, 'package.json'), '{"type":"module"}\n')
-    await symlink(join(root, 'node_modules'), join(dir, 'node_modules'))
-    await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+    await symlink(dependencies, join(dir, 'node_modules'))
+    await build({ configFile: false, root, cacheDir: join(temp, 'vite-cache'), logLevel: 'silent', publicDir: false,
       define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('true') },
-      build: { ssr: entry, outDir: dir, emptyOutDir: false },
+      build: { ssr: entry, outDir: dir, emptyOutDir: false, rolldownOptions: { external: (id) => /^[^./\0]/.test(id) } },
     })
     const ctx = await import(pathToFileURL(join(dir, 'entry.js')).href)
     ctx.connectSocket('mock-test-token')
@@ -510,7 +519,115 @@ try {
   assert.throws(() => a.mockPreviewUpload(image.id), (error) => error.code === 9002 && error.status === 404)
   offErrors()
   console.log('聊天资格交错、两隔离 mock SID 的 presence 双阶段与聊天图关联测试通过；不替代真实浏览器与 Socket.IO。')
+
+  // 真实页面及真实 socket 封装：仅替换 Socket.IO 传输及 axios adapter 的 I/O 边界。
+  const domDir = join(temp, 'dom-consumer')
+  await mkdir(domDir)
+  await writeFile(join(domDir, 'package.json'), '{"type":"module"}\n')
+  await symlink(dependencies, join(domDir, 'node_modules'))
+  const domEntry = join(domDir, 'entry.ts')
+  await writeFile(domEntry, [
+    `export { ChatWindowPage } from ${JSON.stringify(join(root, 'src/pages/chat/ChatWindowPage.tsx'))}`,
+    `export { useAuthStore } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
+    `export { http } from ${JSON.stringify(join(root, 'src/api/http.ts'))}`,
+    `export { connectSocket, disconnectSocket } from ${JSON.stringify(join(root, 'src/api/socket.ts'))}`,
+  ].join('\n'))
+  await build({ configFile: false, root, cacheDir: join(temp, 'dom-cache'), logLevel: 'silent', publicDir: false,
+    define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('false') },
+    plugins: [{ name: 'transport-boundary', enforce: 'pre',
+      resolveId(id) { if (id === 'socket.io-client') return '\0fake-socket-transport' },
+      load(id) { if (id === '\0fake-socket-transport') return 'export function io(...args) { return globalThis.__b5Transport(...args) }' },
+    }],
+    build: { ssr: domEntry, outDir: domDir, emptyOutDir: false, rolldownOptions: { external: (id) => /^[^./\0]/.test(id) && id !== 'socket.io-client' } },
+  })
+  // Vite 的生产构建可能改写 NODE_ENV；确保 React 与延迟加载的 renderer 使用同一开发版本。
+  process.env.NODE_ENV = 'development'
+  const { JSDOM } = await import('jsdom')
+  const { act } = React
+  const { Routes, Route } = await import('react-router-dom')
+  const globalNames = ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'getComputedStyle', 'MutationObserver', 'ShadowRoot', 'SVGElement', 'IS_REACT_ACT_ENVIRONMENT', '__b5Transport']
+  const savedGlobals = new Map(globalNames.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  try {
+    for (const canWrite of [true, false]) {
+      const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/chat/501' })
+      const w = dom.window
+      for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'ShadowRoot', 'SVGElement']) {
+        Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: key === 'window' ? w : w[key] })
+      }
+      globalThis.getComputedStyle = w.getComputedStyle.bind(w)
+      globalThis.IS_REACT_ACT_ENVIRONMENT = true
+      w.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false } })
+      const listeners = new Map(), emissions = [], histories = []
+      const transport = {
+        on(event, handler) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(handler); return this },
+        off(event, handler) { listeners.get(event)?.delete(handler); return this },
+        emit(event, payload) { emissions.push({ event, payload }); return this },
+        removeAllListeners() { listeners.clear(); return this },
+        disconnect() { return this },
+        deliver(event, payload) { const handlers = [...(listeners.get(event) ?? [])]; for (const handler of handlers) handler(payload); return handlers.length },
+      }
+      globalThis.__b5Transport = () => transport
+      const { createRoot } = await import('react-dom/client')
+      const app = await import(pathToFileURL(join(domDir, 'entry.js')).href + `?case=${canWrite}`)
+      app.useAuthStore.getState().setAuth('isolated-token', user)
+      const requests = [], consumedResponses = []
+      const responseObserver = app.http.interceptors.response.use((response) => { consumedResponses.push(response.config); return response })
+      app.http.defaults.adapter = (config) => {
+        requests.push(`${config.method} ${config.url}`)
+        const response = (data) => ({ data: { code: 0, message: 'ok', data }, status: 200, statusText: 'OK', headers: {}, config })
+        if (config.url === '/conversations/501/messages') {
+          const pending = deferred()
+          histories.push({ ...pending, response, config })
+          return pending.promise
+        }
+        if (config.url === '/conversations') return Promise.resolve(response({ items: [], page: 1, pages: 1, total: 0, page_size: 100 }))
+        throw new Error(`unexpected HTTP request: ${config.method} ${config.url}`)
+      }
+      app.connectSocket('isolated-token')
+      assert.equal(transport.deliver('connect'), 1)
+      const reactRoot = createRoot(w.document.getElementById('root'))
+      try {
+        await act(async () => { reactRoot.render(React.createElement(MemoryRouter, { initialEntries: ['/chat/501'] }, React.createElement(Routes, null, React.createElement(Route, { path: '/chat/:id', element: React.createElement(app.ChatWindowPage) })))); await nextTurn() })
+        assert.equal(histories.length, 1, 'H1 发出')
+        assert.deepEqual(emissions.filter((item) => item.event === 'conversation:join').map((item) => item.payload), [{ conversation_id: 501 }])
+        assert.ok(w.document.body.textContent.includes('消息'), '真实页面已挂载')
+        await act(async () => { assert.equal(transport.deliver('message:error', { code: 9003, message: '拒绝', conversation_id: 501 }), 1); await nextTurn() })
+        assert.equal(histories.length, 2, '匹配的 JOIN 错误已处理并触发 H2')
+        assert.deepEqual(requests.filter((request) => request === 'get /conversations/501/messages'), ['get /conversations/501/messages', 'get /conversations/501/messages'])
+        const page = (value) => ({ items: [], page: 1, page_size: 20, pages: 1, total: 0, can_write: value })
+        let h1Delivered = false
+        histories[0].promise.then(() => { h1Delivered = true })
+        await act(async () => { histories[0].resolve(histories[0].response(page(true))); await nextTurn() })
+        assert.equal(h1Delivered, true, '旧 H1 adapter promise 已结算')
+        assert.ok(consumedResponses.includes(histories[0].config), '旧 H1 已通过真实 axios 响应拦截链')
+        assert.equal(w.document.querySelector('textarea'), null, '旧 H1 已回包但没有恢复可写页面')
+        assert.equal(emissions.filter((item) => item.event === 'message:send').length, 0)
+        await act(async () => { histories[1].resolve(histories[1].response(page(canWrite))); await nextTurn() })
+        const textarea = w.document.querySelector('textarea')
+        assert.ok(textarea, 'H2 完成后真实输入框可见')
+        const setter = Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype, 'value').set
+        await act(async () => { setter.call(textarea, '确定性交错消息'); textarea.dispatchEvent(new w.Event('input', { bubbles: true })); await nextTurn() })
+        const send = w.document.querySelector('button.chat-window__send')
+        assert.ok(send)
+        assert.equal(send.disabled, !canWrite)
+        await act(async () => { send.click(); await nextTurn() })
+        const sent = emissions.filter((item) => item.event === 'message:send')
+        assert.equal(sent.length, canWrite ? 1 : 0)
+        if (canWrite) { assert.equal(sent[0].payload.content, '确定性交错消息'); assert.equal(sent[0].payload.conversation_id, 501); assert.ok(w.document.body.textContent.includes('确定性交错消息')) }
+      } finally {
+        await act(async () => { reactRoot.unmount(); await nextTurn() })
+        assert.equal(listeners.get('message:error')?.size ?? 0, 0)
+        app.disconnectSocket()
+        app.http.interceptors.response.eject(responseObserver)
+        dom.window.close()
+      }
+    }
+  } finally {
+    for (const [key, descriptor] of savedGlobals) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key] }
+  }
+  console.log('真实 ChatWindowPage JOIN 9003 / H1 迟到 / H2 true 与 false 的 jsdom 确定性交错通过。')
 } finally {
   for (const ctx of contexts) ctx.disconnectSocket()
+  bootstrapDOM?.window.close()
   if (resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-chat-test-')) await rm(resolvedTemp, { recursive: true })
 }
