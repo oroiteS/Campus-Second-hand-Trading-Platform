@@ -65,9 +65,11 @@ const resolvedRoot = await realpath(tmpdir())
 assert.ok(resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-mock-test-'))
 try {
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
+  const entry = join(temp, 'entry.js')
+  await writeFile(entry, `export * from ${JSON.stringify(join(root, 'src/api/mock/admin.ts'))};\nexport { mockUploadImage, findMockUpload } from ${JSON.stringify(join(root, 'src/api/mock/uploads.ts'))};\nexport { useAuthStore } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))};\nexport { MOCK_ACCOUNTS } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))};\n`)
   await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
     define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('true') },
-    build: { outDir: temp, emptyOutDir: false, lib: { entry: join(root, 'src/api/mock/admin.ts'), formats: ['es'], fileName: 'admin' } },
+    build: { outDir: temp, emptyOutDir: false, lib: { entry, formats: ['es'], fileName: 'admin' } },
   })
   const asset = (await readdir(join(temp, 'assets'))).find((name) => name.startsWith('schoolImport.worker-') && name.endsWith('.js'))
   assert.ok(asset, '缺少实际 Worker 构建产物')
@@ -89,6 +91,47 @@ try {
     terminate() { this.dead = true; terminated += 1 }
   }
   const api = await import(pathToFileURL(join(temp, 'admin.js')).href)
+  const errorIs = (status, code, message, data) => (error) => {
+    assert.deepEqual({ status: error.status, code: error.code, message: error.message, data: error.data }, { status, code, message, data })
+    return true
+  }
+  const fieldError = (field, message) => errorIs(422, 9001, '参数校验失败', { fields: { [field]: message } })
+  const schoolsBefore = await api.listSchools()
+  const multi = schoolsBefore.find((school) => school.multi_campus && school.campuses.length)
+  const other = schoolsBefore.find((school) => school.id !== multi?.id)
+  assert.ok(multi && other)
+  const unchanged = JSON.stringify(schoolsBefore)
+  const baseSchool = { name: other.name, multi_campus: true, campuses: [] }
+  await assert.rejects(api.updateSchool(multi.id, baseSchool), fieldError('campuses', '多校区学校须提交校区，单校区新建不得提交非空校区'))
+  await assert.rejects(api.updateSchool(multi.id, { ...baseSchool, campuses: [{ id: 999999, name: 'X' }] }), fieldError('campuses[0].id', '校区必须属于本校且不得重复'))
+  await assert.rejects(api.updateSchool(multi.id, { ...baseSchool, campuses: [{ id: multi.campuses[0].id, name: 'X' }, { id: multi.campuses[0].id, name: 'Y' }] }), fieldError('campuses[1].id', '校区必须属于本校且不得重复'))
+  await assert.rejects(api.updateSchool(multi.id, { ...baseSchool, campuses: [{ id: multi.campuses[0].id, name: '' }] }), fieldError('campuses[0].name', '校区名称长度须为 1–64 字符'))
+  await assert.rejects(api.updateSchool(multi.id, { ...baseSchool, campuses: [{ id: multi.campuses[0].id, name: 'X', status: 'bad' }] }), fieldError('campuses[0].status', '校区状态取值非法'))
+  await assert.rejects(api.updateSchool(multi.id, { name: other.name, multi_campus: false, campuses: [{ id: multi.campuses[0].id, name: 'X' }] }), fieldError('merge_campus_id', '请选择本次提交的保留校区'))
+  await assert.rejects(api.updateSchool(999999, baseSchool), errorIs(404, 9002, '资源不存在', null))
+  await assert.rejects(api.updateSchool(multi.id, { name: other.name, multi_campus: true, campuses: multi.campuses }), errorIs(409, 9003, '学校名称已存在', null))
+  assert.equal(JSON.stringify(await api.listSchools()), unchanged)
+  for (const [query, field, message] of [
+    [{ page: 'x' }, 'page', '页码必须为整数'], [{ page: 0 }, 'page', '页码不得小于 1'],
+    [{ page_size: 'x' }, 'page_size', '每页条数必须为整数'], [{ page_size: 0 }, 'page_size', '每页条数不得小于 1'],
+    [{ page_size: 101 }, 'page_size', '每页条数不得大于 100'],
+  ]) await assert.rejects(api.listAdminUsers(query), fieldError(field, message))
+  assert.equal((await api.listAdminUsers({ page: '', page_size: '' })).page, 1)
+  assert.equal((await api.listAdminUsers({ page: '2', page_size: '1' })).page_size, 1)
+  const goodImage = new File(['test'], 'good.png', { type: 'image/png' })
+  for (const [purpose, message] of [['product', '管理员无交易能力，不能上传商品图片'], ['image_message', '管理员无交易能力，不能上传聊天图片']]) {
+    await assert.rejects(api.mockUploadImage(goodImage, purpose), errorIs(409, 9003, message, null))
+  }
+  const student = api.MOCK_ACCOUNTS.find((account) => account.profile.role === 'student' && account.profile.auth_status === 'approved' && account.profile.status === 'active')
+  assert.ok(student)
+  api.useAuthStore.setState({ user: { ...student.profile }, token: 'mock-test-token' })
+  await assert.rejects(api.mockUploadImage(goodImage, 'bad'), fieldError('purpose', '上传用途无效，仅支持 product / image_message'))
+  await assert.rejects(api.mockUploadImage(new File(['x'], 'bad.txt', { type: 'text/plain' }), 'product'), fieldError('file', '图片仅支持 jpg / png / webp 格式'))
+  globalThis.FileReader = class { readAsDataURL() { this.result = 'data:image/png;base64,dGVzdA=='; this.onload() } }
+  const uploaded = await api.mockUploadImage(goodImage, 'product')
+  assert.equal(uploaded.id, 90001, '错误上传不得消耗 ID 或写注册表')
+  assert.ok(api.findMockUpload(uploaded.id))
+  api.useAuthStore.setState({ user: admin, token: 'mock-test-token' })
   const csv = await api.importSchools(new File(['\ufeff学校名称,是否多校区,校区名称\nCSV测试校,否,\n示例大学,否,'], 'test.csv'))
   assert.equal(csv.success_count, 1)
   assert.deepEqual(csv.failures.map((failure) => failure.row), [3])
@@ -132,14 +175,20 @@ try {
   const tooLong = '😀'.repeat(201)
   const pendingCert = (await api.listCertifications({})).items[0]
   assert.ok(pendingCert)
-  await assert.rejects(api.reviewCertification(pendingCert.id, { action: 'reject', reason: tooLong }), (error) => error.code === 9001)
+  const beforeCert = JSON.stringify(await api.listCertifications({}))
+  await assert.rejects(api.reviewCertification(pendingCert.id, { action: 'reject', reason: tooLong }), fieldError('reason', '请填写原因（1–200 字符）'))
+  await assert.rejects(api.reviewCertification(999999, { action: 'reject', reason: '' }), fieldError('reason', '请填写原因（1–200 字符）'))
+  assert.equal(JSON.stringify(await api.listCertifications({})), beforeCert)
   assert.equal((await api.reviewCertification(pendingCert.id, { action: 'reject', reason })).reject_reason, reason)
   const products = (await api.listAdminProducts({ status: 'on_sale', page_size: 100 })).items.filter((product) => product.active_order_count === 0)
   assert.ok(products.length >= 2)
-  await assert.rejects(api.takedownProduct(products[0].id, { action: 'force_off', reason: tooLong }), (error) => error.code === 9001)
+  const beforeProducts = JSON.stringify(await api.listAdminProducts({ page_size: 100 }))
+  await assert.rejects(api.takedownProduct(products[0].id, { action: 'force_off', reason: tooLong }), fieldError('reason', '请填写原因（1–200 字符）'))
+  await assert.rejects(api.takedownProduct(999999, { action: 'force_off', reason: '' }), fieldError('reason', '请填写原因（1–200 字符）'))
+  await assert.rejects(api.deleteAdminProduct(products[1].id, { reason: tooLong }), fieldError('reason', '请填写原因（1–200 字符）'))
+  assert.equal(JSON.stringify(await api.listAdminProducts({ page_size: 100 })), beforeProducts)
   await api.takedownProduct(products[0].id, { action: 'force_off', reason })
-  await api.takedownProduct(products[0].id, { action: 'restore', reason })
-  await assert.rejects(api.deleteAdminProduct(products[1].id, { reason: tooLong }), (error) => error.code === 9001)
+  await api.takedownProduct(products[0].id, { action: 'restore', reason: '' })
   assert.equal((await api.deleteAdminProduct(products[1].id, { reason })).deleted, true)
   console.log('CSV/XLSX mock：首表/行号/部分成功/共享状态/1000-1001/坏文件/取消/超时、原因码点边界测试通过。')
   console.log('注意：Worker 消息由 Node 模拟；不验证真实浏览器，也不验证 ZIP 炸弹、内存或 XML 实体安全。')

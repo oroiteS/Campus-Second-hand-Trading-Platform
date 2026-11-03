@@ -89,16 +89,16 @@ export function mockUploadImage(
     const user = requireVerifiedSession()
     if (user.role === 'admin') {
       // 契约：管理员上传一律 409/9003（商品图与聊天图同口径）
-      throw new ApiError(9003, adminUploadMessage(purpose), null)
+      throw new ApiError(9003, adminUploadMessage(purpose), null, 409)
     }
     if (purpose !== 'product' && purpose !== 'image_message') {
       throw new ApiError(9001, '参数校验失败', {
         fields: { purpose: '上传用途无效，仅支持 product / image_message' },
-      })
+      }, 422)
     }
     const fileError = validateUploadFile(file, '图片')
     if (fileError) {
-      throw new ApiError(9001, '参数校验失败', { fields: { file: fileError } })
+      throw new ApiError(9001, '参数校验失败', { fields: { file: fileError } }, 422)
     }
     const id = nextUploadIdSeed++
     const url = await fileToDataUrl(file)
