@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import net from 'node:net'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build } from 'vite'
@@ -307,12 +308,37 @@ const resolvedRoot = await realpath(tmpdir())
 assert.ok(resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-chat-test-'))
 const contexts = []
 let bootstrapDOM
+const originalFetch = Object.getOwnPropertyDescriptor(globalThis, 'fetch')
+const originalXHR = Object.getOwnPropertyDescriptor(globalThis, 'XMLHttpRequest')
+const originalConnect = net.Socket.prototype.connect
+const blockedIO = { fetch: 0, socket: 0, xhr: 0 }
+const blockedFetch = async () => { blockedIO.fetch += 1; throw new Error('测试禁止网络 fetch') }
+function guardWindowIO(w) {
+  const originalOpen = w.XMLHttpRequest.prototype.open
+  const windowFetch = Object.getOwnPropertyDescriptor(w, 'fetch')
+  w.XMLHttpRequest.prototype.open = function () { blockedIO.xhr += 1; throw new Error('测试禁止网络 XMLHttpRequest') }
+  Object.defineProperty(w, 'fetch', { configurable: true, writable: true, value: blockedFetch })
+  return () => {
+    w.XMLHttpRequest.prototype.open = originalOpen
+    if (windowFetch) Object.defineProperty(w, 'fetch', windowFetch)
+    else delete w.fetch
+  }
+}
+let restoreBootstrapIO
 try {
+  globalThis.fetch = blockedFetch
+  net.Socket.prototype.connect = function () { blockedIO.socket += 1; throw new Error('测试禁止网络 Socket.connect') }
   // React DOM 的特性探测发生在首次加载 antd 时；先提供 DOM，避免被前面的 SSR 测试固定成无 DOM 环境。
   const { JSDOM: BootstrapDOM } = await import('jsdom')
   bootstrapDOM = new BootstrapDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
+  restoreBootstrapIO = guardWindowIO(bootstrapDOM.window)
+  await assert.rejects(globalThis.fetch('http://example.invalid'), /测试禁止网络 fetch/)
+  assert.throws(() => new net.Socket().connect({ host: '127.0.0.1', port: 1 }), /测试禁止网络 Socket.connect/)
+  assert.throws(() => new bootstrapDOM.window.XMLHttpRequest().open('GET', 'http://example.invalid'), /测试禁止网络 XMLHttpRequest/)
+  assert.deepEqual(blockedIO, { fetch: 1, socket: 1, xhr: 1 }, '禁网护栏负控全部生效，含本机连接')
   globalThis.window = bootstrapDOM.window
   globalThis.document = bootstrapDOM.window.document
+  globalThis.XMLHttpRequest = bootstrapDOM.window.XMLHttpRequest
   globalThis.getComputedStyle = bootstrapDOM.window.getComputedStyle.bind(bootstrapDOM.window)
   // SSR 运行真实列表组件；测试适配器注入分页数据和既有 presence 状态并捕获子元素 key。
   // 不执行 effect，不证明已挂载客户端中的事件、翻页或 presence 交互。
@@ -545,13 +571,14 @@ try {
   const { JSDOM } = await import('jsdom')
   const { act } = React
   const { Routes, Route } = await import('react-router-dom')
-  const globalNames = ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'getComputedStyle', 'MutationObserver', 'ShadowRoot', 'SVGElement', 'IS_REACT_ACT_ENVIRONMENT', '__b5Transport']
+  const globalNames = ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'getComputedStyle', 'MutationObserver', 'ShadowRoot', 'SVGElement', 'XMLHttpRequest', 'IS_REACT_ACT_ENVIRONMENT', '__b5Transport']
   const savedGlobals = new Map(globalNames.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   try {
     for (const canWrite of [true, false]) {
       const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/chat/501' })
       const w = dom.window
-      for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'ShadowRoot', 'SVGElement']) {
+      const restoreWindowIO = guardWindowIO(w)
+      for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'ShadowRoot', 'SVGElement', 'XMLHttpRequest']) {
         Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: key === 'window' ? w : w[key] })
       }
       globalThis.getComputedStyle = w.getComputedStyle.bind(w)
@@ -615,19 +642,172 @@ try {
         assert.equal(sent.length, canWrite ? 1 : 0)
         if (canWrite) { assert.equal(sent[0].payload.content, '确定性交错消息'); assert.equal(sent[0].payload.conversation_id, 501); assert.ok(w.document.body.textContent.includes('确定性交错消息')) }
       } finally {
-        await act(async () => { reactRoot.unmount(); await nextTurn() })
-        assert.equal(listeners.get('message:error')?.size ?? 0, 0)
-        app.disconnectSocket()
-        app.http.interceptors.response.eject(responseObserver)
-        dom.window.close()
+        try {
+          await act(async () => { reactRoot.unmount(); await nextTurn() })
+          assert.equal(listeners.get('message:error')?.size ?? 0, 0)
+        } finally {
+          app.disconnectSocket()
+          app.http.interceptors.response.eject(responseObserver)
+          restoreWindowIO()
+          dom.window.close()
+        }
       }
     }
+
+    // H0 真实发送 → 用户刷新 H1 → 同 client_msg_id 的写拒绝 → 旧 H1 → 新 H2。
+    // 已读资格存在时 9003 不自动重拉；H2 使用页面按钮，断线用真实 connect 回调。
+    for (const scenario of ['true', 'false', 'duplicate', 'disconnect', 'switch-user']) {
+      const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/chat/501' })
+      const w = dom.window
+      const restoreWindowIO = guardWindowIO(w)
+      for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'ShadowRoot', 'SVGElement', 'XMLHttpRequest']) {
+        Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: key === 'window' ? w : w[key] })
+      }
+      globalThis.getComputedStyle = w.getComputedStyle.bind(w)
+      globalThis.IS_REACT_ACT_ENVIRONMENT = true
+      w.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false } })
+      const transports = [], emissions = [], histories = [], timeline = [], consumed = []
+      globalThis.__b5Transport = () => {
+        const listeners = new Map()
+        const socket = {
+          listeners,
+          on(event, handler) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(handler); return this },
+          off(event, handler) { listeners.get(event)?.delete(handler); return this },
+          emit(event, payload) { emissions.push({ event, payload }); timeline.push(event); return this },
+          removeAllListeners() { listeners.clear(); return this },
+          disconnect() { return this },
+          deliver(event, payload) { const handlers = [...(listeners.get(event) ?? [])]; timeline.push(`in:${event}`); for (const handler of handlers) handler(payload); return handlers.length },
+        }
+        transports.push(socket)
+        return socket
+      }
+      const { createRoot } = await import('react-dom/client')
+      const app = await import(pathToFileURL(join(domDir, 'entry.js')).href + `?send-case=${scenario}`)
+      app.useAuthStore.getState().setAuth('send-token', user)
+      const observer = app.http.interceptors.response.use((response) => { consumed.push(response.config); return response })
+      app.http.defaults.adapter = (config) => {
+        const response = (data) => ({ data: { code: 0, message: 'ok', data }, status: 200, statusText: 'OK', headers: {}, config })
+        if (config.url === '/conversations/501/messages') {
+          const pending = deferred()
+          histories.push({ ...pending, response, config })
+          timeline.push(`H${histories.length - 1}`)
+          return pending.promise
+        }
+        if (config.url === '/conversations') return Promise.resolve(response({ items: [], page: 1, pages: 1, total: 0, page_size: 100 }))
+        throw new Error(`unexpected HTTP request: ${config.method} ${config.url}`)
+      }
+      app.connectSocket('send-token')
+      const oldSocket = transports[0]
+      assert.equal(oldSocket.deliver('connect'), 1)
+      const reactRoot = createRoot(w.document.getElementById('root'))
+      const page = (canWrite, items = []) => ({ items, page: 1, page_size: 20, pages: 1, total: items.length, can_write: canWrite })
+      const sent = () => emissions.filter((item) => item.event === 'message:send')
+      const refresh = () => [...w.document.querySelectorAll('button')].find((button) => button.textContent.replace(/\s/g, '') === '刷新会话')
+      const input = async (text) => {
+        const textarea = w.document.querySelector('textarea')
+        assert.ok(textarea)
+        const setter = Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype, 'value').set
+        await act(async () => { setter.call(textarea, text); textarea.dispatchEvent(new w.Event('input', { bubbles: true })); await nextTurn() })
+      }
+      try {
+        await act(async () => { reactRoot.render(React.createElement(MemoryRouter, { initialEntries: ['/chat/501'] }, React.createElement(Routes, null, React.createElement(Route, { path: '/chat/:id', element: React.createElement(app.ChatWindowPage) })))); await nextTurn() })
+        assert.equal(histories.length, 1, '初始 H0 已发出')
+        await act(async () => { histories[0].resolve(histories[0].response(page(true))); await nextTurn() })
+        await input('首次真实发送')
+        assert.equal(w.document.querySelector('button.chat-window__send').disabled, false, 'H0 可发送正控')
+        await act(async () => { w.document.querySelector('button.chat-window__send').click(); await nextTurn() })
+        assert.equal(sent().length, 1)
+        const payload = sent()[0].payload
+        assert.equal(payload.content, '首次真实发送')
+        assert.equal(payload.conversation_id, 501)
+        assert.ok(payload.client_msg_id)
+        assert.ok(w.document.body.textContent.includes('首次真实发送'))
+        assert.ok(refresh())
+        await act(async () => { refresh().click(); await nextTurn() })
+        assert.equal(histories.length, 2, '用户刷新已发出 H1')
+        const rejection = { code: 9003, message: '写入被拒绝', conversation_id: 501, client_msg_id: payload.client_msg_id }
+        await act(async () => { assert.equal(oldSocket.deliver('message:error', rejection), 1); await nextTurn() })
+        assert.equal(histories.length, 2, '已可读时写拒绝不会自动发出 H2')
+        assert.ok(w.document.body.textContent.includes('当前暂不可发送'))
+        assert.ok(w.document.body.textContent.includes('发送结果待确认'))
+        await input('不得自动发送')
+        assert.equal(w.document.querySelector('button.chat-window__send').disabled, true)
+        if (scenario === 'duplicate') {
+          await act(async () => { assert.equal(oldSocket.deliver('message:error', rejection), 1); await nextTurn() })
+          assert.equal(sent().length, 1, '重复拒绝不得重发')
+        }
+        if (scenario === 'disconnect' || scenario === 'switch-user') {
+          await act(async () => { app.disconnectSocket(); await nextTurn() })
+          assert.equal(oldSocket.deliver('message:error', rejection), 0, '旧连接监听已移除')
+        }
+        if (scenario === 'switch-user') {
+          await act(async () => { app.useAuthStore.getState().setAuth('new-user-token', { ...user, id: 1010 }); await nextTurn() })
+          assert.equal(histories.length, 3, '新身份重新挂载并发出自己的历史')
+          assert.ok(!w.document.body.textContent.includes('首次真实发送'), '新身份不展示旧消息')
+        }
+        const staleMessage = { id: 777, sender_id: 1002, content_type: 'text', content: '旧 H1 不得出现', image: null, created_at: '2026-01-01T00:00:00Z', read_at: null }
+        await act(async () => { histories[1].resolve(histories[1].response(page(true, [staleMessage]))); await nextTurn() })
+        assert.ok(consumed.includes(histories[1].config), '旧 H1 经过真实 axios 响应链')
+        assert.ok(!w.document.body.textContent.includes('旧 H1 不得出现'))
+        assert.equal(sent().length, 1, '错误、断线或旧响应均不触发自动重发')
+        if (scenario === 'disconnect' || scenario === 'switch-user') {
+          if (scenario === 'switch-user') {
+            await act(async () => { app.connectSocket('new-user-token'); assert.equal(transports[1].deliver('connect'), 1); await nextTurn() })
+            assert.equal(histories.length, 4, '新身份连接触发新世代历史')
+            await act(async () => { histories[2].resolve(histories[2].response(page(true, [staleMessage]))); await nextTurn() })
+            assert.ok(consumed.includes(histories[2].config))
+            assert.ok(!w.document.body.textContent.includes('旧 H1 不得出现'))
+          } else {
+            await act(async () => { app.connectSocket('send-token'); assert.equal(transports[1].deliver('connect'), 1); await nextTurn() })
+            assert.equal(histories.length, 3, '真实重连回调发出 H2')
+          }
+        } else {
+          assert.ok(refresh(), '写拒绝后页面提供刷新按钮')
+          await act(async () => { refresh().click(); await nextTurn() })
+          assert.equal(histories.length, 3, '用户刷新发出 H2')
+        }
+        const latest = histories.at(-1)
+        await act(async () => { latest.resolve(latest.response(page(scenario !== 'false'))); await nextTurn() })
+        assert.equal(sent().length, 1, 'H2 不得重发旧乐观消息')
+        await input('人工再次发送')
+        const send = w.document.querySelector('button.chat-window__send')
+        assert.equal(send.disabled, scenario === 'false')
+        await act(async () => { send.click(); await nextTurn() })
+        assert.equal(sent().length, scenario === 'false' ? 1 : 2)
+        if (scenario !== 'false') assert.equal(sent()[1].payload.content, '人工再次发送')
+        assert.ok(timeline.indexOf('H0') < timeline.indexOf('message:send'))
+        assert.ok(timeline.indexOf('message:send') < timeline.indexOf('H1'))
+        assert.ok(timeline.indexOf('H1') < timeline.indexOf('in:message:error'))
+        assert.ok(timeline.indexOf('in:message:error') < timeline.indexOf('H2'))
+      } finally {
+        try {
+          await act(async () => { reactRoot.unmount(); await nextTurn() })
+          for (const socket of transports) assert.equal(socket.listeners.get('message:error')?.size ?? 0, 0)
+        } finally {
+          app.disconnectSocket()
+          app.http.interceptors.response.eject(observer)
+          restoreWindowIO()
+          dom.window.close()
+        }
+      }
+    }
+    console.log('真实页面 SEND 9003 与旧历史交错：新 true/false、重复拒绝、断线和切号通过。')
   } finally {
     for (const [key, descriptor] of savedGlobals) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key] }
   }
-  console.log('真实 ChatWindowPage JOIN 9003 / H1 迟到 / H2 true 与 false 的 jsdom 确定性交错通过。')
+  assert.deepEqual(blockedIO, { fetch: 1, socket: 1, xhr: 1 }, '除主动负控外不得有网络调用')
+  console.log('真实 ChatWindowPage JOIN 9003 / H1 迟到 / H2 true 与 false 的 jsdom 确定性交错通过；全局禁网护栏负控通过。')
 } finally {
-  for (const ctx of contexts) ctx.disconnectSocket()
-  bootstrapDOM?.window.close()
-  if (resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-chat-test-')) await rm(resolvedTemp, { recursive: true })
+  try {
+    for (const ctx of contexts) ctx.disconnectSocket()
+    restoreBootstrapIO?.()
+    bootstrapDOM?.window.close()
+  } finally {
+    net.Socket.prototype.connect = originalConnect
+    if (originalFetch) Object.defineProperty(globalThis, 'fetch', originalFetch)
+    else delete globalThis.fetch
+    if (originalXHR) Object.defineProperty(globalThis, 'XMLHttpRequest', originalXHR)
+    else delete globalThis.XMLHttpRequest
+    if (resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-chat-test-')) await rm(resolvedTemp, { recursive: true })
+  }
 }
