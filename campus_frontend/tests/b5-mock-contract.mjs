@@ -96,6 +96,24 @@ try {
     return true
   }
   const fieldError = (field, message) => errorIs(422, 9001, '参数校验失败', { fields: { [field]: message } })
+  // 仅 Node 中直接调用受保护 mock；不代表路由守卫允许普通游客到达该路径。
+  const authenticatedSchools = await api.listSchools()
+  const redirects = []
+  window.location.assign = (path) => redirects.push(path)
+  window.location.pathname = '/login'
+  api.useAuthStore.setState({ token: null, user: null })
+  await assert.rejects(api.listSchools(), errorIs(401, 1001, '令牌缺失或无效', null))
+  assert.equal(api.useAuthStore.getState().token, null)
+  assert.equal(api.useAuthStore.getState().user, null)
+  assert.deepEqual(redirects, [])
+  window.location.pathname = '/admin'
+  api.useAuthStore.setState({ token: 'stale-token-without-user', user: null })
+  await assert.rejects(api.createSchool({ name: '', multi_campus: false }), errorIs(401, 1001, '令牌缺失或无效', null))
+  assert.equal(api.useAuthStore.getState().token, null)
+  assert.equal(api.useAuthStore.getState().user, null)
+  assert.deepEqual(redirects, ['/login'])
+  api.useAuthStore.setState({ token: 'mock-test-token', user: admin })
+  assert.deepEqual(await api.listSchools(), authenticatedSchools)
   const schoolsBefore = await api.listSchools()
   const multi = schoolsBefore.find((school) => school.multi_campus && school.campuses.length)
   const other = schoolsBefore.find((school) => school.id !== multi?.id)

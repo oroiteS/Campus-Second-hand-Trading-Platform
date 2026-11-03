@@ -95,7 +95,7 @@ export function getMockCurrentUser(): UserProfile | null {
  */
 function sessionMissing(): never {
   handleTokenInvalid()
-  throw new ApiError(1001, '令牌缺失或无效', null)
+  throw new ApiError(1001, '令牌缺失或无效', null, 401)
 }
 
 /** 深拷贝用户资料（含嵌套可空对象），避免 mock 内部状态被外部改动 */
