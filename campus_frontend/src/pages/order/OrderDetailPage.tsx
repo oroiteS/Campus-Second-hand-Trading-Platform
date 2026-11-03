@@ -61,7 +61,7 @@ export function OrderDetailPage() {
 }
 
 // 将首次读取和重试共用同一请求世代；结果不得跨身份或失效的组件提交。
-export function createOrderDetailLoader<T>(load: () => Promise<T>, identity: () => number, start: () => void, success: (data: T) => void, failure: (error: unknown) => void, finish: () => void) {
+function createOrderDetailLoader<T>(load: () => Promise<T>, identity: () => number, start: () => void, success: (data: T) => void, failure: (error: unknown) => void, finish: () => void) {
   let sequence = 0
   const owner = identity()
   return {
