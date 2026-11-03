@@ -13,7 +13,10 @@ interface ChatUnreadState {
   /** conversationId → 未读数 */
   counts: Record<number, number>
   readable: Record<number, boolean>
+  /** 未读全量快照版本，包括计数变化与可读资格变化。 */
   revision: number
+  /** 列表及历史观测的可读资格版本，不因未读计数变化而失效。 */
+  readableRevision: number
   authorize: (conversationId: number) => void
   suspend: () => void
   deny: (conversationId: number) => void
@@ -27,17 +30,18 @@ export const useChatUnreadStore = create<ChatUnreadState>()((set) => ({
   counts: {},
   readable: {},
   revision: 0,
-  authorize: (conversationId) => set((state) => state.readable[conversationId] === true ? state : ({ readable: { ...state.readable, [conversationId]: true }, revision: state.revision + 1 })),
+  readableRevision: 0,
+  authorize: (conversationId) => set((state) => state.readable[conversationId] === true ? state : ({ readable: { ...state.readable, [conversationId]: true }, revision: state.revision + 1, readableRevision: state.readableRevision + 1 })),
   suspend: () => {
     pendingReadableChecks.clear()
     set((state) => ({ counts: {}, readable: Object.fromEntries(
       Object.entries(state.readable).filter(([, allowed]) => !allowed),
-    ), revision: state.revision + 1 }))
+    ), revision: state.revision + 1, readableRevision: state.readableRevision + 1 }))
   },
   deny: (conversationId) => set((state) => {
     const counts = { ...state.counts }
     delete counts[conversationId]
-    return { counts, readable: { ...state.readable, [conversationId]: false }, revision: state.revision + 1 }
+    return { counts, readable: { ...state.readable, [conversationId]: false }, revision: state.revision + 1, readableRevision: state.readableRevision + 1 }
   }),
   applySnapshot: (revision, counts) => {
     let applied = false
@@ -62,7 +66,7 @@ export const useChatUnreadStore = create<ChatUnreadState>()((set) => ({
     }),
   reset: () => {
     pendingReadableChecks.clear()
-    set((state) => ({ counts: {}, readable: {}, revision: state.revision + 1 }))
+    set((state) => ({ counts: {}, readable: {}, revision: state.revision + 1, readableRevision: state.readableRevision + 1 }))
   },
 }))
 
@@ -75,11 +79,11 @@ export function recheckUnknownConversation(
 ): void {
   const state = useChatUnreadStore.getState()
   if (state.readable[conversationId] !== undefined || pendingReadableChecks.has(conversationId)) return
-  const revision = state.revision
+  const revision = state.readableRevision
   const ticket = Symbol()
   pendingReadableChecks.set(conversationId, ticket)
   void Promise.resolve().then(readHistory).then((result) => {
-    if (!isCurrent() || useChatUnreadStore.getState().revision !== revision || pendingReadableChecks.get(conversationId) !== ticket) return
+    if (!isCurrent() || useChatUnreadStore.getState().readableRevision !== revision || pendingReadableChecks.get(conversationId) !== ticket) return
     if (result === 'readable') {
       useChatUnreadStore.getState().authorize(conversationId)
       afterAuthorized()

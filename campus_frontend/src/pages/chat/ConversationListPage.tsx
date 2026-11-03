@@ -26,7 +26,7 @@ const PAGE_SIZE = 20
 export function ConversationListPage() {
   const phase = useAuthPhase()
   const identityVersion = useAuthStore((state) => state.identityVersion)
-  const readableRevision = useChatUnreadStore((state) => state.revision)
+  const readableRevision = useChatUnreadStore((state) => state.readableRevision)
   const location = useLocation()
 
   // 页面入口守卫（与路由层 RequireStudent 双层拦截；管理员无聊天能力 → 403）
@@ -47,7 +47,7 @@ function ConversationList() {
   const [page, setPage] = useState(1)
   const meId = useAuthStore((s) => s.user?.id ?? null)
   const readable = useChatUnreadStore((state) => state.readable)
-  const readableRevision = useChatUnreadStore((state) => state.revision)
+  const readableRevision = useChatUnreadStore((state) => state.readableRevision)
 
   const fetchPage = useCallback((): Promise<Paginated<ConversationSummary>> => {
     return listConversations(page, PAGE_SIZE)
@@ -130,7 +130,7 @@ function ConversationList() {
     const unsubPresence = onSocketEvent(WS_EVENTS.PRESENCE, (payload) => {
       if (!isSocketConnected() || !effectiveItemsRef.current.some((conv) => conv.peer.id === payload.user_id &&
           useChatUnreadStore.getState().readable[conv.id] === true)) return
-      const received = { online: payload.online, observedAt: Date.now(), revision: useChatUnreadStore.getState().revision }
+      const received = { online: payload.online, observedAt: Date.now(), revision: useChatUnreadStore.getState().readableRevision }
       setPresence((prev) => ({ ...prev, [payload.user_id]: received }))
     })
     const offDisconnect = onSocketDisconnect(() => { setPresence({}); setLive(null) })
