@@ -98,6 +98,45 @@ for (const operation of ['addOne', 'clearOne']) {
   assert.equal(store.getState().counts[1], 3)
 }
 
+// A/B 不同会话的授权与拒绝必须隔离；同时在途的合法结果各自落地。
+for (const outcome of ['readable', 'not-found']) {
+  store.getState().reset()
+  const a = deferred(), b = deferred()
+  const refreshed = []
+  let attempts = 0
+  recheckUnknownConversation(101, () => { attempts += 1; return a.promise }, () => true, () => refreshed.push(101))
+  recheckUnknownConversation(102, () => { attempts += 1; return b.promise }, () => true, () => refreshed.push(102))
+  await nextTurn()
+  b.resolve(outcome)
+  await nextTurn()
+  a.resolve('readable')
+  await nextTurn()
+  assert.equal(store.getState().readable[101], true)
+  assert.equal(store.getState().readable[102], outcome === 'readable')
+  assert.deepEqual(refreshed, outcome === 'readable' ? [102, 101] : [101])
+  assert.equal(attempts, 2)
+}
+
+// 断线清除 A 旧票据；旧响应不能覆盖新票据或删除其去重登记。
+store.getState().reset()
+const beforeDisconnect = deferred(), afterReconnect = deferred()
+let reconnectReads = 0, reconnectRefreshes = 0
+recheckUnknownConversation(103, () => beforeDisconnect.promise, () => true, () => { throw new Error('旧连接不得授权') })
+await nextTurn()
+store.getState().suspend()
+recheckUnknownConversation(103, () => { reconnectReads += 1; return afterReconnect.promise }, () => true, () => { reconnectRefreshes += 1 })
+await nextTurn()
+beforeDisconnect.resolve('readable')
+await nextTurn()
+recheckUnknownConversation(103, () => { reconnectReads += 1; return Promise.resolve('readable') }, () => true, () => {})
+await nextTurn()
+assert.equal(reconnectReads, 1)
+assert.equal(store.getState().readable[103], undefined)
+afterReconnect.resolve('readable')
+await nextTurn()
+assert.equal(store.getState().readable[103], true)
+assert.equal(reconnectRefreshes, 1)
+
 // 未知事件只触发一次重查；404 确证后在途旧 200 和迟到事件均不复活。
 store.getState().reset()
 let result = deferred()

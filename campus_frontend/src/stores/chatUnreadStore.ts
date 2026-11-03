@@ -79,11 +79,12 @@ export function recheckUnknownConversation(
 ): void {
   const state = useChatUnreadStore.getState()
   if (state.readable[conversationId] !== undefined || pendingReadableChecks.has(conversationId)) return
-  const revision = state.readableRevision
   const ticket = Symbol()
   pendingReadableChecks.set(conversationId, ticket)
   void Promise.resolve().then(readHistory).then((result) => {
-    if (!isCurrent() || useChatUnreadStore.getState().readableRevision !== revision || pendingReadableChecks.get(conversationId) !== ticket) return
+    // 仅同一会话的状态变更使重查失效；断线和切号的 suspend/reset 会清除票据。
+    // 其他会话授权或拒绝不得使本次合法结果静默丢失。
+    if (!isCurrent() || useChatUnreadStore.getState().readable[conversationId] !== undefined || pendingReadableChecks.get(conversationId) !== ticket) return
     if (result === 'readable') {
       useChatUnreadStore.getState().authorize(conversationId)
       afterAuthorized()
