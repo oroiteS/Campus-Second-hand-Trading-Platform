@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Alert, Button, Card, Form, Input, Modal, Select, Space, Switch, Table, Tag } from 'antd'
 import { createSchool, importSchools, listSchools, updateSchool } from '../../api/admin'
 import { ApiError } from '../../api/http'
@@ -25,6 +25,15 @@ export default function SchoolManagePage() {
   const [open, setOpen] = useState(false)
   const [form] = Form.useForm<Values>()
   const importController = useRef<AbortController | null>(null)
+  const importTableContainer = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const scroll = importTableContainer.current?.querySelector<HTMLElement>('.ant-table-content')
+    if (scroll) {
+      scroll.tabIndex = 0
+      scroll.setAttribute('role', 'region')
+      scroll.setAttribute('aria-label', '学校导入结果表格，可横向滚动')
+    }
+  })
   const generation = useRef(0)
   const multi = Form.useWatch('multi_campus', form)
   const campuses = Form.useWatch('campuses', form) || []
@@ -102,7 +111,7 @@ export default function SchoolManagePage() {
       {USE_MOCK ? <p id="school-import-warning">模拟模式仅处理可信的本地样例文件，不适用于不可信文件；请勿选择来源不明或未经信任的文件。</p> : <p id="school-import-warning">导入中离开页面或请求中断时，结果可能未知；取消等待不代表服务端撤销。请勿重复导入，重新进入后核对学校列表及操作日志。</p>}
       <Space wrap><a href={csvTemplate} download="school-import-template.csv">下载 CSV 模板</a><a href={xlsxTemplate} download="school-import-template.xlsx">下载 XLSX 模板</a><label>选择文件 <input type="file" accept=".csv,.xlsx" aria-describedby="school-import-warning" disabled={busy} onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void upload(file) }} /></label></Space>
       {importError && <Alert type="error" role="alert" message={importError} />}
-      {result && <div><p role="status">共 {result.total_rows} 行，成功 {result.success_count} 行，失败 {result.failure_count} 行</p><Table size="small" pagination={false} rowKey={(row) => String(row.row)} dataSource={result.failures} columns={[{ title: '原始结束行号', dataIndex: 'row' }, { title: '原因', dataIndex: 'reason' }]} scroll={{ x: true }} /></div>}
+      {result && <div ref={importTableContainer}><p role="status">共 {result.total_rows} 行，成功 {result.success_count} 行，失败 {result.failure_count} 行</p><Table size="small" pagination={false} rowKey={(row) => String(row.row)} dataSource={result.failures} columns={[{ title: '原始结束行号', dataIndex: 'row' }, { title: '原因', dataIndex: 'reason' }]} scroll={{ x: true }} /></div>}
     </Card>
     <div className="school-manage__list">{loading ? <p role="status">加载中…</p> : schools.length === 0 ? <p>暂无学校</p> : schools.map(s => <Card key={s.id} className={s.status === 'disabled' ? 'school-manage__disabled' : ''} title={s.name} extra={<Button onClick={() => begin(s)}>编辑</Button>}><p>{s.multi_campus ? '多校区' : '单校区'} · {s.status === 'enabled' ? '启用' : '停用'}</p><p>{s.campuses.map(c => <Tag key={c.id}>{c.name}{c.status === 'disabled' ? '（停用）' : ''}</Tag>)}</p><Switch checked={s.status === 'enabled'} disabled={busy} aria-label={`${s.name}启用状态`} onChange={v => void toggle(s, v)} /></Card>)}</div>
     {error && !loading && <Button onClick={() => void load()}>重试加载</Button>}
