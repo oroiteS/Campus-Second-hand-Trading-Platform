@@ -558,7 +558,7 @@ export function mockCreateOrder(body: OrderCreateInput): Promise<OrderDetail> {
       throw new ApiError(9001, '参数校验失败', { fields: { body: '请提供有效的请求体' } }, 422)
     }
     body = request as OrderCreateInput
-    if (!Number.isInteger(body.product_id) || body.product_id <= 0) {
+    if (!Number.isInteger(body.product_id)) {
       throw new ApiError(9001, '参数校验失败', { fields: { product_id: '请提供有效的商品 ID' } }, 422)
     }
     const product = findProduct(body.product_id)
