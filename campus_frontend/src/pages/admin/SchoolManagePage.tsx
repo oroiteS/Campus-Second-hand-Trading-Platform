@@ -79,8 +79,18 @@ export default function SchoolManagePage() {
       await load()
     } catch (e) {
       if (!isCurrent()) return
-      const detail = e instanceof ApiError && e.code === 6001 ? `6001：文件解析失败、表头错误或数据超过 1000 行。${e.message}` : e instanceof ApiError && e.code === 9001 ? `9001：文件大小或参数不符合要求。${e.message}` : e instanceof Error ? e.message : '导入请求未完成'
-      setImportError(USE_MOCK ? detail : `${detail} 导入结果可能未知，请勿重复导入；请刷新学校列表并查看操作日志核查。`)
+      const status = e instanceof ApiError && 'status' in e && typeof e.status === 'number' ? e.status : undefined
+      if (e instanceof ApiError && status === 422 && e.code === 6001) {
+        setImportError(`6001：${e.message}`)
+      } else if (e instanceof ApiError && status === 422 && e.code === 9001) {
+        const data = e.data
+        const fields = data && typeof data === 'object' && 'fields' in data ? data.fields : undefined
+        const fileError = fields && typeof fields === 'object' && 'file' in fields && typeof fields.file === 'string' ? fields.file : ''
+        setImportError(`9001：${e.message}${fileError ? `：${fileError}` : ''}`)
+      } else {
+        const detail = e instanceof Error ? e.message : '导入请求未完成'
+        setImportError(`${detail} 导入结果可能未知，请勿重复导入；请刷新学校列表${USE_MOCK ? '' : '并查看操作日志'}核查。`)
+      }
     } finally {
       if (importController.current === controller) { importController.current = null; setBusy(false) }
     }
