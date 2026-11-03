@@ -305,7 +305,7 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
             status={fieldErrors.deal_place ? 'error' : undefined}
           />
           <p id="checkout-deal-place-hint" className="form-field__hint">
-            线下面交地点，0–{DEAL_PLACE_MAX} 字符（{dealPlace.length}/{DEAL_PLACE_MAX}）。请勿填写个人敏感信息。
+            线下面交地点，0–{DEAL_PLACE_MAX} 字符（{Array.from(dealPlace).length}/{DEAL_PLACE_MAX}）。请勿填写个人敏感信息。
           </p>
           {fieldErrors.deal_place && (
             <p id="checkout-deal-place-error" className="form-field__error" role="alert">
@@ -335,7 +335,7 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
             status={fieldErrors.buyer_remark ? 'error' : undefined}
           />
           <p id="checkout-buyer-remark-hint" className="form-field__hint">
-            给卖家的留言，0–{BUYER_REMARK_MAX} 字符（{buyerRemark.length}/{BUYER_REMARK_MAX}）。请勿填写个人敏感信息。
+            给卖家的留言，0–{BUYER_REMARK_MAX} 字符（{Array.from(buyerRemark).length}/{BUYER_REMARK_MAX}）。请勿填写个人敏感信息。
           </p>
           {fieldErrors.buyer_remark && (
             <p id="checkout-buyer-remark-error" className="form-field__error" role="alert">

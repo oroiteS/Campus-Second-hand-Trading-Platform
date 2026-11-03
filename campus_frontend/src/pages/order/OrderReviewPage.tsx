@@ -274,8 +274,6 @@ function OrderReview({ orderId }: { orderId: number }) {
                   id="review-content"
                   rows={4}
                   value={content}
-                  maxLength={CONTENT_MAX}
-                  showCount
                   onChange={(e) => {
                     setContent(e.target.value)
                     setContentError(null)
@@ -287,7 +285,7 @@ function OrderReview({ orderId }: { orderId: number }) {
                   status={contentError ? 'error' : undefined}
                 />
                 <p id="review-content-hint" className="form-field__hint">
-                  0–{CONTENT_MAX} 字符，可描述商品成色与交易体验。请勿填写个人敏感信息。
+                  0–{CONTENT_MAX} 字符（{Array.from(content).length}/{CONTENT_MAX}），可描述商品成色与交易体验。请勿填写个人敏感信息。
                 </p>
                 {contentError && (
                   <p id="review-content-error" className="form-field__error" role="alert">

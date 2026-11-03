@@ -1,6 +1,6 @@
 // mock/validator 单进程测试；非浏览器 UI、真实 HTTP、MySQL utf8mb4 或代理验收。
 import assert from 'node:assert/strict'
-import { mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -14,11 +14,11 @@ try {
   const entry = join(temp, 'entry.ts')
   await writeFile(entry, [
     `import ${JSON.stringify(join(root, 'src/api/mock/auth.ts'))}`,
-    `export { validateTitle } from ${JSON.stringify(join(root, 'src/utils/validators.ts'))}`,
+    `export { validateTitle, validateDealPlaceOptional, validateBuyerRemarkOptional, validateReviewContentOptional } from ${JSON.stringify(join(root, 'src/utils/validators.ts'))}`,
     `export { allMockProducts, mockCreateProduct, mockUpdateProduct, mockGetProduct } from ${JSON.stringify(join(root, 'src/api/mock/products.ts'))}`,
-    `export { allMockOrders, mockCreateOrder, mockGetOrder } from ${JSON.stringify(join(root, 'src/api/mock/orders.ts'))}`,
+    `export { allMockOrders, mockCreateOrder, mockGetOrder, mockReviewOrder } from ${JSON.stringify(join(root, 'src/api/mock/orders.ts'))}`,
     `export { mockUploadImage, findMockUpload } from ${JSON.stringify(join(root, 'src/api/mock/uploads.ts'))}`,
-    `export { lookupProfileForPublic } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
+    `export { lookupProfileForPublic, reviewsByUser, MOCK_ACCOUNTS, MOCK_SELLERS } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
     `export { useAuthStore } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
   ].join('\n'))
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
@@ -80,9 +80,43 @@ try {
       assert.equal(updated.title, title)
       assert.equal((await api.mockGetProduct(initial.id)).title, title)
     }
+    // 码点边界含非 BMP 和组合字符（组合符单独计数），不规范化原文。
+    const values = (n) => '😀'.repeat(n - 3) + 'e\u0301中'
+    for (const [validator, limit, message] of [
+      [api.validateDealPlaceOptional, 50, '交易地点不得超过 50 字符'],
+      [api.validateBuyerRemarkOptional, 200, '买家备注不得超过 200 字符'],
+      [api.validateReviewContentOptional, 500, '评价内容不得超过 500 字符'],
+    ]) {
+      assert.equal(Array.from(values(limit)).length, limit)
+      assert.equal(validator(values(limit)), null)
+      assert.equal(validator(values(limit + 1)), message)
+    }
+    const snapshot = () => JSON.stringify({ orders: api.allMockOrders(), products: api.allMockProducts(), reviews: [...api.reviewsByUser], accounts: api.MOCK_ACCOUNTS, sellers: api.MOCK_SELLERS, upload: api.findMockUpload(image.id) })
+    const rejectField = async (call, field, message) => {
+      const before = snapshot()
+      await assert.rejects(call(), (error) => {
+        assert.deepEqual({ status: error.status, code: error.code, message: error.message, data: error.data },
+          { status: 422, code: 9001, message: '参数校验失败', data: { fields: { [field]: message } } })
+        return true
+      })
+      assert.equal(snapshot(), before, `${field}: observable state must not change`)
+    }
+    for (const content of [42, [], {}]) {
+      await rejectField(() => api.mockReviewOrder(1003, { rating: 5, content }), 'content', '评价内容须为字符串')
+    }
+    await rejectField(() => api.mockReviewOrder(1003, { rating: 5, content: values(501) }), 'content', '评价内容不得超过 500 字符')
+    const reviewText = values(500)
+    const review = await api.mockReviewOrder(1003, { rating: 5, content: reviewText })
+    assert.equal(review.content, reviewText)
+    assert.equal((await api.mockGetOrder(1003)).review.content, reviewText)
+    assert.equal(api.reviewsByUser.get(3003).at(-1).content, reviewText)
+
     const final = await api.mockUpdateProduct(initial.id, { ...body, title: exact50 })
     api.useAuthStore.getState().setAuth('buyer-token', structuredClone(api.lookupProfileForPublic(3001)))
-    const deal_place = ' 图书馆\nA ', buyer_remark = ' 请联系\n谢谢 '
+    const orderBase = { product_id: final.id, expected_price: final.price }
+    await rejectField(() => api.mockCreateOrder({ ...orderBase, deal_place: values(51) }), 'deal_place', '交易地点不得超过 50 字符')
+    await rejectField(() => api.mockCreateOrder({ ...orderBase, buyer_remark: values(201) }), 'buyer_remark', '买家备注不得超过 200 字符')
+    const deal_place = values(50), buyer_remark = values(200)
     const order = await api.mockCreateOrder({ product_id: final.id, expected_price: final.price, deal_place, buyer_remark })
     assert.equal(order.product.title, exact50)
     assert.equal(order.deal_place, deal_place)
@@ -92,7 +126,16 @@ try {
     assert.equal(loaded.deal_place, deal_place)
     assert.equal(loaded.buyer_remark, buyer_remark)
   } finally { globalThis.setTimeout = nativeTimeout }
-  console.log('商品标题 validator/mock 创建编辑、订单快照原文测试通过；未覆盖 UI 和真实后端。')
+  // 静态检查输入控件和计数，不冒充浏览器交互测试。
+  const reviewPage = await readFile(join(root, 'src/pages/order/OrderReviewPage.tsx'), 'utf8')
+  const reviewControl = reviewPage.match(/<Input\.TextArea[\s\S]*?\/>/)?.[0]
+  assert.ok(reviewControl)
+  assert.doesNotMatch(reviewControl, /maxLength|showCount/)
+  assert.match(reviewPage, /Array\.from\(content\)\.length/)
+  assert.match(reviewPage, /validateReviewContentOptional\(content\)/)
+  const checkoutPage = await readFile(join(root, 'src/pages/order/OrderCheckoutPage.tsx'), 'utf8')
+  for (const name of ['dealPlace', 'buyerRemark']) assert.ok(checkoutPage.includes(`Array.from(${name}).length`))
+  console.log('商品标题与交易文本 validator/mock 边界及原文测试通过；页面仅静态检查，未覆盖浏览器和真实后端。')
 } finally {
   if (resolvedTemp.startsWith(resolvedRoot + sep + 'b5fe-text-test-')) await rm(resolvedTemp, { recursive: true })
 }
