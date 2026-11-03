@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { AxiosError } from 'axios'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { MemoryRouter } from 'react-router-dom'
 import { build } from 'vite'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -21,6 +24,8 @@ try {
   await writeFile(entry, [
     `export { http } from ${JSON.stringify(join(root, 'src/api/http.ts'))}`,
     `export { createOrderDetailLoader } from ${JSON.stringify(join(root, 'src/pages/order/OrderDetailPage.tsx'))}`,
+    `export { createReviewRequestScope, reviewLoadReducer } from ${JSON.stringify(join(root, 'src/pages/order/OrderReviewPage.tsx'))}`,
+    `export { OrderPayPage } from ${JSON.stringify(join(root, 'src/pages/order/OrderPayPage.tsx'))}`,
     `export { payIntent } from ${JSON.stringify(join(root, 'src/api/orders.ts'))}`,
     `export { useAuthStore, setOrderCheckRequired, isOrderCheckRequired } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
   ].join('\n'))
@@ -38,8 +43,58 @@ try {
   globalThis.window = { localStorage: { getItem: (key) => key === 'campus-auth' ? saved : null, setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (key) => flags.get(key) ?? null, setItem: (key, value) => flags.set(key, value), removeItem: (key) => flags.delete(key) },
     dispatchEvent() {}, location: { pathname: '/orders/checkout', search: '', assign() { redirects += 1 } }, alert() { alerts += 1 } }
-  const { http, payIntent, useAuthStore, setOrderCheckRequired, isOrderCheckRequired, createOrderDetailLoader } = await import(pathToFileURL(join(temp, 'entry.js')).href)
+  const { http, payIntent, useAuthStore, setOrderCheckRequired, isOrderCheckRequired, createOrderDetailLoader, createReviewRequestScope, reviewLoadReducer, OrderPayPage } = await import(pathToFileURL(join(temp, 'entry.js')).href)
+  const notice = '订单操作需双方满足订单所属学校的认证条件；条件满足且订单状态允许时可重试'
+  // 真实页面入口的服务端渲染；SSR 不执行 effect，不能证明客户端支付各状态。
+  for (const url of ['/orders/1/pay', '/orders/invalid/pay']) {
+    const html = renderToStaticMarkup(React.createElement(MemoryRouter, { initialEntries: [url] }, React.createElement(OrderPayPage)))
+    assert.ok(html.includes(notice))
+  }
+  let reviewState = { order: null, loading: true, notFound: false, error: null }
+  reviewState = reviewLoadReducer(reviewState, { type: 'failure', error: '网络错误' })
+  assert.equal(reviewState.error, '网络错误')
+  reviewState = reviewLoadReducer(reviewState, { type: 'start' })
+  assert.equal(reviewState.error, null)
+  const reviewOrderData = { id: 1 }
+  reviewState = reviewLoadReducer(reviewState, { type: 'success', order: reviewOrderData })
+  assert.deepEqual(reviewState, { order: reviewOrderData, loading: false, notFound: false, error: null })
+  reviewState = reviewLoadReducer(reviewState, { type: 'notFound' })
+  assert.deepEqual(reviewState, { order: null, loading: false, notFound: true, error: null })
+  reviewState = reviewLoadReducer(reviewState, { type: 'start' })
+  reviewState = reviewLoadReducer(reviewState, { type: 'success', order: reviewOrderData })
+  assert.equal(reviewState.notFound, false)
+  reviewState = reviewLoadReducer(reviewState, { type: 'failure', error: '读取失败' })
+  assert.equal(reviewState.order, null); assert.equal(reviewState.error, '读取失败')
+  reviewState = reviewLoadReducer(reviewState, { type: 'invalidIdentity' })
+  assert.deepEqual(reviewState, { order: null, loading: false, notFound: false, error: null })
+  let reviewIdentity = 1
+  const reviewScope = createReviewRequestScope(() => reviewIdentity)
+  const firstRead = reviewScope.next()
+  const latestRead = reviewScope.next()
+  assert.equal(firstRead(), false); assert.equal(latestRead(), true)
+  reviewIdentity = 2; assert.equal(latestRead(), false)
+  reviewIdentity = 1; const unmountedRead = reviewScope.next(); reviewScope.invalidate(); assert.equal(unmountedRead(), false)
   const deferred = () => { let resolve, reject; const promise = new Promise((ok, fail) => { resolve = ok; reject = fail }); return { promise, resolve, reject } }
+  // 使用页面的实际世代守卫与 reducer 控制回包顺序；不是 React 挂载测试。
+  const scope = createReviewRequestScope(() => reviewIdentity)
+  const readReview = (request) => {
+    const current = scope.next()
+    reviewState = reviewLoadReducer(reviewState, { type: 'start' })
+    return request.promise.then((order) => { if (current()) reviewState = reviewLoadReducer(reviewState, { type: 'success', order }) },
+      () => { if (current()) reviewState = reviewLoadReducer(reviewState, { type: 'failure', error: '请求失败' }) })
+  }
+  const oldReview = deferred(); const oldReviewRun = readReview(oldReview)
+  const newReview = deferred(); const newReviewRun = readReview(newReview)
+  newReview.reject(new Error('network')); await newReviewRun
+  oldReview.resolve({ id: 99 }); await oldReviewRun
+  assert.equal(reviewState.error, '请求失败'); assert.equal(reviewState.order, null)
+  const retryReview = deferred(); const retryReviewRun = readReview(retryReview)
+  retryReview.resolve(reviewOrderData); await retryReviewRun
+  assert.equal(reviewState.order, reviewOrderData); assert.equal(reviewState.error, null)
+  const staleReview = deferred(); const staleReviewRun = readReview(staleReview)
+  reviewIdentity = 2; staleReview.resolve({ id: 99 }); await staleReviewRun
+  assert.equal(reviewState.order, reviewOrderData)
+  reviewIdentity = 1
   let identity = 1
   let pending
   const events = []
