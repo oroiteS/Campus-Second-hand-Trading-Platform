@@ -195,7 +195,7 @@ function OrderList() {
 /** 订单概要卡：快照商品 + 金额 + 状态 + 对方展示名；整卡链接进详情（键盘可达） */
 function OrderCard({ order }: { order: OrderSummary }) {
   const [coverFailed, setCoverFailed] = useState(false)
-  const coverUrl = useOrderCover(order.id, order.product.cover?.url ?? null)
+  const cover = useOrderCover(order.id, order.product.cover?.url ?? null)
   return (
     <Link
       to={`/orders/${order.id}`}
@@ -208,10 +208,12 @@ function OrderCard({ order }: { order: OrderSummary }) {
         <span className="order-card__no">{formatDateTime(order.created_at)}</span>
       </div>
       <div className="order-card__body">
-        {coverUrl && !coverFailed ? (
+        {cover.status === 'loading' ? (
+          <span className="order-card__cover-fallback" role="status">封面加载中…</span>
+        ) : cover.status === 'ready' && !coverFailed ? (
           <img
             className="order-card__cover"
-            src={coverUrl}
+            src={cover.url}
             alt={order.product.title ?? '订单封面'}
             loading="lazy"
             decoding="async"

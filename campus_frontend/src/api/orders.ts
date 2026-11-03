@@ -32,7 +32,9 @@ import {
  */
 
 /** 真实模式仍交浏览器请求服务端路径；mock 只在当前身份授权后解析展示数据。 */
-export function useOrderCover(orderId: number, path: string | null): string | null {
+export type OrderCoverState = { status: 'loading' } | { status: 'ready'; url: string } | { status: 'unavailable' }
+
+export function useOrderCover(orderId: number, path: string | null): OrderCoverState {
   const version = useAuthStore((state) => state.identityVersion)
   const token = useAuthStore((state) => state.token)
   const user = useAuthStore((state) => state.user)
@@ -40,21 +42,22 @@ export function useOrderCover(orderId: number, path: string | null): string | nu
   const valid = Number.isSafeInteger(orderId) && orderId > 0 && path === `/api/images/order-covers/${orderId}`
   // 每次输入变化都得到新桶，旧结果即刻不可见；即使 A→B→A 也不会复用旧桶。
   const bucket = useMemo(() => ({ version, token, user, allowed, valid, path }), [version, token, user, allowed, valid, path])
-  const [resolved, setResolved] = useState<{ bucket: object; url: string } | null>(null)
+  const [resolved, setResolved] = useState<{ bucket: object; result: OrderCoverState } | null>(null)
   useEffect(() => {
     if (!USE_MOCK || !allowed || !valid || !path || !token) return
     let current = true
-    void mockReadOrderCover(path).then((url) => {
+    const isCurrent = () => {
       const state = useAuthStore.getState()
-      if (current && state.identityVersion === version && state.token === token && state.user === user && state.user?.auth_status === 'approved' && state.user.status === 'active') {
-        setResolved({ bucket, url })
-      }
-    }).catch(() => { if (current) setResolved(null) })
+      return current && state.identityVersion === version && state.token === token && state.user === user && state.user?.auth_status === 'approved' && state.user.status === 'active'
+    }
+    void mockReadOrderCover(path).then((url) => {
+      if (isCurrent()) setResolved({ bucket, result: { status: 'ready', url } })
+    }).catch(() => { if (isCurrent()) setResolved({ bucket, result: { status: 'unavailable' } }) })
     return () => { current = false }
   }, [bucket, version, token, user, allowed, valid, path])
-  if (!allowed || !valid || !path) return null
-  if (!USE_MOCK) return path
-  return resolved?.bucket === bucket ? resolved.url : null
+  if (!allowed || !valid || !path) return { status: 'unavailable' }
+  if (!USE_MOCK) return { status: 'ready', url: path }
+  return resolved?.bucket === bucket ? resolved.result : { status: 'loading' }
 }
 
 /** POST /api/orders：创建订单（下单即锁商品；自家/非 on_sale → 9003/3001） */
