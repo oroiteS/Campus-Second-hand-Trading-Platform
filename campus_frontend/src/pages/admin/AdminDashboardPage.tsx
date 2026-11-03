@@ -1,30 +1,22 @@
-import { Card, Empty } from 'antd'
-import { Navigate } from 'react-router-dom'
+import { Card } from 'antd'
+import { Link } from 'react-router-dom'
 import { PageHeader } from '../../components/PageHeader'
-import { ForbiddenPage } from '../ForbiddenPage'
 import { useAuthStore } from '../../stores/authStore'
 
-/** 管理后台概览（批次 0 占位）：审核队列 / 用户 / 商品 / 统计等批次 5 上线 */
+const entries = [
+  ['certifications', '认证审核', '处理校园认证申请'],
+  ['users', '用户管理', '查看用户与账号状态'],
+  ['products', '商品处置', '处理商品与待复核队列'],
+  ['schools', '学校管理', '维护学校、校区和导入'],
+  ['categories', '分类管理', '维护商品分类'],
+  ['stats', '数据统计', '查看平台指标与趋势'],
+  ['logs', '操作日志', '查看管理操作记录'],
+] as const
+
 export function AdminDashboardPage() {
   const user = useAuthStore((s) => s.user)
-
-  // 页面入口守卫（与路由层 RequireAdmin 对齐：游客 → 登录页；已登录非管理员 → 403）
-  if (!user) {
-    return <Navigate to="/login" replace />
-  }
-  if (user.role !== 'admin') {
-    return <ForbiddenPage />
-  }
-
-  return (
-    <div>
-      <PageHeader
-        title="管理后台概览"
-        description={`欢迎，${user.display_name}（管理员不具备发布与交易能力）`}
-      />
-      <Card size="small">
-        <Empty description="认证审核、用户与商品处置、统计报表等管理功能将于批次 5 上线" />
-      </Card>
-    </div>
-  )
+  return <section>
+    <PageHeader title="管理后台概览" description={`欢迎，${user?.display_name ?? '管理员'}（管理员不具备发布与交易能力）`} />
+    <div className="admin-page-grid">{entries.map(([path, title, description]) => <Card key={path} title={<Link to={`/admin/${path}`}>{title}</Link>}>{description}</Card>)}</div>
+  </section>
 }

@@ -4,6 +4,13 @@ import { UserLayout } from '../layouts/UserLayout'
 import { GuestOnly, RequireAdmin, RequireAuth, RequireStudent, RequireVerified } from './guards'
 import {
   AdminDashboardPage,
+  CertificationQueuePage,
+  UserManagePage,
+  ProductDisposePage,
+  SchoolManagePage,
+  CategoryManagePage,
+  StatsPage,
+  AdminLogPage,
   CertificationPage,
   ChatWindowPage,
   ConversationListPage,
@@ -96,7 +103,16 @@ export const router = createBrowserRouter([
     children: [
       {
         element: <AdminLayout />,
-        children: [{ index: true, element: <AdminDashboardPage /> }],
+        children: [
+          { index: true, element: <AdminDashboardPage /> },
+          { path: 'certifications', element: <CertificationQueuePage /> },
+          { path: 'users', element: <UserManagePage /> },
+          { path: 'products', element: <ProductDisposePage /> },
+          { path: 'schools', element: <SchoolManagePage /> },
+          { path: 'categories', element: <CategoryManagePage /> },
+          { path: 'stats', element: <StatsPage /> },
+          { path: 'logs', element: <AdminLogPage /> },
+        ],
       },
     ],
   },
