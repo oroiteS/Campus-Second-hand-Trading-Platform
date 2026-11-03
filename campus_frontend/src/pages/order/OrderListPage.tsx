@@ -1,7 +1,7 @@
 import { Pagination, Result, Segmented, Select } from 'antd'
 import { useCallback, useState } from 'react'
 import { Link, Navigate, useLocation, useSearchParams } from 'react-router-dom'
-import { listOrders } from '../../api/orders'
+import { listOrders, useOrderCover } from '../../api/orders'
 import { OrderStatusTag } from '../../components/OrderStatusTag'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
@@ -195,6 +195,7 @@ function OrderList() {
 /** 订单概要卡：快照商品 + 金额 + 状态 + 对方展示名；整卡链接进详情（键盘可达） */
 function OrderCard({ order }: { order: OrderSummary }) {
   const [coverFailed, setCoverFailed] = useState(false)
+  const coverUrl = useOrderCover(order.id, order.product.cover?.url ?? null)
   return (
     <Link
       to={`/orders/${order.id}`}
@@ -207,10 +208,10 @@ function OrderCard({ order }: { order: OrderSummary }) {
         <span className="order-card__no">{formatDateTime(order.created_at)}</span>
       </div>
       <div className="order-card__body">
-        {order.product.cover && !coverFailed ? (
+        {coverUrl && !coverFailed ? (
           <img
             className="order-card__cover"
-            src={order.product.cover.url}
+            src={coverUrl}
             alt={order.product.title ?? '订单封面'}
             loading="lazy"
             decoding="async"
