@@ -1,4 +1,6 @@
 import { create } from 'zustand'
+import type { ConversationSummary, Paginated } from '../types'
+import type { WsNewMessagePayload } from '../api/socket'
 
 /**
  * 聊天未读角标（客户端全局态，非接口缓存）：
@@ -17,6 +19,8 @@ interface ChatUnreadState {
   revision: number
   /** 列表及历史观测的可读资格版本，不因未读计数变化而失效。 */
   readableRevision: number
+  conversationEpochs: Record<number, number>
+  lifecycleEpoch: number
   authorize: (conversationId: number) => void
   suspend: () => void
   deny: (conversationId: number) => void
@@ -31,17 +35,23 @@ export const useChatUnreadStore = create<ChatUnreadState>()((set) => ({
   readable: {},
   revision: 0,
   readableRevision: 0,
-  authorize: (conversationId) => set((state) => state.readable[conversationId] === true ? state : ({ readable: { ...state.readable, [conversationId]: true }, revision: state.revision + 1, readableRevision: state.readableRevision + 1 })),
+  conversationEpochs: {},
+  lifecycleEpoch: 0,
+  authorize: (conversationId) => set((state) => state.readable[conversationId] === true ? state : ({
+    readable: { ...state.readable, [conversationId]: true }, revision: state.revision + 1, readableRevision: state.readableRevision + 1,
+    conversationEpochs: { ...state.conversationEpochs, [conversationId]: (state.conversationEpochs[conversationId] ?? 0) + 1 },
+  })),
   suspend: () => {
     pendingReadableChecks.clear()
     set((state) => ({ counts: {}, readable: Object.fromEntries(
       Object.entries(state.readable).filter(([, allowed]) => !allowed),
-    ), revision: state.revision + 1, readableRevision: state.readableRevision + 1 }))
+    ), revision: state.revision + 1, readableRevision: state.readableRevision + 1, lifecycleEpoch: state.lifecycleEpoch + 1, conversationEpochs: {} }))
   },
   deny: (conversationId) => set((state) => {
     const counts = { ...state.counts }
     delete counts[conversationId]
-    return { counts, readable: { ...state.readable, [conversationId]: false }, revision: state.revision + 1, readableRevision: state.readableRevision + 1 }
+    return { counts, readable: { ...state.readable, [conversationId]: false }, revision: state.revision + 1, readableRevision: state.readableRevision + 1,
+      conversationEpochs: { ...state.conversationEpochs, [conversationId]: (state.conversationEpochs[conversationId] ?? 0) + 1 } }
   }),
   applySnapshot: (revision, counts) => {
     let applied = false
@@ -66,7 +76,7 @@ export const useChatUnreadStore = create<ChatUnreadState>()((set) => ({
     }),
   reset: () => {
     pendingReadableChecks.clear()
-    set((state) => ({ counts: {}, readable: {}, revision: state.revision + 1, readableRevision: state.readableRevision + 1 }))
+    set((state) => ({ counts: {}, readable: {}, revision: state.revision + 1, readableRevision: state.readableRevision + 1, lifecycleEpoch: state.lifecycleEpoch + 1, conversationEpochs: {} }))
   },
 }))
 
@@ -94,6 +104,84 @@ export function recheckUnknownConversation(
   }).finally(() => {
     if (pendingReadableChecks.get(conversationId) === ticket) pendingReadableChecks.delete(conversationId)
   })
+}
+
+type ListScope = Pick<ChatUnreadState, 'readable' | 'conversationEpochs' | 'lifecycleEpoch'>
+type ListTicket = { sequence: number; lifecycle: number; epochs: Record<number, number> }
+type ListLive = { item: ConversationSummary; epoch: number; order: number }
+type ListPresence = { peerId: number; online: boolean; observedAt: number; epoch: number }
+
+/** 会话列表的私有数据协调器；调用者须在 store 变化时同步 reconcile。 */
+export function createConversationListCoordinator() {
+  let sequence = 0
+  let liveOrder = 0
+  let lifecycle: number | null = null
+  let data: Paginated<ConversationSummary> | null = null
+  let dataEpochs: Record<number, number> = {}
+  let live: Record<number, ListLive> = {}
+  let presence: Record<number, ListPresence> = {}
+  const epoch = (scope: ListScope, id: number) => scope.conversationEpochs[id] ?? 0
+  const permitted = (scope: ListScope, id: number, expected: number) => scope.readable[id] !== false && epoch(scope, id) === expected
+  function reconcile(scope: ListScope): void {
+    if (lifecycle !== scope.lifecycleEpoch) {
+      lifecycle = scope.lifecycleEpoch
+      sequence += 1
+      data = null; dataEpochs = {}; live = {}; presence = {}
+      return
+    }
+    if (data) {
+      const kept = data.items.filter((item) => permitted(scope, item.id, dataEpochs[item.id] ?? 0))
+      if (kept.length !== data.items.length) data = { ...data, items: kept }
+      dataEpochs = Object.fromEntries(kept.map((item) => [item.id, dataEpochs[item.id] ?? 0]))
+    }
+    live = Object.fromEntries(Object.entries(live).filter(([id, entry]) => permitted(scope, Number(id), entry.epoch)))
+    presence = Object.fromEntries(Object.entries(presence).filter(([id, entry]) => scope.readable[Number(id)] === true && permitted(scope, Number(id), entry.epoch)))
+  }
+  const current = (ticket: ListTicket, scope: ListScope) => ticket.sequence === sequence && ticket.lifecycle === scope.lifecycleEpoch && lifecycle === scope.lifecycleEpoch
+  return {
+    reconcile,
+    begin(scope: ListScope): ListTicket {
+      reconcile(scope)
+      return { sequence: ++sequence, lifecycle: scope.lifecycleEpoch, epochs: { ...scope.conversationEpochs } }
+    },
+    resolve(ticket: ListTicket, result: Paginated<ConversationSummary>, scope: ListScope): boolean {
+      if (!current(ticket, scope)) return false
+      const items = result.items.filter((item) => permitted(scope, item.id, ticket.epochs[item.id] ?? 0))
+      data = { ...result, items }
+      dataEpochs = Object.fromEntries(items.map((item) => [item.id, ticket.epochs[item.id] ?? 0]))
+      // 新响应已包含同一或更晚消息时才丢增量；未包含时保留独立会话的在途补丁。
+      for (const item of items) {
+        const patch = live[item.id]?.item.last_message
+        if (patch && item.last_message && item.last_message.message_id >= patch.message_id) delete live[item.id]
+      }
+      reconcile(scope)
+      return true
+    },
+    fail(ticket: ListTicket, scope: ListScope): boolean { return current(ticket, scope) },
+    clear(scope: ListScope): void { lifecycle = scope.lifecycleEpoch; sequence += 1; data = null; dataEpochs = {}; live = {}; presence = {} },
+    clearLive(): void { live = {} },
+    message(payload: WsNewMessagePayload, scope: ListScope): boolean {
+      reconcile(scope)
+      const id = payload.conversation_id
+      if (scope.readable[id] !== true) return false
+      const source = data?.items.find((item) => item.id === id)
+      if (!source) return false
+      const target = live[id]?.item ?? source
+      live = { ...live, [id]: { epoch: epoch(scope, id), order: ++liveOrder, item: { ...target,
+        last_message: { message_id: payload.message_id, sender_id: payload.sender_id, content_type: payload.content_type,
+          content: payload.content, image: payload.image, created_at: payload.created_at }, unread_count: target.unread_count + 1 } } }
+      return true
+    },
+    observe(peerId: number, online: boolean, observedAt: number, scope: ListScope): void {
+      reconcile(scope)
+      for (const item of data?.items ?? []) {
+        if (item.peer.id === peerId && scope.readable[item.id] === true) {
+          presence = { ...presence, [item.id]: { peerId, online, observedAt, epoch: epoch(scope, item.id) } }
+        }
+      }
+    },
+    view() { return { data, live, presence } },
+  }
 }
 
 /** 未读总数（角标展示值） */
