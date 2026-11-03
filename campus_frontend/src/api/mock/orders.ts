@@ -515,10 +515,10 @@ function validateOrderInput(body: OrderCreateInput): void {
   if (typeof price !== 'number' || !Number.isFinite(price) || price < 0.01 || price > 99999.99 || !isWholeCent(price)) {
     fields.expected_price = '请提供有效的确认价格'
   }
-  if (body.deal_place != null && (typeof body.deal_place !== 'string' || body.deal_place.length > 50)) {
+  if (body.deal_place != null && (typeof body.deal_place !== 'string' || Array.from(body.deal_place).length > 50)) {
     fields.deal_place = '交易地点不得超过 50 字符'
   }
-  if (body.buyer_remark != null && (typeof body.buyer_remark !== 'string' || body.buyer_remark.length > 200)) {
+  if (body.buyer_remark != null && (typeof body.buyer_remark !== 'string' || Array.from(body.buyer_remark).length > 200)) {
     fields.buyer_remark = '买家备注不得超过 200 字符'
   }
   if (Object.keys(fields).length > 0) {
@@ -532,7 +532,9 @@ function validateReviewInput(body: ReviewCreateInput): void {
   if (!Number.isInteger(body.rating) || body.rating < 1 || body.rating > 5) {
     fields.rating = '评分须为 1–5 的整数'
   }
-  if (body.content != null && body.content.length > 500) {
+  if (body.content != null && typeof body.content !== 'string') {
+    fields.content = '评价内容须为字符串'
+  } else if (body.content != null && Array.from(body.content).length > 500) {
     fields.content = '评价内容不得超过 500 字符'
   }
   if (Object.keys(fields).length > 0) {

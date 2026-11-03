@@ -25,6 +25,14 @@ try {
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
   await symlink(join(root, 'node_modules'), join(temp, 'node_modules'))
   await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+    // 仅构建期变异 sold 前序，不修改源码。
+    plugins: process.env.B5_MUTATE_SOLD === '1' ? [{ name: 'sold-precedence-mutant', enforce: 'pre', transform(code, id) {
+      if (id === join(root, 'src/api/mock/orders.ts')) {
+        const original = "if (product.status === 'sold') {"
+        assert.ok(code.includes(original))
+        return code.replace(original, "if (false && product.status === 'sold') {")
+      }
+    } }] : [],
     define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('true') },
     build: { ssr: entry, outDir: temp, emptyOutDir: false },
   })
@@ -57,7 +65,10 @@ try {
     ['missing id', { expected_price: 1 }, idError],
     ...[undefined, null, NaN, Infinity, -Infinity, '1', true, [], {}].map((id, i) => [`invalid id ${i}`, { product_id: id }, idError]),
     ['missing product + missing price', { product_id: 999999999 }, { status: 404, code: 9002, message: '商品不存在', data: null }],
-    ...[0, -1].map((id) => [`nonexistent integer id ${id}`, { product_id: id }, { status: 404, code: 9002, message: '商品不存在', data: null }]),
+    ...[0, -1].flatMap((id) => [
+      [`nonexistent integer id ${id}`, { product_id: id }, { status: 404, code: 9002, message: '商品不存在', data: null }],
+      [`nonexistent integer id ${id} with price`, { product_id: id, expected_price: 12 }, { status: 404, code: 9002, message: '商品不存在', data: null }],
+    ]),
     ['JSON toJSON overrides valid input', { product_id: product.id, expected_price: product.price, toJSON() { return { product_id: 999999999 } } }, { status: 404, code: 9002, message: '商品不存在', data: null }],
     ...[undefined, null, NaN, Infinity, -Infinity, '1', true, [], {}, 0, -1, 100000, 1.001].map((price, i) => [`invalid price ${i}`, { product_id: product.id, expected_price: price }, priceError]),
     ['price changed', { product_id: product.id, expected_price: product.price + 1 }, { status: 409, code: 9003, message: '商品价格已变化，请刷新后重新确认', data: null }],
@@ -67,9 +78,20 @@ try {
   assert.ok(own && locked)
   cases.push(['own product + missing price', { product_id: own.id }, { status: 409, code: 9003, message: '不能购买自己发布的商品', data: null }])
   cases.push(['locked + missing price', { product_id: locked.id }, { status: 409, code: 3001, message: '商品已被锁定，请稍后重试', data: null }])
+  const sold = api.allMockProducts().find((p) => p.status === 'sold' && p.schoolId === user.school.id)
+  const offSale = api.allMockProducts().find((p) => p.status === 'off_sale' && p.schoolId === user.school.id)
+  assert.ok(sold && offSale)
+  // 基于已有商品复制一个异校 fixture，确保先于缺价而非因资源不存在得到 404。
+  const foreign = { ...structuredClone(product), id: 999999998, schoolId: user.school.id + 1 }
+  api.allMockProducts().push(foreign)
+  cases.push(['foreign + missing price', { product_id: foreign.id }, { status: 404, code: 9002, message: '商品不存在', data: null }])
+  cases.push(['sold + missing price', { product_id: sold.id }, { status: 409, code: 3001, message: '商品已售出，无法下单', data: null }])
+  cases.push(['off_sale + missing price', { product_id: offSale.id }, { status: 409, code: 3001, message: '商品已下架，无法下单', data: null }])
+  const fixtureUpload = await api.mockUploadImage(new File(['x'], 'order-state.png', { type: 'image/png' }), 'product')
+  const snapshot = () => JSON.stringify({ products: api.allMockProducts(), orders: api.allMockOrders(), upload: api.findMockUpload(fixtureUpload.id) })
   const failures = []
   for (const [label, body, expected] of cases) {
-    const beforeState = JSON.stringify({ products: api.allMockProducts(), orders: api.allMockOrders() })
+    const beforeState = snapshot()
     try {
       let error
       try { await api.mockCreateOrder(body) } catch (caught) { error = caught }
@@ -85,7 +107,7 @@ try {
         assert.deepEqual({ status: error.status, code: error.code, message: error.message, data: error.data }, expected, label)
       }
     } catch (error) { failures.push(`${label}: ${error.message}`) }
-    try { assert.equal(JSON.stringify({ products: api.allMockProducts(), orders: api.allMockOrders() }), beforeState, `${label}: state changed`) }
+    try { assert.ok(snapshot() === beforeState, `${label}: state changed`) }
     catch (error) { failures.push(error.message) }
   }
   // 收集失败直到文件末尾，继续执行成功快照及既有回归。

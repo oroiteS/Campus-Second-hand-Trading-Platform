@@ -257,7 +257,7 @@ export function validateKeywordOptional(value: string): string | null {
 
 /** 交易地点（可空）：0–50 字符自由文本（创建订单） */
 export function validateDealPlaceOptional(value: string): string | null {
-  if (value.length > 50) {
+  if (Array.from(value).length > 50) {
     return '交易地点不得超过 50 字符'
   }
   return null
@@ -265,7 +265,7 @@ export function validateDealPlaceOptional(value: string): string | null {
 
 /** 买家备注（可空）：0–200 字符（创建订单） */
 export function validateBuyerRemarkOptional(value: string): string | null {
-  if (value.length > 200) {
+  if (Array.from(value).length > 200) {
     return '买家备注不得超过 200 字符'
   }
   return null
@@ -273,7 +273,7 @@ export function validateBuyerRemarkOptional(value: string): string | null {
 
 /** 评价内容（可空）：0–500 字符（订单评价） */
 export function validateReviewContentOptional(value: string): string | null {
-  if (value.length > 500) {
+  if (Array.from(value).length > 500) {
     return '评价内容不得超过 500 字符'
   }
   return null
