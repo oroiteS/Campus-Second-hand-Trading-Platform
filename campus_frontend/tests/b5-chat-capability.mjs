@@ -1,5 +1,7 @@
 // 包含共享可读资格、隔离 mock SID 与真实聊天页面的 jsdom 测试；不替代真实浏览器或 Socket.IO 验收。
 // 本地 Node 支持 TypeScript 类型剥离时：node tests/b5-chat-capability.mjs
+// 首个 import 固定 NODE_ENV 默认值，使测试不依赖调用方环境（详见 _env.mjs）。
+import './_env.mjs'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
