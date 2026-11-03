@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Button, Input, Modal, Popconfirm, Select, Space, Table, Tag } from 'antd'
 import { listAdminUsers, listSchools, revokeCertification, setUserStatus } from '../../api/admin'
 import type { components } from '../../api/types'
@@ -18,6 +18,15 @@ export function UserManagePage() {
   const [page, setPage] = useState(1)
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
+  const tableContainer = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const scroll = tableContainer.current?.querySelector<HTMLElement>('.ant-table-content')
+    if (scroll) {
+      scroll.tabIndex = 0
+      scroll.setAttribute('role', 'region')
+      scroll.setAttribute('aria-label', '用户表格，可横向滚动')
+    }
+  })
   const [message, setMessage] = useState('')
   const [revoke, setRevoke] = useState<User | null>(null)
   useEffect(() => { const timer = window.setTimeout(() => { setSearch(keyword); setPage(1) }, 300); return () => window.clearTimeout(timer) }, [keyword])
@@ -40,7 +49,7 @@ export function UserManagePage() {
     </Space>
     {schools.error && <p role="alert">学校加载失败：{schools.error} <Button onClick={schools.retry}>重试</Button></p>}
     {(message || error) && <p role="alert">{message || error} {error && <Button onClick={retry}>重试</Button>}</p>}
-    <div role="region" aria-label="用户表格，可横向滚动" tabIndex={0}>
+    <div ref={tableContainer}>
       <Table<User> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} scroll={{ x: 1200 }} pagination={{ current: page, pageSize: 20, total: data?.total ?? 0, onChange: setPage, showSizeChanger: false }} columns={[
         { title: '展示名', dataIndex: 'display_name' }, { title: '用户名', dataIndex: 'username' }, { title: '学号', dataIndex: 'student_no' },
         { title: '学校', render: (_, row) => row.school?.name ?? '—' }, { title: '角色', render: (_, row) => ROLE_TEXT[row.role] }, { title: '认证状态', render: (_, row) => <Tag>{AUTH_STATUS_TEXT[row.auth_status]}</Tag> },

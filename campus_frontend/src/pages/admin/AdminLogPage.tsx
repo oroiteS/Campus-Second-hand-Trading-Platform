@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { Button, InputNumber, Select, Table, Tag, Tooltip } from 'antd'
 import { listAdminLogs } from '../../api/admin'
 import type { components } from '../../api/types'
@@ -9,6 +9,15 @@ import { ADMIN_LOG_ACTION_TEXT, ADMIN_LOG_TARGET_TEXT } from '../../utils/status
 type Log = components['schemas']['AdminLogItem']
 
 export function AdminLogPage() {
+  const tableContainer = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const scroll = tableContainer.current?.querySelector<HTMLElement>('.ant-table-content')
+    if (scroll) {
+      scroll.tabIndex = 0
+      scroll.setAttribute('role', 'region')
+      scroll.setAttribute('aria-label', '操作日志表格，可横向滚动')
+    }
+  })
   const [target, setTarget] = useState<Log['target_type']>()
   const [operator, setOperator] = useState<number | null>(null)
   const [page, setPage] = useState(1)
@@ -23,7 +32,7 @@ export function AdminLogPage() {
       <InputNumber id="log-operator" min={1} precision={0} value={operator} onChange={value => { setOperator(value); setPage(1) }} />
     </div>
     {error && <div role="alert">{error} <Button onClick={retry}>重试</Button></div>}
-    <div role="region" aria-label="操作日志表格，可横向滚动" tabIndex={0}>
+    <div ref={tableContainer}>
       <Table<Log> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} scroll={{ x: 800 }} locale={{ emptyText: '暂无操作日志' }} pagination={{ current: page, pageSize: 20, total: data?.total ?? 0, onChange: setPage, showSizeChanger: false }} columns={[
         { title: '时间', dataIndex: 'created_at' },
         { title: '操作人', render: (_, row) => row.operator.display_name },
