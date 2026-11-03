@@ -30,7 +30,7 @@ export function UserLayout() {
   const [unreadPending, setUnreadPending] = useState(false)
   const refreshUnreadRef = useRef<(() => void) | null>(null)
   const unreadCounts = useChatUnreadStore((s) => s.counts)
-  const setUnreadCounts = useChatUnreadStore((s) => s.setCounts)
+  const applyUnreadSnapshot = useChatUnreadStore((s) => s.applySnapshot)
   const addUnreadOne = useChatUnreadStore((s) => s.addOne)
   const resetUnread = useChatUnreadStore((s) => s.reset)
   const isLoggedIn = phase !== 'guest'
@@ -60,10 +60,9 @@ export function UserLayout() {
       setUnreadPending(true)
       listConversations(1, CONVERSATIONS_FULL_SCAN_PAGE_SIZE).then((data) => {
         if (cancelled || request !== sequence) return
-        if (revision !== useChatUnreadStore.getState().revision) { refresh(); return }
         const counts: Record<number, number> = {}
         for (const conv of data.items) if (conv.unread_count > 0) counts[conv.id] = conv.unread_count
-        setUnreadCounts(counts)
+        if (!applyUnreadSnapshot(revision, counts)) { refresh(); return }
         setUnreadPending(false)
       }).catch(() => { if (!cancelled && request === sequence) setUnreadPending(true) })
     }
@@ -78,7 +77,7 @@ export function UserLayout() {
       if (refreshUnreadRef.current === refresh) refreshUnreadRef.current = null
       offConnect(); offDisconnect(); document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [isStudent, identityVersion, setUnreadCounts, resetUnread])
+  }, [isStudent, identityVersion, applyUnreadSnapshot, resetUnread])
 
   // 未读角标增量路径：对端新消息 +1（会话窗口内时由窗口 markRead 后清零，两路最终一致）
   useEffect(() => {

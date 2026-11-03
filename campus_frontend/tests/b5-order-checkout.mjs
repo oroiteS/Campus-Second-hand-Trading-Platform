@@ -1,6 +1,6 @@
 // 本测试覆盖 HTTP 拦截、身份代际和前端 in-flight 合并；不替代浏览器未知结果验收。
 import assert from 'node:assert/strict'
-import { mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -8,6 +8,10 @@ import { AxiosError } from 'axios'
 import { build } from 'vite'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+// 源码结构护栏，不模拟 React，不替代路由在途交错与浏览器验证。
+const checkoutSource = await readFile(process.env.CHECKOUT_SOURCE || join(root, 'src/pages/order/OrderCheckoutPage.tsx'), 'utf8')
+assert.match(checkoutSource, /<OrderCheckout key=\{`\$\{identityVersion\}:\$\{searchParams\.get\('productId'\)/)
+assert.match(checkoutSource, /result\.id !== productId/)
 const temp = await mkdtemp(join(tmpdir(), 'b5fe-checkout-test-'))
 const resolvedTemp = await realpath(temp)
 const resolvedRoot = await realpath(tmpdir())
@@ -16,6 +20,7 @@ try {
   const entry = join(temp, 'entry.ts')
   await writeFile(entry, [
     `export { http } from ${JSON.stringify(join(root, 'src/api/http.ts'))}`,
+    `export { createOrderDetailLoader } from ${JSON.stringify(join(root, 'src/pages/order/OrderDetailPage.tsx'))}`,
     `export { payIntent } from ${JSON.stringify(join(root, 'src/api/orders.ts'))}`,
     `export { useAuthStore, setOrderCheckRequired, isOrderCheckRequired } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
   ].join('\n'))
@@ -33,7 +38,24 @@ try {
   globalThis.window = { localStorage: { getItem: (key) => key === 'campus-auth' ? saved : null, setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (key) => flags.get(key) ?? null, setItem: (key, value) => flags.set(key, value), removeItem: (key) => flags.delete(key) },
     dispatchEvent() {}, location: { pathname: '/orders/checkout', search: '', assign() { redirects += 1 } }, alert() { alerts += 1 } }
-  const { http, payIntent, useAuthStore, setOrderCheckRequired, isOrderCheckRequired } = await import(pathToFileURL(join(temp, 'entry.js')).href)
+  const { http, payIntent, useAuthStore, setOrderCheckRequired, isOrderCheckRequired, createOrderDetailLoader } = await import(pathToFileURL(join(temp, 'entry.js')).href)
+  const deferred = () => { let resolve, reject; const promise = new Promise((ok, fail) => { resolve = ok; reject = fail }); return { promise, resolve, reject } }
+  let identity = 1
+  let pending
+  const events = []
+  const loader = createOrderDetailLoader(() => pending.promise, () => identity, () => events.push('start'), (value) => events.push(value), (error) => events.push(error.message), () => events.push('finish'))
+  pending = deferred(); let run = loader.reload(); pending.reject(new Error('failed')); await run
+  assert.deepEqual(events.splice(0), ['start', 'failed', 'finish'])
+  pending = deferred(); run = loader.reload(); pending.resolve('success'); await run
+  assert.deepEqual(events.splice(0), ['start', 'success', 'finish'])
+  pending = deferred(); const oldDetail = loader.reload(); const previous = pending
+  pending = deferred(); const newer = loader.reload(); pending.reject(new Error('404')); await newer
+  previous.resolve('old-detail'); await oldDetail
+  assert.deepEqual(events.splice(0), ['start', 'start', '404', 'finish'])
+  pending = deferred(); run = loader.reload(); identity += 1; pending.resolve('old-user'); await run
+  assert.deepEqual(events.splice(0), ['start'])
+  identity -= 1; pending = deferred(); run = loader.reload(); loader.invalidate(); pending.resolve('unmounted'); await run
+  assert.deepEqual(events.splice(0), ['start'])
   assert.equal(setOrderCheckRequired(true), true)
   assert.equal(isOrderCheckRequired(), true)
   assert.deepEqual([...flags.values()], ['1'])
