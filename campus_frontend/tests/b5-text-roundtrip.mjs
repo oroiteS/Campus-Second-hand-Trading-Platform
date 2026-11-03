@@ -116,6 +116,18 @@ try {
     assert.equal((await api.mockGetOrder(1003)).review.content, reviewText)
     assert.equal(api.reviewsByUser.get(3003).at(-1).content, reviewText)
 
+    const orderGood = [
+      ['deal_place', 'x'.repeat(50)], ['buyer_remark', 'x'.repeat(200)],
+      ['deal_place', '😀'.repeat(25) + 'a'], ['buyer_remark', '😀'.repeat(100) + 'a'],
+      ['deal_place', '😀'.repeat(50)], ['buyer_remark', '😀'.repeat(200)],
+      ['deal_place', ' \n\u0085😀e\u0301<script> '], ['buyer_remark', ' \n\u001c😀e\u0301 &amp; '],
+      ['deal_place', ' \n\u0085'], ['buyer_remark', ' \n\u001c'],
+    ]
+    // 每次成功下单都会锁定商品；为每个有效场景创建独立的合法商品。
+    const orderGoodProducts = []
+    for (const [index] of orderGood.entries()) {
+      orderGoodProducts.push(await api.mockCreateProduct({ ...body, title: `交易文本测试商品${index}` }))
+    }
     const final = await api.mockUpdateProduct(initial.id, { ...body, title: exact50 })
     api.useAuthStore.getState().setAuth('buyer-token', structuredClone(api.lookupProfileForPublic(3001)))
     const orderBase = { product_id: final.id, expected_price: final.price }
@@ -161,15 +173,8 @@ try {
       try { await captureError(() => api.mockCreateOrder({ product_id: p.id, expected_price: p.price, [field]: value }), errors(field, message)) }
       finally { if (visibleState() !== before) failures.push(`${field}: rejected input changed observable state`) }
     })
-    const orderGood = [
-      ['deal_place', 'x'.repeat(50)], ['buyer_remark', 'x'.repeat(200)],
-      ['deal_place', '😀'.repeat(25) + 'a'], ['buyer_remark', '😀'.repeat(100) + 'a'],
-      ['deal_place', '😀'.repeat(50)], ['buyer_remark', '😀'.repeat(200)],
-      ['deal_place', ' \n\u0085😀e\u0301<script> '], ['buyer_remark', ' \n\u001c😀e\u0301 &amp; '],
-      ['deal_place', ' \n\u0085'], ['buyer_remark', ' \n\u001c'],
-    ]
-    for (const [field, value] of orderGood) await check(`valid ${field} ${describe(value)}`, async () => {
-      const p = available(); assert.ok(p)
+    for (const [index, [field, value]] of orderGood.entries()) await check(`valid ${field} ${describe(value)}`, async () => {
+      const p = orderGoodProducts[index]; assert.ok(p)
       const result = await api.mockCreateOrder({ product_id: p.id, expected_price: p.price, [field]: value })
       assert.equal(result[field], value)
       assert.equal((await api.mockGetOrder(result.id))[field], value)
