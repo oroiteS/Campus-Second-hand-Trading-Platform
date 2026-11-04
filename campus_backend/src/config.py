@@ -94,6 +94,28 @@ def _env_bool(key: str, default: bool) -> bool:
     return default
 
 
+def _env_migration_window() -> int:
+    """``MIGRATION_WINDOW`` 严格解析（R9/be-5；**禁止改用 ``_env_bool``**）。
+
+    迁移窗口安全开关：默认 ``0``（不启用）；设置时仅接受字面 ``"0"`` /
+    ``"1"``（先剥离行内注释），其余任何取值（``yes``/``ture``/``on``/``2``
+    等）一律 **fail-fast**——``raise RuntimeError`` 使进程启动失败并打印
+    原始值。``_env_bool`` 对未知取值**静默回退默认值**，会把
+    ``MIGRATION_WINDOW=ture`` 吞成「未启用」，把安全开关退化为流程约定，
+    故本开关绝不复用容错解析。
+    """
+    raw = os.getenv("MIGRATION_WINDOW")
+    if raw is None:  # 未设置 = 0（不启用）
+        return 0
+    value = _strip_inline_comment(raw)
+    if value in ("0", "1"):
+        return int(value)
+    raise RuntimeError(
+        f"MIGRATION_WINDOW 取值非法：{raw!r}（仅接受 0 或 1；"
+        "仅迁移窗口临时置 1）"
+    )
+
+
 _UPLOAD_DIR_RAW = _env_str("UPLOAD_DIR", "uploads")
 _UPLOAD_PATH = Path(_UPLOAD_DIR_RAW)
 
@@ -202,6 +224,13 @@ class Config:
     ORDER_SWEEP_INTERVAL_SECONDS = _env_int("ORDER_SWEEP_INTERVAL_SECONDS", 60)
     # 评价窗口（订单完成后 N 天内可评价，超窗 4001）
     REVIEW_WINDOW_DAYS = _env_int("REVIEW_WINDOW_DAYS", 30)
+
+    # ---- b5be 迁移窗口（R9/be-5 严格解析，见 _env_migration_window）----
+    # 默认 0（不启用）；仅迁移窗口临时置 1——置 1 时 app.py 三处后台启动
+    # 入口（向量补偿线程 / 支付超时扫描线程 / 同步启动任务）全部跳过，
+    # 保证 flask db upgrade 期间无后台写者（停写覆盖迁移进程自身线程）。
+    # 非法取值 fail-fast：进程启动即失败并打印原始值。
+    MIGRATION_WINDOW = _env_migration_window()
 
     # ---- b4be 聊天域 ----
     # 在线键 TTL（秒）：连接 SET EX + 断开 DEL，键过期即离线（FR-CHT-06）

@@ -1,5 +1,5 @@
 """数据库实例与 ORM 模型集中定义（b1 用户域五模型 + b2 商品域四模型 +
-b3 交易域四模型 + b4 聊天域两模型）。
+b3 交易域四模型 + b4 聊天域两模型 + b5 管理域两模型）。
 
 分层规则：本文件是依赖链最底层，禁止 import 本项目任何其他模块；
 模型方法仅放单行数据行为（序列化 ``to_dict`` / 纯计算 ``display_name_recalc``），
@@ -88,6 +88,14 @@ FK_CONVERSATIONS_LAST_MESSAGE = prefix("fk_conversations_last_message")
 FK_CHAT_MESSAGES_CONVERSATION = prefix("fk_chat_messages_conversation")
 FK_CHAT_MESSAGES_SENDER = prefix("fk_chat_messages_sender")
 FK_CHAT_MESSAGES_RECEIVER = prefix("fk_chat_messages_receiver")
+
+# ---- b5 管理域 FK 约束名（模型与迁移建/删两处统一引用，单一来源）----
+# admin_logs.operator_id → users.id（b1 教训：模型与迁移同引常量）
+FK_ADMIN_LOGS_OPERATOR = prefix("fk_admin_logs_operator")
+# users.last_approved_school_id → schools.id（R7 认证来源持久态：撤销保留旧校）
+FK_USERS_LAST_APPROVED_SCHOOL = prefix("fk_users_last_approved_school")
+# order_covers.order_id → orders.id（v2.3 订单封面引用表，1:1 主键挂订单）
+FK_ORDER_COVERS_ORDER = prefix("fk_order_covers_order")
 
 
 def _cst_now() -> datetime:
@@ -212,6 +220,10 @@ class Image(db.Model):
     sha256 = db.Column(db.String(64), nullable=False)
     # 值域批次内为 avatar / student_card，批次 2 起商品图等随契约扩展
     purpose = db.Column(db.String(32), nullable=False)
+    # 独立预览态（v2.3）：unused（新上传）/ consumed（已合法绑定）/
+    # unknown（存量旧图）。只控制独立预览，不是绑定资格；合法绑定事务置
+    # consumed，失败回滚，解绑不回退。
+    preview_state = db.Column(db.String(16), nullable=False, default="unknown")
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
 
     def ref_dict(self) -> dict:
@@ -261,6 +273,20 @@ class User(db.Model):
     status = db.Column(db.String(16), nullable=False, default="active")
     # 信誉分：批次 3 起有评价后非空；两位小数
     credit_score = db.Column(db.Numeric(5, 2), nullable=True)
+    # ---- b5 管理域新增列 ----
+    # 持久令牌版本（R5/B7）：ban 同事务自增、unban 不回退；JWT 签发侧以
+    # ``tv`` 声明携带，common/auth 汇合点比对——解封不可能复活旧令牌。
+    token_version = db.Column(db.Integer, nullable=False, default=0)
+    # 认证来源历史三态（R7/裁定 1）：never_approved / known / unknown。
+    # 新注册显式 never_approved；审核通过一律按本次审核置 known；
+    # unknown 不阻断任何业务（仅经会话 history_audit_state 影响旧会话读写）。
+    school_history_state = db.Column(db.String(16), nullable=False, default="never_approved")
+    # 撤销前最近一次审核通过的学校（可空 FK；撤销保留、迁校判定证据）
+    last_approved_school_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("schools.id"), name=FK_USERS_LAST_APPROVED_SCHOOL),
+        nullable=True,
+    )
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
 
     school = db.relationship("School", foreign_keys=[school_id])
@@ -270,15 +296,18 @@ class User(db.Model):
     def display_name_recalc(self, school: "School | None", campus: "Campus | None") -> str:
         """FR-USR-10 展示名生成（全项目单处实现）。
 
-        认证通过（approved）后为「昵称-学校名称」，多校区学校再补
-        「(校区名称)」；未认证为昵称。本批次经 approved 造数覆盖，
-        批次 5 审核服务复用本入口。
+        b5 微改（R2/B5）：``(校区)`` 后缀**仅多校区学校**（
+        ``school.multi_campus``）且本人校区非空时追加——单校区学校即使
+        因校区合并残留 campus 关联也不再拼接括号后缀。本方法不检查认证态
+        （R1）：调用方必须按用户自己的 ``auth_status`` 显式传参——仅
+        approved 传本人学校/校区，其余认证态传 ``(None, None)``；
+        banned 与认证态独立（banned+approved 仍按 approved 规则）。
         """
         if school is None:
             self.display_name = self.nickname
         else:
             name = f"{self.nickname}-{school.name}"
-            if campus is not None:
+            if campus is not None and school.multi_campus:
                 name = f"{name}({campus.name})"
             self.display_name = name
         return self.display_name
@@ -643,6 +672,11 @@ class Order(db.Model):
     paid_at = db.Column(db.DateTime(timezone=True), nullable=True)
     completed_at = db.Column(db.DateTime(timezone=True), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+    # ---- v2.3 订单快照列（标题/成色与封面引用 order_covers 同版本写入）----
+    # available（新单）/ unavailable（升级前旧单，三项恒 null，不回填现值）
+    snapshot_state = db.Column(db.String(16), nullable=False, default="unavailable")
+    snapshot_title = db.Column(db.String(50), nullable=True)
+    snapshot_condition = db.Column(db.String(16), nullable=True)
 
     product = db.relationship("Product", foreign_keys=[product_id])
     # 同表双 FK（buyer/seller 均指向 users）：必须显式 foreign_keys
@@ -879,6 +913,12 @@ class Conversation(db.Model):
     )
     last_message_at = db.Column(db.DateTime(timezone=True), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+    # ---- b5 R6/R7 会话迁校列 ----
+    # 单向永久墓碑（异校审核通过同事务置值；不可清除、迁回原校不复活）
+    invalidated_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    # 会话历史审计态（裁定 2）：verified（正常）/ pending（只读：读放行、
+    # 写 409/9003）。仅曾有 approved 记录的用户进入会话历史审计（R9/be-6）。
+    history_audit_state = db.Column(db.String(16), nullable=False, default="verified")
 
     user_a = db.relationship("User", foreign_keys=[user_a_id])
     user_b = db.relationship("User", foreign_keys=[user_b_id])
@@ -983,3 +1023,103 @@ class ChatMessage(db.Model):
             **self._preview_fields(image_ref),
             "read_at": _iso8(self.read_at),
         }
+
+
+# ============================================================
+# b5 管理域两模型（AdminLog / OrderCover）
+# ============================================================
+
+# 管理操作日志动作枚举（契约 AdminLogItem.action；含 import/dismiss，
+# 实现/查询两端不得加白名单拒写或漏列）
+ADMIN_LOG_ACTIONS = (
+    "approve",
+    "reject",
+    "ban",
+    "unban",
+    "revoke_cert",
+    "force_off",
+    "restore",
+    "dismiss",
+    "delete_product",
+    "school_create",
+    "school_update",
+    "category_create",
+    "category_update",
+    "import_schools",
+)
+# 管理操作日志靶点类型枚举（契约 AdminLogItem.target_type；import 为批次对象）
+ADMIN_LOG_TARGET_TYPES = (
+    "certification",
+    "user",
+    "product",
+    "school",
+    "category",
+    "import",
+)
+
+
+class AdminLog(db.Model):
+    """管理操作日志（FR-ADM-09）：只增不改——无 update/delete 接口。
+
+    ``target_label`` 为写入时快照（如「用户 smokeA」「商品 旧键盘」），
+    不随对象后续改名漂移；``target_id`` 对 import 批次对象恒 0。
+    写入纪律：``record_admin_log``（admin_log_service）在调用方事务内
+    INSERT，与业务变更同一 commit。
+    """
+
+    __tablename__ = prefix("admin_logs")
+    __table_args__ = (
+        db.Index("idx_logs_target", "target_type", "target_id"),
+        db.Index("idx_logs_created", "created_at"),
+    )
+
+    id = db.Column(_PK, primary_key=True, autoincrement=True)
+    operator_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("users.id"), name=FK_ADMIN_LOGS_OPERATOR),
+        nullable=False,
+    )
+    target_type = db.Column(db.String(16), nullable=False)
+    target_id = db.Column(db.BigInteger().with_variant(db.Integer, "sqlite"), nullable=False)
+    target_label = db.Column(db.String(160), nullable=False)
+    action = db.Column(db.String(32), nullable=False)
+    reason = db.Column(db.String(200), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)
+
+    operator = db.relationship("User", foreign_keys=[operator_id])
+
+    def to_dict(self) -> dict:
+        """契约 AdminLogItem 形态（operator 为当前 UserSummary 引用）。"""
+        return {
+            "id": self.id,
+            "operator": self.operator.to_summary_dict(),
+            "target_type": self.target_type,
+            "target_id": self.target_id,
+            "target_label": self.target_label,
+            "action": self.action,
+            "reason": self.reason,
+            "created_at": _iso8(self.created_at),
+        }
+
+
+class OrderCover(db.Model):
+    """订单封面私有副本引用（v2.3）：1:1 主键挂订单，文件独立于普通图集。
+
+    ``storage_key`` 为 UPLOAD_DIR 下相对路径
+    ``order_cover/YYYY-MM/<随机唯一订单存储键>/<sha256>.<ext>``；
+    ``sha256`` 为原始字节（含 EXIF）哈希。文件与引用同一事务纪律见
+    order_service（第 12 步改造；本卡仅落模型与迁移）。
+    """
+
+    __tablename__ = prefix("order_covers")
+
+    order_id = db.Column(
+        db.BigInteger().with_variant(db.Integer, "sqlite"),
+        db.ForeignKey(prefix("orders.id"), name=FK_ORDER_COVERS_ORDER),
+        primary_key=True, autoincrement=False,
+    )
+    storage_key = db.Column(db.String(255), nullable=False, unique=True)
+    mime = db.Column(db.String(64), nullable=False)
+    size_bytes = db.Column(db.BigInteger, nullable=False)
+    sha256 = db.Column(db.String(64), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=_cst_now)

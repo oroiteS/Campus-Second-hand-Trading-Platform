@@ -43,18 +43,30 @@ def create_app(config_object: object = None) -> Flask:
 
     register_routes(app)
     _register_error_handlers(app)
-    # b2be2：向量重试补偿线程（默认开；TESTING 跳过）
-    if app.config.get("VECTOR_RETRY_WORKER") and not app.config.get("TESTING"):
+    # ---- b5be 迁移窗口停写（R8/be-3 + R9/be-5）：三处后台启动入口在
+    # MIGRATION_WINDOW=1 时全部跳过——flask db upgrade 同样经 create_app，
+    # 迁移进程自身的后台线程/同步任务也必须停写（守卫先于任何后台启动）。
+    _migration_window = bool(app.config.get("MIGRATION_WINDOW"))
+    # b2be2：向量重试补偿线程（默认开；TESTING 跳过；迁移窗口跳过）
+    if (
+        app.config.get("VECTOR_RETRY_WORKER")
+        and not app.config.get("TESTING")
+        and not _migration_window
+    ):
         from src.services.vector_retry_worker import start_worker
 
         start_worker(app)
-    # b3be：支付超时扫描线程（默认开；TESTING 跳过；对齐 vector worker 模式）
-    if app.config.get("ORDER_TIMEOUT_SWEEPER") and not app.config.get("TESTING"):
+    # b3be：支付超时扫描线程（默认开；TESTING 跳过；迁移窗口跳过；对齐 vector worker 模式）
+    if (
+        app.config.get("ORDER_TIMEOUT_SWEEPER")
+        and not app.config.get("TESTING")
+        and not _migration_window
+    ):
         from src.services.order_timeout_sweeper import start_worker
 
         start_worker(app)
-    # 启动任务（孤儿商品图清理等）：TESTING 跳过；失败仅日志、不阻断起服务
-    if not app.config.get("TESTING"):
+    # 启动任务（孤儿商品图清理等）：TESTING 跳过；迁移窗口跳过；失败仅日志、不阻断起服务
+    if not app.config.get("TESTING") and not _migration_window:
         from src.services.upload_service import run_startup_tasks
 
         with app.app_context():
