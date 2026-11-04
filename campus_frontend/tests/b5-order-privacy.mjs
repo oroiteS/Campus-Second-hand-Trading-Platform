@@ -17,9 +17,9 @@ try {
   await writeFile(entry, [
     `import ${JSON.stringify(join(root, 'src/api/mock/auth.ts'))}`,
     `export { mockCreateOrder, mockGetOrder, mockListOrders, mockPayIntent, mockPayStatus, mockCancelOrder, mockCompleteOrder, mockReviewOrder, allMockOrders, mockReadOrderCover, removeMockOrderCoverForTest } from ${JSON.stringify(join(root, 'src/api/mock/orders.ts'))}`,
-    `export { allMockProducts, mockCreateProduct, mockUpdateProduct } from ${JSON.stringify(join(root, 'src/api/mock/products.ts'))}`,
+    `export { allMockProducts, mockCreateProduct, mockUpdateProduct, tradingBuyerOf, favoritesOfUser, setTradingBuyer } from ${JSON.stringify(join(root, 'src/api/mock/products.ts'))}`,
     `export { mockUploadImage, mockPreviewUpload, setMockUploadStateForTest, findMockUpload } from ${JSON.stringify(join(root, 'src/api/mock/uploads.ts'))}`,
-    `export { setMockAuthStatus, setMockAccountStatus, lookupProfileForPublic, reviewsByUser, MOCK_ACCOUNTS, MOCK_SELLERS } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
+    `export { setMockAuthStatus, setMockAccountStatus, blocklistMockCurrentToken, lookupProfileForPublic, reviewsByUser, MOCK_ACCOUNTS, MOCK_SELLERS } from ${JSON.stringify(join(root, 'src/api/mock/users.ts'))}`,
     `export { useAuthStore } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
   ].join('\n'))
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
@@ -207,6 +207,234 @@ try {
     await assert.rejects(api.mockReadOrderCover(invalid), (error) => error.code === 9002 && error.status === 404)
   }
   assert.equal((await api.mockListOrders({ role: 'bought' })).items.find((item) => item.id === created.id).viewer_role, 'buyer')
+
+  // ---- 资源前序组合负例矩阵 + 全关联状态零写（R8 E 节第 3 组的 Node 可补余项） ----
+  // 契约 0.6.0 POST /orders 校验链（openapi /orders post description）：认证/准入 →
+  // body/product_id 类型 → 资源（不存在/deleted/异校 404/9002）→ 非 on_sale 409/3001
+  // → 自购 409/9003，均先于字段错误；随后字段 422/9001 → 变价 409/9003。验收
+  // 05-管理界面 §确认价格与 fresh 状态机：确认价须取 fresh 权威响应的 price 数值，
+  // mock 无 fresh 参数，本矩阵以商品现价动态代入该确认值；1.000/1.23e0 等合法
+  // Decimal 形态在 Node number 输入面经 JSON 往返只能按舍入值断言（raw token
+  // 不可观测，非整数分拒绝是真实后端口径，见 1.0000000000000001 用例注释）。
+  // 每个负例断言完整 ErrorEnvelope（status/code/message/data）与全关联零写。
+  const wideSnapshot = () => JSON.stringify({
+    products: api.allMockProducts(),
+    orders: api.allMockOrders(),
+    reviews: [...api.reviewsByUser],
+    accounts: api.MOCK_ACCOUNTS,
+    sellers: api.MOCK_SELLERS,
+    // 库存类关联态：trading 买方映射与收藏记录是商品对象外的独立存储，单独投影；
+    // 上传 fixture 态一并采集（负例不得触碰任何共享存储）。
+    tradingBuyers: api.allMockProducts().map((p) => `${p.id}=${api.tradingBuyerOf(p.id)}`),
+    favorites: [...api.favoritesOfUser(user.id)],
+    upload: api.findMockUpload(fixtureUpload.id),
+  })
+
+  // 商品定位素材：现价避开 1 / 1.23 / 0.01，保证「合法 Decimal 形态但非现价」
+  // 落在变价 9003 而非意外与确认值相等（池内种子价格均 ≥ 5，防御性过滤）。
+  const myProduct = api.allMockProducts().find((p) => p.status === 'on_sale' &&
+    p.sellerId !== user.id && p.schoolId === user.school.id && p.images.length && ![1, 1.23, 0.01].includes(p.price))
+  assert.ok(myProduct, '矩阵需要一件他人本校在售商品')
+  const ownTrading = api.allMockProducts().find((p) => p.status === 'trading' && p.sellerId === user.id)
+  assert.ok(ownTrading, '矩阵需要一件本人 trading 商品（非在售先于自购的素材）')
+  // 自购素材映射基线重置：既有 cases 的自购负例在偷写变异场景下会先行写入 own.id 的
+  // trading 映射，污染矩阵快照基线；重置为零并健全性断言，保证矩阵零写对比从干净
+  // 基线出发（正常实现该值恒 null：on_sale 商品无种子映射，负例不得建立映射）。
+  api.setTradingBuyer(own.id, null)
+  assert.equal(api.tradingBuyerOf(own.id), null, '自购素材 trading 映射基线应可重置为 null')
+
+  // 会话与准入前序组：认证/准入先于 body 解析与一切资源/字段检查（契约 401/1001·1003、
+  // 403/1004·2006、409/9003 管理员文案）；handleTokenInvalid/handleBannedUser 与
+  // certification 探测的引导副作用在既有用例已验证为引导登录，不计入业务零写快照。
+  const legalBody = () => ({ product_id: myProduct.id, expected_price: myProduct.price })
+  const adminUser = { ...user, id: 987654, role: 'admin' }
+  const sessionMatrix = [
+    ['未登录 + 全非法 body（认证先于一切字段/资源检查）', 'anon', { product_id: 'x' },
+      { status: 401, code: 1001, message: '令牌缺失或无效', data: null }],
+    ['未登录 + 完全合法 body（认证先于资源/字段校验且零写）', 'anon', legalBody(),
+      { status: 401, code: 1001, message: '令牌缺失或无效', data: null }],
+    ['令牌入黑名单 + 合法 body', 'blocked', legalBody(),
+      { status: 401, code: 1003, message: '登录已注销，请重新登录', data: null }],
+    ['管理员 + 全非法 body（准入先于字段校验）', 'admin', { product_id: 'x' },
+      { status: 409, code: 9003, message: '管理员无交易能力，不能下单', data: null }],
+    ['管理员 + 合法 body', 'admin', legalBody(),
+      { status: 409, code: 9003, message: '管理员无交易能力，不能下单', data: null }],
+    ['未认证学生 + 合法 body', 'unverified', legalBody(),
+      { status: 403, code: 1004, message: '请先完成校园认证', data: null }],
+    ['封禁账号 + 合法 body', 'banned', legalBody(),
+      { status: 403, code: 2006, message: '账号已被封禁', data: null }],
+  ]
+  for (const [label, session, body, expected] of sessionMatrix) {
+    try {
+      // 造场动作先于快照窗口：状态切换本身写入账号仓库（setMockAuthStatus 联动重算
+      // display_name、setMockAccountStatus 写 status），零写窗口只覆盖校验链调用。
+      if (session === 'anon') api.useAuthStore.getState().clearAuth()
+      if (session === 'blocked') {
+        api.useAuthStore.getState().setAuth('block-me-token', user)
+        api.blocklistMockCurrentToken()
+      }
+      if (session === 'admin') api.useAuthStore.getState().setAuth('admin-matrix-token', adminUser)
+      if (session === 'unverified') {
+        api.useAuthStore.getState().setAuth('student-token', user)
+        api.setMockAuthStatus(user.id, 'unverified')
+      }
+      if (session === 'banned') {
+        api.useAuthStore.getState().setAuth('student-token', user)
+        api.setMockAccountStatus(user.id, 'banned')
+      }
+      const before = wideSnapshot()
+      let error
+      try { await api.mockCreateOrder(body) } catch (caught) { error = caught }
+      assert.ok(error, `${label}: expected rejection`)
+      assert.deepEqual({ status: error.status, code: error.code, message: error.message, data: error.data }, expected, label)
+      assert.ok(wideSnapshot() === before, `${label}: 零写入被违反`)
+    } catch (error) { failures.push(`${label}: ${error.message}`) }
+    finally {
+      // 无条件恢复基线会话；进黑名单的令牌此后不再复用
+      api.setMockAuthStatus(user.id, 'approved')
+      api.setMockAccountStatus(user.id, 'active')
+      api.useAuthStore.getState().setAuth('student-token', user)
+    }
+  }
+
+  const product404 = { status: 404, code: 9002, message: '商品不存在', data: null }
+  const ownError = { status: 409, code: 9003, message: '不能购买自己发布的商品', data: null }
+  const priceChanged = { status: 409, code: 9003, message: '商品价格已变化，请刷新后重新确认', data: null }
+  const lockedError = { status: 409, code: 3001, message: '商品已被锁定，请稍后重试', data: null }
+  const soldError = { status: 409, code: 3001, message: '商品已售出，无法下单', data: null }
+  const offSaleError = { status: 409, code: 3001, message: '商品已下架，无法下单', data: null }
+  const priceField = { status: 422, code: 9001, message: '参数校验失败',
+    data: { fields: { expected_price: '请提供有效的确认价格' } } }
+  // 前序组合矩阵：expected 为字符串标记时仅断言 9001 + fields 单键形状
+  //（product_id / deal_place / buyer_remark 文案契约未逐字冻结，expected_price 文案逐字）。
+  const orderMatrix = [
+    // product_id 类型分岔：非整数 → 422 字段；合法整数不存在 → 404/9002
+    ['非整数 id（同值字符串）+ 合法价', { product_id: String(myProduct.id), expected_price: myProduct.price }, 'idField'],
+    ['非整数 id（1.5）+ 合法价', { product_id: 1.5, expected_price: myProduct.price }, 'idField'],
+    ['合法整数不存在 + 缺确认价（资源 404/9002 先于字段 422）', { product_id: 999999997 }, product404],
+    ['合法整数不存在 + 确认价类型错误（仍先于字段校验）', { product_id: 999999997, expected_price: 'x' }, product404],
+    ['deleted 商品 + 确认价错误数值', { product_id: product.id, expected_price: 1 }, product404],
+    ['异校商品 + 确认价错误数值', { product_id: foreign.id, expected_price: 1 }, product404],
+    ['异校商品 + 确认价等于其现价（异校先于变价比对）', { product_id: foreign.id, expected_price: foreign.price }, product404],
+    ['他人 trading + 确认价类型错误（状态先于字段 422）', { product_id: locked.id, expected_price: 'x' }, lockedError],
+    ['他人 sold + 确认价等于现价（状态先于变价比对）', { product_id: sold.id, expected_price: sold.price }, soldError],
+    ['他人 off_sale + 确认价 null', { product_id: offSale.id, expected_price: null }, offSaleError],
+    ['本人 trading + 缺确认价（非在售先于自购）', { product_id: ownTrading.id }, lockedError],
+    ['自购 on_sale + 确认价等于现价（自购先于变价比对）', { product_id: own.id, expected_price: own.price }, ownError],
+    ['自购 on_sale + 确认价类型错误（自购先于字段 422）', { product_id: own.id, expected_price: true }, ownError],
+    ['自购 on_sale + 确认价 null（自购先于字段 422）', { product_id: own.id, expected_price: null }, ownError],
+    // 合法商品（on_sale/他人/本校）× 确认价形态与字段组合
+    ['合法商品 + 1.000（合法整数分形态，非现价 → 变价）', { product_id: myProduct.id, expected_price: 1.000 }, priceChanged],
+    ['合法商品 + 1.23e0（指数形态合法，非现价 → 变价）', { product_id: myProduct.id, expected_price: 1.23e0 }, priceChanged],
+    // mock 表达力边界（未判定为契约缺陷）：契约按原始 JSON token 应拒绝
+    // 1.0000000000000001（非整数分 422），mock 的 OrderCreateInput 输入面是
+    // number，JSON 往返已舍入为 1，Node 口径无法观测 raw token，只能按实际
+    // 行为断言变价 9003；非整数分拒绝是真实后端权威口径，浏览器/联调移交。
+    ['合法商品 + 1.0000000000000001（JSON 往返舍入为 1 → 变价）', { product_id: myProduct.id, expected_price: 1.0000000000000001 }, priceChanged],
+    ['合法商品 + 0.0100000000000000001（舍入 0.01，合法非现价 → 变价）', { product_id: myProduct.id, expected_price: 0.0100000000000000001 }, priceChanged],
+    ['合法商品 + NaN（JSON 序列化为 null）', { product_id: myProduct.id, expected_price: NaN }, priceField],
+    ['合法商品 + 数字字符串', { product_id: myProduct.id, expected_price: String(myProduct.price) }, priceField],
+    ['合法商品 + false', { product_id: myProduct.id, expected_price: false }, priceField],
+    ['合法商品 + 正确价 + deal_place 51 码点', { product_id: myProduct.id, expected_price: myProduct.price, deal_place: '东'.repeat(51) }, 'placeField'],
+    ['合法商品 + 正确价 + buyer_remark 201 码点', { product_id: myProduct.id, expected_price: myProduct.price, buyer_remark: '言'.repeat(201) }, 'remarkField'],
+    ['合法商品 + 正确价 + deal_place 非字符串', { product_id: myProduct.id, expected_price: myProduct.price, deal_place: 7 }, 'placeField'],
+  ]
+  for (const [label, body, expected] of orderMatrix) {
+    const before = wideSnapshot()
+    try {
+      let error
+      try { await api.mockCreateOrder(body) } catch (caught) { error = caught }
+      assert.ok(error, `${label}: expected rejection`)
+      if (typeof expected === 'string') {
+        assert.deepEqual({ status: error.status, code: error.code, message: error.message },
+          { status: 422, code: 9001, message: '参数校验失败' }, label)
+        assert.ok(error.data && typeof error.data === 'object' && !Array.isArray(error.data), label)
+        assert.deepEqual(Object.keys(error.data), ['fields'], label)
+        const [field] = Object.keys(error.data.fields)
+        assert.equal(typeof error.data.fields[field], 'string', label)
+        assert.ok(error.data.fields[field].length > 0, label)
+        if (expected === priceField) assert.equal(error.data.fields[field], '请提供有效的确认价格', label)
+      } else {
+        assert.deepEqual({ status: error.status, code: error.code, message: error.message, data: error.data }, expected, label)
+      }
+    } catch (error) { failures.push(`${label}: ${error.message}`) }
+    try { assert.ok(wideSnapshot() === before, `${label}: 零写入被违反`) }
+    catch (error) { failures.push(`${label}: ${error.message}`) }
+  }
+
+  // 评价入口前序组合：状态/防探测先于字段与一单一评检查，负例零写。
+  const reviewMatrix = [
+    ['取消单 + 合法评价 body（状态先序零写）', 1006, { rating: 5, content: '前序组合测试' }, orderConflict],
+    ['关闭单 + 合法评价 body', 1007, { rating: 3 }, orderConflict],
+    ['pending 单 + 非法 rating（状态先于字段 422）', 1001, { rating: 'x' }, orderConflict],
+    ['卖家视角订单 + 合法 body（防探测先于 body 校验）', 1008, { rating: 4 }, missingOrder],
+  ]
+  for (const [label, id, body, expected] of reviewMatrix) {
+    const before = wideSnapshot()
+    try {
+      await assert.rejects(api.mockReviewOrder(id, body), (e) => { assert.deepEqual(envelope(e), expected, label); return true }, label)
+      assert.ok(wideSnapshot() === before, `${label}: 零写入被违反`)
+    } catch (error) { failures.push(`${label}: ${error.message}`) }
+  }
+  // 主体矩阵断言先于变异探测段：磁盘级变异（自检时在隔离副本改 src）下，
+  // 翻红位置直接落在本断言（failures 含具体用例 label），不被探测段交互遮蔽。
+  assert.deepEqual(failures, [], '资源前序组合矩阵 envelope/零写（含会话、评价入口）')
+  console.log('资源前序组合负例矩阵、全关联零写断言通过。')
+
+  // ---- 变异负控：构建期 transform 改隔离副本（磁盘 src 零改动，即零还原动作） ----
+  // ①前序对调：字段校验挪到资源检查之前 → 期望 404/9002 的组合用例必须翻红；
+  // ②偷写：自购负例分支写入 trading 买方映射 → 零写快照必须翻红。
+  const mutantEntry = join(temp, 'mutant-entry.ts')
+  await writeFile(mutantEntry, [
+    `export { mockCreateOrder } from ${JSON.stringify(join(root, 'src/api/mock/orders.ts'))}`,
+    `export { allMockProducts, tradingBuyerOf } from ${JSON.stringify(join(root, 'src/api/mock/products.ts'))}`,
+    `export { useAuthStore } from ${JSON.stringify(join(root, 'src/stores/authStore.ts'))}`,
+  ].join('\n'))
+  const mutantPlugin = (kind) => ({ name: `order-mutant-${kind}`, enforce: 'pre', transform(code, id) {
+    if (id !== join(root, 'src/api/mock/orders.ts')) return null
+    if (kind === 'precedence') {
+      const call = 'validateOrderInput(body)'
+      const anchor = 'const product = findProduct(body.product_id)'
+      assert.ok(code.includes(call) && code.includes(anchor), '变异①锚点缺失')
+      return code.replace(call, 'void 0').replace(anchor, `${call}\n    ${anchor}`)
+    }
+    const anchor = 'if (product.sellerId === user.id) {'
+    assert.ok(code.includes(anchor), '变异②锚点缺失')
+    return code.replace(anchor, `${anchor} setTradingBuyer(product.id, user.id);`)
+  } })
+  const buildMutant = async (kind, outDir) => {
+    await build({ configFile: false, root, logLevel: 'silent', publicDir: false,
+      plugins: [mutantPlugin(kind)], define: { 'import.meta.env.VITE_USE_MOCK': JSON.stringify('true') },
+      build: { ssr: mutantEntry, outDir, emptyOutDir: false } })
+    return import(pathToFileURL(join(outDir, 'mutant-entry.js')).href)
+  }
+  // 变异①翻红论证：矩阵「合法整数不存在 + 缺确认价」期望 404/9002；字段校验前移后
+  // 同一调用返回 422/9001 expected_price → 该矩阵用例的 envelope 断言必翻红。
+  const precedenceApi = await buildMutant('precedence', join(temp, 'mutant-precedence'))
+  precedenceApi.useAuthStore.getState().setAuth('mutant-token', user)
+  const precedenceError = await precedenceApi.mockCreateOrder({ product_id: 999999997 }).then(() => null, (e) => e)
+  assert.ok(precedenceError, '变异①应仍拒绝下单')
+  assert.deepEqual({ status: precedenceError.status, code: precedenceError.code, message: precedenceError.message },
+    { status: 422, code: 9001, message: '参数校验失败' }, '变异①字段校验已前移（正常口径为 404/9002）')
+  assert.deepEqual(precedenceError.data, { fields: { expected_price: '请提供有效的确认价格' } },
+    '变异①422 应落在 expected_price（矩阵期望 9002 的用例在此变异下翻红）')
+  // 变异②翻红论证：零写快照含 tradingBuyers 投影；自购分支偷写后同形快照必变化，
+  // 正常实现（同一矩阵刚跑过）该投影保持不变。
+  const writeApi = await buildMutant('negative-write', join(temp, 'mutant-write'))
+  writeApi.useAuthStore.getState().setAuth('mutant-token', user)
+  const ownMutant = writeApi.allMockProducts().find((p) => p.status === 'on_sale' && p.sellerId === user.id)
+  assert.ok(ownMutant, '变异②自购 fixture 缺失')
+  const mutantSnapshot = () => JSON.stringify({
+    products: writeApi.allMockProducts(),
+    tradingBuyers: writeApi.allMockProducts().map((p) => `${p.id}=${writeApi.tradingBuyerOf(p.id)}`),
+  })
+  const beforeWrite = mutantSnapshot()
+  await assert.rejects(writeApi.mockCreateOrder({ product_id: ownMutant.id }),
+    (e) => e.code === 9003 && e.status === 409 && e.message === '不能购买自己发布的商品',
+    '变异②自购 envelope 应保持不变')
+  assert.notEqual(mutantSnapshot(), beforeWrite, '变异②偷写应被零写快照捕捉（正常实现必须零变化）')
+  assert.equal(api.tradingBuyerOf(own.id), null, '正常实例自购负例零写（trading 映射点对点复核）')
+  console.log('两个变异负控均按预期翻红论证通过。')
 
   // 普通图三态、业务关联、解绑再绑及同一上传跨资源复用。
   const imageFile = new File(['x'], 'test.png', { type: 'image/png' })
