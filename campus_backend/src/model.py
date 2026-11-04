@@ -499,6 +499,8 @@ class Product(db.Model):
     sold_at = db.Column(db.DateTime(timezone=True), nullable=True)
 
     seller = db.relationship("User", foreign_keys=[seller_id])
+    # 学校冗余列的只读关联（b5 管理端 AdminProductItem.school 组装用）
+    school = db.relationship("School", foreign_keys=[school_id])
     category = db.relationship("Category", foreign_keys=[category_id])
     campus = db.relationship("Campus", foreign_keys=[campus_id])
     # 图集关联（数组序=展示排序）；重写图集经 reassign 交给 delete-orphan

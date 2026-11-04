@@ -15,6 +15,7 @@ import random
 from decimal import Decimal, InvalidOperation
 
 from flask import current_app, g
+from sqlalchemy import func
 from sqlalchemy import update as sa_update
 from sqlalchemy.orm import selectinload
 
@@ -24,6 +25,7 @@ from src.common.errors import ApiError, ErrorCode
 from src.common.redis_client import PRODUCT_DB_OFFSET
 from src.common.scope import scoped_query
 from src.model import (
+    MODERATION_STATUSES,
     PRODUCT_CONDITIONS,
     PRODUCT_STATUSES,
     Campus,
@@ -35,8 +37,10 @@ from src.model import (
     ProductImage,
     User,
     db,
+    iso8,
+    money,
 )
-from src.services import events
+from src.services import admin_log_service, events
 
 # ---- 契约常量（3.0 字段校验对照表）----
 PRICE_MIN = Decimal("0.01")
@@ -619,7 +623,12 @@ def change_status(user: User, product_id: int, new_status: str) -> Product:
 
 
 def delete(user: User, product_id: int) -> None:
-    """软删：status=deleted，图片与收藏记录保留（不可见）；emit DELETED(id)。"""
+    """软删：status=deleted，图片与收藏记录保留（不可见）；emit DELETED(id)。
+
+    b5（R3/B6，§链.9）：卖家删除入口增加**活跃订单校验**——与管理员
+    删除同判据（存在 pending_payment/paid 活跃单即 9003），封堵「处置中
+    off_sale 商品被卖家从另一入口删除 → 订单无法闭合」路径。
+    """
     product = _own_product_or_404(user, product_id)
     if product.status == "deleted":
         raise product_not_found()
@@ -631,11 +640,294 @@ def delete(user: User, product_id: int) -> None:
                 "仅上架或已下架商品可删除"
             ),
         )
+    _assert_no_active_order_locked(product_id, "商品存在进行中订单，暂不可删除")
     product.status = "deleted"
     db.session.commit()
     invalidate_detail_cache(product)
     # emit 载荷只有 product_id（Interfaces 节）
     events.emit(events.PRODUCT_DELETED, product.id)
+
+
+# ============================================================
+# b5 管理商品处置（全校列表 / 强下架 / 恢复 / 误报放行 / 删除）
+# ============================================================
+
+# 注意：管理端查询不走 scoped_query（管理员跨校是需求本职）。
+# 管理列表契约 status 筛选值域（不新增 deleted——默认排除软删，
+# 传 deleted 按冻结契约拒绝）
+_ADMIN_LIST_STATUSES = ("on_sale", "trading", "sold", "off_sale")
+_TAKEDOWN_ACTIONS = ("force_off", "restore", "dismiss")
+
+
+def _assert_no_active_order_locked(product_id: int, message: str) -> None:
+    """活跃订单锁定当前读校验（R2/B3 判据：活跃订单而非商品状态）。
+
+    ``SELECT id ... WHERE product_id=:id AND status IN ('pending_payment',
+    'paid') FOR UPDATE``——当前读覆盖已提交订单，不用普通快照 EXISTS；
+    命中即 9003（off_sale 且有活跃单同样禁删，否则订单完成/取消的条件
+    更新永久失败）。五入口全序锁重排属第 12 步改造面。
+    """
+    active = db.session.execute(
+        db.select(Order.id)
+        .where(
+            Order.product_id == product_id,
+            Order.status.in_(("pending_payment", "paid")),
+        )
+        .with_for_update()
+    ).first()
+    if active is not None:
+        raise ApiError(ErrorCode.CONFLICT, message=message)
+
+
+def _admin_product_item(product: Product, active_order_count: int) -> dict:
+    """契约 AdminProductItem 组装（cover_image 取图集首图）。"""
+    first = product.product_images[0].image if product.product_images else None
+    return {
+        "id": product.id,
+        "title": product.title,
+        "price": money(product.price),
+        "condition": product.condition,
+        "status": product.status,
+        "moderation_status": product.moderation_status,
+        "forced_off": bool(product.forced_off),
+        "active_order_count": int(active_order_count or 0),
+        "school": product.school.ref_dict() if product.school is not None else None,
+        "seller": product.seller.to_summary_dict(),
+        "cover_image": first.ref_dict() if first is not None else None,
+        "favorite_count": product.favorite_count,
+        "created_at": iso8(product.created_at),
+    }
+
+
+def _active_order_count_sq():
+    """该商品 pending_payment/paid 订单数（聚合子查询，一次算齐防 N+1）。"""
+    return (
+        db.session.query(func.count(Order.id))
+        .filter(
+            Order.product_id == Product.id,
+            Order.status.in_(("pending_payment", "paid")),
+        )
+        .scalar_subquery()
+    )
+
+
+def _single_active_count(product_id: int) -> tuple[int]:
+    """单商品活跃单数（takedown/delete 响应组装复用）。"""
+    count = (
+        db.session.query(func.count(Order.id))
+        .filter(
+            Order.product_id == product_id,
+            Order.status.in_(("pending_payment", "paid")),
+        )
+        .scalar()
+    )
+    return (int(count or 0),)
+
+
+def admin_list_products(
+    school_id: int | None,
+    status: str | None,
+    moderation_status: str | None,
+    keyword: str | None,
+    page: int,
+    page_size: int,
+) -> dict:
+    """全校商品列表：默认排除软删；keyword 字面转义；``created_at DESC``。"""
+    fields: dict[str, str] = {}
+    if status is not None and status not in _ADMIN_LIST_STATUSES:
+        fields["status"] = "status 取值非法"
+    if moderation_status is not None and moderation_status not in MODERATION_STATUSES:
+        fields["moderation_status"] = "moderation_status 取值非法"
+    if keyword is not None and (not isinstance(keyword, str) or len(keyword) > KEYWORD_MAX):
+        fields["keyword"] = f"关键词长度不得超过 {KEYWORD_MAX} 字符"
+    if fields:
+        raise _fields_error(fields)
+
+    conditions = [Product.status != "deleted"]  # 默认排除软删（契约口径）
+    if school_id:
+        conditions.append(Product.school_id == school_id)
+    if status:
+        conditions.append(Product.status == status)
+    if moderation_status:
+        conditions.append(Product.moderation_status == moderation_status)
+    if keyword:
+        pattern = (
+            "%"
+            + keyword[:KEYWORD_MAX].replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+            + "%"
+        )
+        conditions.append(Product.title.like(pattern, escape="\\"))
+    count_sq = _active_order_count_sq()
+    base = db.session.query(Product, count_sq).filter(*conditions)
+    total = db.session.query(func.count(Product.id)).filter(*conditions).scalar()
+    rows = (
+        base.order_by(Product.created_at.desc(), Product.id.desc())
+        .options(*SUMMARY_LOADS)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return {
+        "items": [
+            _admin_product_item(product, int(count or 0)) for product, count in rows
+        ],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "pages": (total + page_size - 1) // page_size,
+    }
+
+
+def _validate_takedown_payload(payload: dict) -> tuple[str, str | None]:
+    """takedown 请求体复验：action 枚举 + reason 条件（force_off 必填）。"""
+    if not isinstance(payload, dict):
+        raise _fields_error({"body": "请求体必须为 JSON 对象"})
+    action = payload.get("action")
+    reason = payload.get("reason")
+    fields: dict[str, str] = {}
+    if action not in _TAKEDOWN_ACTIONS:
+        fields["action"] = "action 取值非法"
+    if action == "force_off":
+        if not isinstance(reason, str) or not 1 <= len(reason) <= 200:
+            fields["reason"] = "请填写原因（1–200 字符）"
+    elif reason is not None and (not isinstance(reason, str) or len(reason) > 200):
+        fields["reason"] = "原因不得超过 200 字符"
+    if fields:
+        raise _fields_error(fields)
+    return action, reason
+
+
+def _admin_product_or_404(product_id: int) -> Product:
+    """管理侧商品装载：不存在或已软删一律 404/9002（不可操作目标）。"""
+    product = db.session.get(Product, product_id)
+    if product is None or product.status == "deleted":
+        raise product_not_found()
+    return product
+
+
+def admin_takedown(admin: User, product_id: int, payload: dict) -> dict:
+    """强制下架 / 恢复 / 误报放行（FR-ADM-03 + 需求「驳回误报」）。
+
+    校验链：9001 → 404/9002 → 409/9003(状态域)。锁序（R7 卖家单用户
+    入口）：卖家行 FOR UPDATE（认证态当前读）→ 商品行 FOR UPDATE →
+    锁后复核状态域（竞态败者 9003）；restore 再锁定当前读活跃订单分叉：
+    有活跃单 → trading（NFR-10 零重复下单面）；无活跃单且卖家 approved
+    且同商品校 → on_sale；未认证或异校 → 保持 off_sale（不代为上架）。
+    moderation：force_off 时 pending_review→handled；restore/dismiss →
+    normal（恢复 = 撤销处置）。写日志；状态迁移 commit 后 emit
+    STATUS_CHANGED + 失效缓存（先 commit 后 emit 既有纪律）。
+    """
+    action, reason = _validate_takedown_payload(payload)
+    product = _admin_product_or_404(product_id)
+    # 锁序：卖家行 → 商品行（SQLite FOR UPDATE 为 no-op，复核承担语义；
+    # 真实 MySQL 交错验证移交 int5）
+    seller = db.session.execute(
+        db.select(User).where(User.id == product.seller_id).with_for_update()
+    ).scalar_one()
+    product = db.session.execute(
+        db.select(Product).where(Product.id == product_id).with_for_update()
+    ).scalar_one()
+    if product is None or product.status == "deleted":
+        raise product_not_found()
+
+    old_status = product.status
+    if action == "force_off":
+        if product.status not in ("on_sale", "trading"):
+            raise ApiError(ErrorCode.CONFLICT)
+        product.status = "off_sale"
+        product.forced_off = True
+        if product.moderation_status == "pending_review":
+            product.moderation_status = "handled"
+        admin_log_service.record_admin_log(
+            admin, "product", product.id, f"商品 {product.title}", "force_off",
+            reason=reason,
+        )
+        db.session.commit()
+    elif action == "restore":
+        if not (product.status == "off_sale" and product.forced_off):
+            raise ApiError(ErrorCode.CONFLICT)  # 卖家主动下架不归管理员恢复
+        product.forced_off = False
+        has_active_order = (
+            db.session.execute(
+                db.select(Order.id)
+                .where(
+                    Order.product_id == product.id,
+                    Order.status.in_(("pending_payment", "paid")),
+                )
+                .with_for_update()
+            ).first()
+            is not None
+        )
+        if has_active_order:
+            product.status = "trading"  # 活跃单分叉（交易冻结解除）
+        elif (
+            seller is not None
+            and seller.auth_status == "approved"
+            and seller.school_id == product.school_id
+        ):
+            product.status = "on_sale"
+        # 未认证或异校：保持 off_sale（等卖家重新认证后自行上架）
+        if product.moderation_status in ("pending_review", "handled"):
+            product.moderation_status = "normal"  # 恢复 = 撤销处置
+        admin_log_service.record_admin_log(
+            admin, "product", product.id, f"商品 {product.title}", "restore",
+            reason=reason,
+        )
+        db.session.commit()
+    else:  # dismiss：仅置 normal，不动 status/forced_off
+        if product.moderation_status != "pending_review":
+            raise ApiError(ErrorCode.CONFLICT)
+        product.moderation_status = "normal"
+        admin_log_service.record_admin_log(
+            admin, "product", product.id, f"商品 {product.title}", "dismiss",
+            reason=reason,
+        )
+        db.session.commit()
+
+    db.session.refresh(product)
+    invalidate_detail_cache(product)
+    if product.status != old_status:
+        events.emit(events.PRODUCT_STATUS_CHANGED, product, old_status)
+    return _admin_product_item(product, *_single_active_count(product.id))
+
+
+def _validate_delete_payload(payload: dict) -> str:
+    """管理员删除 reason 必填 1–200（FR-ADM-03/09 留痕）。"""
+    if not isinstance(payload, dict):
+        raise _fields_error({"body": "请求体必须为 JSON 对象"})
+    reason = payload.get("reason")
+    if not isinstance(reason, str) or not 1 <= len(reason) <= 200:
+        raise _fields_error({"reason": "请填写原因（1–200 字符）"})
+    return reason
+
+
+def admin_delete(admin: User, product_id: int, payload: dict) -> dict:
+    """管理员删除（软删，事件/缓存联动复用 b2 既有链路）。
+
+    校验链：9001(reason 必填 1–200) → 404/9002 → 409/9003（sold 不可删
+    与卖家侧同口径；存在 pending_payment/paid 活跃单即禁删——判据为活跃
+    订单而非商品状态，off_sale 且有活跃单同样禁删）。商品行 FOR UPDATE
+    后锁定当前读活跃订单；写日志（action=delete_product + reason）。
+    """
+    reason = _validate_delete_payload(payload)
+    product = _admin_product_or_404(product_id)
+    if product.status == "sold":
+        raise ApiError(ErrorCode.CONFLICT)  # sold 不可删
+    product = db.session.execute(
+        db.select(Product).where(Product.id == product_id).with_for_update()
+    ).scalar_one()
+    _assert_no_active_order_locked(product_id, "商品存在进行中订单，暂不可删除")
+    product.status = "deleted"
+    admin_log_service.record_admin_log(
+        admin, "product", product.id, f"商品 {product.title}", "delete_product",
+        reason=reason,
+    )
+    db.session.commit()
+    invalidate_detail_cache(product)
+    events.emit(events.PRODUCT_DELETED, product.id)
+    return {"id": product.id, "deleted": True}
 
 
 # ---- b2be2 接口（Interfaces 节钉死签名；显式 scope 参数，不读 g）----
