@@ -6,12 +6,14 @@
 """
 
 import re
+import time
 from typing import TYPE_CHECKING
 
-from flask import current_app
+from flask import current_app, g
+from flask_jwt_extended import decode_token
 from sqlalchemy.exc import IntegrityError
 
-from src.common import redis_client, security
+from src.common import redis_client, security, token_store
 from src.common.auth import scoped_key
 from src.common.errors import ApiError, ErrorCode
 from src.model import User, db
@@ -159,6 +161,9 @@ def login(account: str, password: str, client_ip: str) -> tuple[User, str, int]:
         raise ApiError(ErrorCode.ACCOUNT_BANNED)
     _clear_login_failures(client_ip)
     token, expires_in = security.issue_token(user)
+    # b5 加速层登记（决策点 8）：签发后一行调用——ZADD jti（score=过期时间），
+    # 封禁时 revoke_all 据此批量拉黑；登记失败仅告警不阻断登录
+    token_store.register_jti(user.id, decode_token(token)["jti"], time.time() + expires_in)
     return user, token, expires_in
 
 
@@ -197,10 +202,20 @@ def _clear_login_failures(client_ip: str) -> None:
 
 
 def logout(jti: str, remaining_seconds: int) -> dict:
-    """jti 写黑名单至令牌自然过期；Redis 故障返回降级标记（仍 200）。"""
+    """jti 写黑名单至令牌自然过期；Redis 故障返回降级标记（仍 200）。
+
+    b5（决策点 8）登出顺带从登记簿移除该 jti（``token_store.remove_jti``）：
+    登记簿是「仍在手令牌」的清单，登出的令牌不应再被 ``revoke_all`` 误伤
+    （黑名单本身已覆盖，双写无害但登记簿保持准确）。``user_id`` 取请求
+    上下文 ``g.current_user``（inject_scope 必填；``routes/auth.py`` 不在
+    白名单，服务内读取请求上下文保持调用面不变）。
+    """
+    operator = getattr(g, "current_user", None)
     try:
         client: Redis = redis_client.get_redis()
         client.setex(scoped_key("auth:blacklist", jti), max(int(remaining_seconds), 1), "1")
+        if operator is not None:
+            token_store.remove_jti(operator.id, jti)
         return {}
     except Exception as exc:  # noqa: BLE001 - 降级显式可见（契约 logout 200 语义）
         current_app.logger.warning("Redis 不可用，logout 黑名单未落: %s", exc)

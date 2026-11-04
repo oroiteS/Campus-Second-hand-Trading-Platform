@@ -11,7 +11,7 @@ from functools import wraps
 from typing import TYPE_CHECKING
 
 from flask import current_app, g, request
-from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
+from flask_jwt_extended import get_jwt, get_jwt_identity, verify_jwt_in_request
 
 from src.common import redis_client
 from src.common.errors import ApiError, ErrorCode
@@ -37,15 +37,38 @@ def scoped_key(namespace: str, *parts: object) -> str:
 
 
 def _load_current_user() -> User:
-    """按 JWT identity 查库并挂 ``g.current_user``（inject_scope 已查则复用）。"""
+    """按 JWT identity 查库并挂 ``g.current_user``（inject_scope 已查则复用）。
+
+    b5 权威层（R2/B1 汇合点 + R5/B7 版本比对 + R9/裁定 4 顺序）：缓存
+    命中分支与查库分支**汇合后、返回前**统一执行两条检查——
+
+    ① ``status != "active"`` → ``403/2006``（先判 status）；
+    ② ``get_jwt().get("tv") != user.token_version`` → ``401/1003``（再判 tv）。
+
+    **顺序钉死为 status 先、tv 后，不得颠倒或合并成单一表达式**：ban 同
+    事务自增 ``token_version``，被封账号在手令牌的 tv 必然落后——若先判
+    tv，封禁用户永远落 1003，2006 与前端 ``handleBannedUser()`` 形同虚设。
+    两条路径均经过（正常 Bearer 请求 inject_scope 必然先填缓存，缓存早退
+    分支同样落入汇合点），公开接口不经装饰器不受影响。``tv`` 比对零新增
+    查询——claims 随 JWT 验签读出；存量令牌无 ``tv`` 声明（None ≠ 0）
+    在版本比对处被拒。已登记 jti 命中黑名单由 ``token_in_blocklist_loader``
+    在 ``verify_jwt_in_request`` 阶段先行返回 ``401/1003``，**其顺序不改**
+    （R8/裁定 3）。
+    """
     cached = getattr(g, "current_user", None)
     if cached is not None:
-        return cached
-    identity = get_jwt_identity()
-    user = db.session.get(User, int(identity)) if identity else None
-    if user is None:
-        raise ApiError(ErrorCode.TOKEN_INVALID)
-    g.current_user = user
+        user = cached
+    else:
+        identity = get_jwt_identity()
+        user = db.session.get(User, int(identity)) if identity else None
+        if user is None:
+            raise ApiError(ErrorCode.TOKEN_INVALID)
+        g.current_user = user
+    # ---- 汇合点（缓存命中与查库两分支汇合后、返回前统一执行）----
+    if user.status != "active":
+        raise ApiError(ErrorCode.ACCOUNT_BANNED)  # ① 403/2006（先 status）
+    if get_jwt().get("tv") != user.token_version:
+        raise ApiError(ErrorCode.TOKEN_REVOKED)  # ② 401/1003（后 tv）
     return user
 
 

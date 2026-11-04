@@ -39,7 +39,7 @@ def _user(user_id: int):
 
 def _h(user_id: int) -> dict[str, str]:
     """按用户 id 签发 Authorization 头。"""
-    token, _ = security.issue_token(type("O", (), {"id": user_id})())
+    token, _ = security.issue_token(type("O", (), {"id": user_id, "token_version": 0})())
     return {"Authorization": f"Bearer {token}"}
 
 

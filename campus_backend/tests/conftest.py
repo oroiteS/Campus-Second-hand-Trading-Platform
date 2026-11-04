@@ -118,6 +118,8 @@ class FakeRedis:
         self.store: dict[str, str] = {}
         self.lists: dict[str, list[str]] = {}
         self.hashes: dict[str, dict[str, str]] = {}
+        # 有序集合（b5be jti 登记簿：member → float score）
+        self.zsets: dict[str, dict[str, float]] = {}
         # TTL 记录（b4 F2：meta 键自愈 TTL 断言用；键 → 最近一次 EXPIRE 秒数）
         self.ttls: dict[str, int] = {}
         self.fail = False
@@ -142,12 +144,15 @@ class FakeRedis:
     def setex(self, key: str, seconds: int, value: str) -> None:
         self._maybe_fail()
         self.store[key] = str(value)
+        # SETEX = SET + EXPIRE：记录 TTL（b5be revoke_all 黑名单 TTL 断言用）
+        self.ttls[key] = int(seconds)
 
     def delete(self, *keys: str) -> int:
-        """DEL 任意类型键（string/list/hash 三键空间，与 redis-py 同构）。
+        """DEL 任意类型键（string/list/hash/zset 四键空间，与 redis-py 同构）。
 
         b4be 修正：既有实现只清 store——recent LIST 重写（delete + rpush）
         会因 list 未删而翻倍。返回删除键数（一键跨空间只计一次）。
+        b5be 增量：纳入 zset 键空间（jti 登记簿 revoke_all 的 DEL）。
         """
         self._maybe_fail()
         removed = 0
@@ -156,6 +161,7 @@ class FakeRedis:
                 self.store.pop(key, None) is not None
                 or self.lists.pop(key, None) is not None
                 or self.hashes.pop(key, None) is not None
+                or self.zsets.pop(key, None) is not None
             )
             if existed:
                 removed += 1
@@ -279,6 +285,84 @@ class FakeRedis:
         self._maybe_fail()
         return self._list_window(self.lists.get(key, []), start, end)
 
+    # ---- 有序集合操作（b5be jti 登记簿：ZADD/ZREM/ZREMRANGEBYSCORE/
+    #      ZRANGEBYSCORE/ZRANGE；score 一律 float，与 redis-py withscores
+    #      语义同构；'-inf'/'+inf' 边界支持）----
+
+    def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        """新增成员数（已存在成员仅更新 score，不重复计数，redis-py 语义）。"""
+        self._maybe_fail()
+        bucket = self.zsets.setdefault(key, {})
+        added = 0
+        for member, score in mapping.items():
+            if member not in bucket:
+                added += 1
+            bucket[member] = float(score)
+        return added
+
+    def zrem(self, key: str, *members: str) -> int:
+        return self._zdrop(key, list(members))
+
+    def zremrangebyscore(
+        self, key: str, min_score: str | float, max_score: str | float
+    ) -> int:
+        """按 score 区间移除（'-inf' 含端点语义由闭区间表达）。"""
+        removed = self._zrangebyscore(
+            key, min_score, max_score, withscores=False
+        )
+        return self._zdrop(key, removed)
+
+    def zrangebyscore(
+        self,
+        key: str,
+        min_score: str | float,
+        max_score: str | float,
+        *,
+        withscores: bool = False,
+    ):
+        return self._zrangebyscore(key, min_score, max_score, withscores=withscores)
+
+    def zrange(self, key: str, start: int, stop: int, *, withscores: bool = False):
+        """按 score 升序闭区间切片（负索引自尾数，redis-py zrange 同构）。"""
+        self._maybe_fail()
+        bucket = self.zsets.get(key, {})
+        ordered = sorted(bucket.items(), key=lambda pair: (pair[1], pair[0]))
+        n = len(ordered)
+        lo = start if start >= 0 else max(n + start, 0)
+        hi = stop if stop >= 0 else n + stop  # 闭区间含 stop
+        window = ordered[lo : hi + 1] if lo <= hi else []
+        if withscores:
+            return list(window)
+        return [m for m, _ in window]
+
+    def _zrangebyscore(self, key, min_score, max_score, *, withscores: bool):
+        """score 区间过滤（支持 '-inf'/'+inf'/数值；升序、闭区间端点）。"""
+        self._maybe_fail()
+        bucket = self.zsets.get(key, {})
+        lo = None if min_score in ("-inf",) else float(min_score)
+        hi = None if max_score in ("+inf",) else float(max_score)
+        rows = sorted(
+            (
+                (m, s)
+                for m, s in bucket.items()
+                if (lo is None or s >= lo) and (hi is None or s <= hi)
+            ),
+            key=lambda pair: (pair[1], pair[0]),
+        )
+        return rows if withscores else [m for m, _ in rows]
+
+    def _zdrop(self, key: str, members: list[str]) -> int:
+        self._maybe_fail()
+        bucket = self.zsets.get(key)
+        if bucket is None:
+            return 0
+        removed = 0
+        for member in members:
+            if member in bucket:
+                del bucket[member]
+                removed += 1
+        return removed
+
 
 @pytest.fixture(autouse=True)
 def fake_redis(monkeypatch):
@@ -390,11 +474,17 @@ def approved_user(user_factory, school_fixtures):
 
 @pytest.fixture()
 def make_auth_header(app):
-    """按用户 id 签发 JWT 并返回 Authorization 头。"""
+    """按用户 id 签发 JWT 并返回 Authorization 头。
+
+    b5（R5/B7）：签发侧携带 ``tv`` 声明——存根用户显式 ``token_version=0``
+    （与库内默认一致），签发/比对链路在生产代码上无桩分支。
+    """
 
     def _make(user_id: int) -> dict[str, str]:
         with app.app_context():
-            token, _ = security.issue_token(SimpleNamespace(id=user_id))
+            token, _ = security.issue_token(
+                SimpleNamespace(id=user_id, token_version=0)
+            )
         return {"Authorization": f"Bearer {token}"}
 
     return _make

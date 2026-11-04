@@ -11,7 +11,7 @@ from tests.test_products import PRODUCTS_URL, _verified
 def _h(client, user_id: int) -> dict[str, str]:
     from src.common import security
 
-    token, _ = security.issue_token(type("O", (), {"id": user_id})())
+    token, _ = security.issue_token(type("O", (), {"id": user_id, "token_version": 0})())
     return {"Authorization": f"Bearer {token}"}
 
 
