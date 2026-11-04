@@ -296,18 +296,24 @@ class User(db.Model):
     def display_name_recalc(self, school: "School | None", campus: "Campus | None") -> str:
         """FR-USR-10 展示名生成（全项目单处实现）。
 
-        b5 微改（R2/B5）：``(校区)`` 后缀**仅多校区学校**（
-        ``school.multi_campus``）且本人校区非空时追加——单校区学校即使
-        因校区合并残留 campus 关联也不再拼接括号后缀。本方法不检查认证态
-        （R1）：调用方必须按用户自己的 ``auth_status`` 显式传参——仅
-        approved 传本人学校/校区，其余认证态传 ``(None, None)``；
-        banned 与认证态独立（banned+approved 仍按 approved 规则）。
+        b5 微改（R2/B5 + §链.7 关联安全适配）：``(校区)`` 后缀**仅多校区
+        学校**（``school.multi_campus``）且本人校区非空**且校区确属本人
+        学校**（``campus.school_id == school.id``，异常关联不拼用他校
+        校区名）时追加——单校区学校即使因校区合并残留 campus 关联也不再
+        拼接括号后缀。本方法不检查认证态（R1）：调用方必须按用户自己的
+        ``auth_status`` 显式传参——仅 approved 传本人学校/校区，其余认证态
+        传 ``(None, None)``；banned 与认证态独立（banned+approved 仍按
+        approved 规则）。
         """
         if school is None:
             self.display_name = self.nickname
         else:
             name = f"{self.nickname}-{school.name}"
-            if campus is not None and school.multi_campus:
+            if (
+                campus is not None
+                and school.multi_campus
+                and campus.school_id == school.id
+            ):
                 name = f"{name}({campus.name})"
             self.display_name = name
         return self.display_name
