@@ -106,9 +106,9 @@ class TestOpenApiEndpoints:
         assert res.status_code == 200
         doc = res.get_json()
         assert doc["openapi"] == "3.0.3"
-        # 契约已冻结为 0.5.0（b4 聊天域并入；钉死断言随契约更新，
-        # 见 docs/api/CHANGELOG.md 0.5.0 条目）
-        assert doc["info"]["version"] == "0.5.0"
+        # 契约已冻结为 0.6.0（b5 管理域 + §3.9/§3.10；钉死断言随契约更新，
+        # 见 docs/api/CHANGELOG.md 0.6.0 条目）
+        assert doc["info"]["version"] == "0.6.0"
         assert set(doc["paths"]) == {
             "/health",
             "/openapi.json",
@@ -149,15 +149,38 @@ class TestOpenApiEndpoints:
             "/conversations",
             "/conversations/{id}/messages",
             "/conversations/{id}/read",
+            # b5 管理域（契约 0.6.0：b5be 15 op/13 path + b5be2 3 op/3 path）
+            "/admin/certifications",
+            "/admin/certifications/{id}/review",
+            "/admin/users",
+            "/admin/users/{id}/status",
+            "/admin/users/{id}/certification/revoke",
+            "/admin/products",
+            "/admin/products/{id}/takedown",
+            "/admin/products/{id}",
+            "/admin/schools",
+            "/admin/schools/{id}",
+            "/admin/categories",
+            "/admin/categories/{id}",
+            "/admin/logs",
+            "/admin/schools/import",
+            "/admin/stats/overview",
+            "/admin/stats/trend",
+            # §3.10 订单封面（b5be 第 12 步实现；契约路径先冻结在位）
+            "/images/order-covers/{order_id}",
         }
         assert res.content_type.startswith("application/json")
 
     def test_url_map_matches_contract(self, app):
-        """url_map 与契约 0.4.0 路径逐条对齐：契约每条路径有实现规则，
+        """url_map 与契约 0.6.0 路径逐条对齐：契约每条路径有实现规则，
         实现也无多出的业务路由（swagger 静态资源规则除外）。
 
         归一口径：werkzeug ``<converter:name>`` 与契约 ``{name}`` 都映射为
         匿名占位符 ``{}``（实现侧变量名 product_id/order_id 与契约 id 不逐字）。
+
+        **本轮挂账（显式，不虚勾）**：``/images/order-covers/{order_id}``
+        与 b5be2 三 path（import/stats）属第 12 步 / 接力卡范围——契约
+        路径已冻结在位、实现规则随对应步骤补齐后并入本断言集合。
         """
         import re
 
@@ -165,10 +188,19 @@ class TestOpenApiEndpoints:
 
         from src.config import Config
 
+        _PENDING = {
+            "/images/order-covers/{}",
+            "/admin/schools/import",
+            "/admin/stats/overview",
+            "/admin/stats/trend",
+        }
+
         with open(Config.OPENAPI_YAML_PATH, encoding="utf-8") as f:
             contract_paths = {
-                re.sub(r"\{[^}]+\}", "{}", path) for path in yaml.safe_load(f)["paths"]
-            }
+                re.sub(r"\{[^}]+\}", "{}", path)
+                for path in yaml.safe_load(f)["paths"]
+                if path not in ("",)
+            } - _PENDING
 
         _CONVERTER = re.compile(r"<(?:int|string|path):[^>]+>")
 

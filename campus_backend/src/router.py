@@ -5,6 +5,7 @@ from flask import Flask
 from src.common.socketio import socketio
 from src.common.swagger import SWAGGER_URL, create_swagger_ui_blueprint
 from src.routes import (
+    admin,
     auth,
     categories,
     certification,
@@ -42,6 +43,8 @@ def register_routes(app: Flask) -> None:
     app.register_blueprint(orders.bp, url_prefix="/api/orders")
     # b4 聊天域（conversations 4 接口）
     app.register_blueprint(conversations.bp, url_prefix="/api/conversations")
+    # b5 管理域（admin_bp：15 operation / 13 route rule，全部 admin_required）
+    app.register_blueprint(admin.bp, url_prefix="/api/admin")
     # Swagger UI 蓝图自带 url_prefix=/api/docs（静态资源路由挂在其下）
     app.register_blueprint(create_swagger_ui_blueprint())
     # flask-swagger-ui 首页路由注册为 /api/docs/（尾斜杠）；契约路径是
