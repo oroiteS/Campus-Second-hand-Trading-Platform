@@ -5,6 +5,7 @@ from decimal import Decimal
 
 import pytest
 
+from src.common.auth import scoped_key
 from src.common.errors import ApiError
 from src.model import Order, Product, User, db
 from src.services import product_service
@@ -387,3 +388,135 @@ class TestSellerDeleteActiveOrder:
         product = product_factory(seller, category_fixtures.items[0].id)
         product_service.delete(db.session.get(User, seller["id"]), product.id)
         assert db.session.get(Product, product.id).status == "deleted"
+
+
+class TestSensitiveHook:
+    """敏感词挂钩（发布/编辑命中 → pending_review 照常上架；变异测试）。"""
+
+    def _publish_payload(self, seller, owned_product_images, category_fixtures, **over):
+        payload = {
+            "title": over.pop("title", "出一台九成新键盘"),
+            "description": over.pop("description", "自用一年，无拆修"),
+            "price": "66.00",
+            "category_id": category_fixtures.items[0].id,
+            "condition": "excellent",
+            "image_ids": owned_product_images(seller["id"], 1),
+        }
+        payload.update(over)
+        return payload
+
+    def _publish(self, seller, owned_product_images, category_fixtures, **over) -> Product:
+        user = db.session.get(User, seller["id"])
+        payload = self._publish_payload(
+            seller, owned_product_images, category_fixtures, **over
+        )
+        return product_service.create(user, payload)
+
+    def test_hit_marks_pending_review_and_lists_normally(
+        self, seller, owned_product_images, category_fixtures
+    ):
+        product = self._publish(
+            seller, owned_product_images, category_fixtures,
+            description="便宜出，加微信详聊",
+        )
+        assert product.moderation_status == "pending_review"  # 命中即标记
+        assert product.status == "on_sale"  # 照常上架（不拦截发布）
+
+    def test_miss_keeps_normal(self, seller, owned_product_images, category_fixtures):
+        product = self._publish(seller, owned_product_images, category_fixtures)
+        assert product.moderation_status == "normal"
+
+    def test_edit_rematches(self, seller, owned_product_images, category_fixtures):
+        user = db.session.get(User, seller["id"])
+        product = self._publish(seller, owned_product_images, category_fixtures)
+        assert product.moderation_status == "normal"
+        payload = self._publish_payload(
+            seller, owned_product_images, category_fixtures,
+            description="加微信自提",  # 编辑后命中
+        )
+        updated = product_service.update(user, product.id, payload)
+        assert updated.moderation_status == "pending_review"
+
+    def test_mutation_add_word_turns_red_then_remove_turns_green(
+        self, seller, owned_product_images, category_fixtures, monkeypatch
+    ):
+        """变异测试：词表增删 → 用例恰红恰绿（以 moderation 判据双向实证）。"""
+        from src.common import sensitive_words
+
+        # 基线：词表无「试试看」→ normal
+        base = self._publish(
+            seller, owned_product_images, category_fixtures,
+            description="全新未拆封试试看",
+        )
+        assert base.moderation_status == "normal"
+        # 变异一：词表增词 → 恰红（命中标记）
+        monkeypatch.setattr(
+            sensitive_words, "WORDS", sensitive_words.WORDS + ("试试看",)
+        )
+        hit = self._publish(
+            seller, owned_product_images, category_fixtures,
+            description="全新未拆封试试看",
+        )
+        assert hit.moderation_status == "pending_review"
+        # 变异二：词表删词 → 恰绿（原本命中的「加微信」不再命中）
+        monkeypatch.setattr(
+            sensitive_words, "WORDS",
+            tuple(w for w in sensitive_words.WORDS if w != "加微信"),
+        )
+        green = self._publish(
+            seller, owned_product_images, category_fixtures,
+            description="便宜出，加微信详聊",
+        )
+        assert green.moderation_status == "normal"
+
+    def test_miss_path_zero_diff_from_baseline(
+        self, seller, owned_product_images, category_fixtures, app
+    ):
+        """未命中路径与基线零 diff：事件序列、缓存键、向量元数据键一致。"""
+        from src.services import events
+
+        user = db.session.get(User, seller["id"])
+        product = self._publish(seller, owned_product_images, category_fixtures)
+        body = product_service.detail_payload(product, user)
+        # moderation 不进向量 metadata（词表命中与否不影响 vector 链路入参键）
+        from src.services import vector_service
+
+        metadata_keys = set(vector_service._product_metadata(product))
+        assert "moderation_status" not in metadata_keys
+        # detail 缓存键只含 school/product 段（缓存键零变化）
+        assert product_service._detail_cache_key(product) == (
+            scoped_key("product:detail", product.school_id, product.id)
+        )
+        # 正常路径事件签名不变（PUBLISHED 仍按 (product) 触发）
+        seen: list[int] = []
+
+        def _record(*args):  # 总线契约：handler 只收载荷（不含事件名）
+            seen.append(len(args))
+
+        events.subscribe(events.PRODUCT_PUBLISHED, _record)
+        try:
+            self._publish(seller, owned_product_images, category_fixtures)
+            assert seen == [1]  # PUBLISHED 仍按 (product) 单参签名触发
+        finally:
+            events._HANDLERS[events.PRODUCT_PUBLISHED].remove(_record)
+        assert body["status"] == "on_sale"  # C 端投影无 moderation 面（零 diff）
+
+    def test_hit_words_list_not_exposed(
+        self, seller, owned_product_images, category_fixtures
+    ):
+        """命中词列表不进响应（避免向发布者泄露词库）；用户原文原样保留。
+
+        description 是发布者自己的文本（原样保存口径）；「不进响应」约束
+        的是**命中的词库条目清单**——响应不得出现 hits/matched 之类字段。
+        """
+        user = db.session.get(User, seller["id"])
+        product = self._publish(
+            seller, owned_product_images, category_fixtures,
+            description="加微信详聊",
+        )
+        detail = product_service.detail_payload(product, user)
+        assert detail["description"] == "加微信详聊"  # 原文保留
+        assert not any(
+            key in detail for key in ("hits", "matched_words", "sensitive_words")
+        )
+        assert product.moderation_status == "pending_review"

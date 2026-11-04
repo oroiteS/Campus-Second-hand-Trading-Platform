@@ -186,14 +186,36 @@ def _validate_product_payload(user: User, payload: dict) -> dict:
     }
 
 
+def _moderation_for_text(title: str, description: str) -> str:
+    """敏感词挂钩（§链.4，决策点 6）：命中 → pending_review，否则 normal。
+
+    挂钩点仅 create / update 两处；校验文本 = ``f"{title}{description}"``。
+    **商品照常上架**（需求明文：命中即标记，不拦截发布）；命中词列表仅写
+    结构化日志（不入库、不进响应——避免向发布者泄露词库）。词库静态内置，
+    管理界面属范围外（批次计划决策点 6）。
+    """
+    from src.common import sensitive_words
+
+    hits = sensitive_words.match(f"{title}{description}")
+    if hits:
+        # 结构化日志含词表内容属内部日志：不进 message 响应、不入库
+        current_app.logger.info(
+            "商品文本命中敏感词 moderation=pending_review hits=%s", hits
+        )
+        return "pending_review"
+    return "normal"
+
+
 # ---- 发布 ----
 
 
 def create(user: User, payload: dict) -> Product:
-    """发布：字段复验 → products + product_images 同一事务 → emit PUBLISHED。
+    """发布：字段复验 → 敏感词标记 → products + product_images 同一事务
+    → emit PUBLISHED。
 
-    管理员一律 9003；发布即上架（status=on_sale），moderation_status=normal
-    （敏感词库 b5 接入，钩子占位）。
+    管理员一律 9003；发布即上架（status=on_sale）；``moderation_status``
+    由敏感词匹配决定（命中 → pending_review，否则 normal，与 b2 建列
+    默认一致）。
     """
     if user.role == "admin":
         raise admin_rejected("发布商品")
@@ -209,7 +231,9 @@ def create(user: User, payload: dict) -> Product:
         original_price=normalized["original_price"],
         condition=normalized["condition"],
         status="on_sale",
-        moderation_status="normal",
+        moderation_status=_moderation_for_text(
+            normalized["title"], normalized["description"]
+        ),
     )
     for sort_order, image_id in enumerate(normalized["image_ids"]):
         product.product_images.append(
@@ -573,6 +597,10 @@ def update(user: User, product_id: int, payload: dict) -> Product:
     product.category_id = normalized["category_id"]
     product.condition = normalized["condition"]
     product.campus_id = normalized["campus_id"]
+    # b5 敏感词挂钩（编辑重匹配；命中不改上下架状态与既有链路）
+    product.moderation_status = _moderation_for_text(
+        normalized["title"], normalized["description"]
+    )
     # image_ids 全量替换（数组序=排序）。同表换血须先显式删旧关联并 flush：
     # 单纯 reassign 依赖 delete-orphan，而 UOW 对同 mapper 先 INSERT 新行
     # 后 DELETE 旧行，在 uk_product_image 下撞唯一约束（MySQL 1062 实测）。
