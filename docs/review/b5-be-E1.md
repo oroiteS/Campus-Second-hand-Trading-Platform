@@ -123,3 +123,17 @@
 **未通过项**：无。
 
 > 本报告为独立审查结论，审查过程未修改被审文件；变异副本位于 `/tmp/e1_audit_mutants/`（仓库外），b5be 工作树在审查全程保持干净（提交前 `git status` 复核仅含本报告新增文件）。
+
+---
+
+## 复核 · 第 3 轮补齐（R2/R3/N-5）
+
+- 复核对象：`4bfb178b`（父 `51928305`，仅两文件：脚本 +236/-14 行级改动与报告 +70/-2；`git diff 51928305..4bfb178b --name-only` 核验无白名单外文件）。同源独立复核，聚焦增量。
+- **S9（R2/N-2）链路真实性：✅**。注入点经库源码核验属实——`Server.disconnect`（`socketio/server.py` disconnect → `manager.disconnect`）→ `basic_disconnect`（`socketio/base_manager.py:95-110`）逐房间循环调用 `basic_leave_room`（:103），内部**不经过** `Manager.leave_room` 透传（开发侧说明属实，第 2 轮 S3 直接调用注入函数确实掩盖了该层）。链路五环全部真实：库内抛出 RuntimeError（`rooms=['b5be-q-room']` 实测）→ 尾线程 catch → 新增受控 API `Gate.mark_quarantined`（脚本 :481-495，锁内 O(1) 单向，与断连 handler 同纪律）→ reaper 持锁转世代（gen 1→2 实测）→ 投递 `REJECTED_QUARANTINED` 零帧 + 失败隔离。非预置标记（与第 2 轮 S3 :873-875 手工布置对照明确）；报告如实记录首跑误包装透传层未命中的修正过程。
+- **S10（R3/N-1）五维断言非恒真：✅**。in_cs（holder==tid）、锁重入探针（acquire(blocking=False) 必须 False）、join completed、无死锁（elapsed<5.0）、零误投递（目标恰 1 帧 + 被 join SID 零帧）+ 房间副作用可观测（get_participants 含 b_sid）+ 锁外清理——每一维都可独立翻红；负控 m3（注入裸 emit→被 join SID delta=1）经报告记录佐证「零误投递」维判别力。机理注记经核验属实：`base_manager.py`/`manager.py` 均无 Lock/threading 字段（本审查 grep 为空），「锁内 join_room 风险是共享房间状态变更而非死锁」成立；禁止清单条目 2 维持禁止并获得首次 S 级实测依据，处置（维持禁止+记录依据）合理。
+- **`_recheck` 检查前移无新风险：✅**。generation 检查仍在最前（S4/S4b 判定不变）；第 2 轮 S3（quarantined 且 alive）命中同一 quarantined 分支、终态不变（复跑回归确认）；S2（无 quarantine）走 alive 分支不变；S5b（无 quarantine）走 dead_marks 分支不变；S9 的「quarantined+转世代后同代投递」正是前移所修复的洗白路径。语义上 quarantine 是更具体可疑态、优先报告合理。全量回归 18 项保持 PASS 复跑证实无回归。
+- **负控可信：✅（抽查 2 个自行复现）**。m2（quarantined 移回 alive 后）：S9 FAIL→`REJECTED_CLOSED (record not alive)` 洗白，退出码 1；m1（删除 mark_quarantined 调用）：S9 FAIL→`marked=False`+`REJECTED_CLOSED`，退出码 1。均与报告负控记录一致；/tmp/e1_r3_review/ 副本运行，`git status --porcelain` 复核工作树零留痕。
+- **勘误一致性：✅**。脚本两处 `:77` 引用正确（模块 docstring :12、CountingQueue docstring :152），残留 `:78` 仅存在于勘误说明文本；报告 :78 残留仅两处且均为勘误上下文（:48 勘误注记、:204 N-5 节）。本审查独立核验 `engineio/socket.py:77` 为 `self.queue.put(pkt)`、:78 起为 logger.info——勘误正确。
+- **未扩散：✅**。diff 9 hunks 全部过目：docstring/CountingQueue 注释、mark_quarantined 新增、_recheck 顺序、scenario_9/10 新增、main 挂载、verdict 文案 round-2→round-3。守卫（G4）、阈值（G5）、全局 epoch、模拟权威源、投递三段流程均未改动——R1/R4/R5 与 N-3/N-4 留账范围未变，判定结构（原型级有保留通过）未被本轮改动。
+- **独立复跑：✅ rc=0**。运行前 5010 无监听；**20/20 PASS**（18 项回归 + S9 + S10），`E1 ROUND-3: all scenario checks passed (model-level; prototype pass != production gate correctness)`，约 18s；运行后 5010 无监听、无残留进程、Redis db4 `0→0`、`b5be-` 表 `0→0`、`non-daemon threads left=[]`。S9/S10 实测行与报告判定表一致。
+- **复核结论：通过（维持「有保留通过」判定结构）**。R2/R3 在实验层面已补齐且链路真实、判别力实证；N-5 勘误正确。R2/R3 相应出账（生产实现仍须按 S9 模式落地「收尾线程 catch 清理失败 → mark_quarantined」路径，并按 S10 依据维持锁内禁止房间操作）；R1/R4/R5 与 N-3/N-4 继续留第 10 步对账，R9/be-4 四处打勾义务不变。
