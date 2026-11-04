@@ -272,6 +272,60 @@ def check_membership(user: User, conversation_id: int) -> Conversation:
     return conversation
 
 
+# ---- 四态门控（R8/裁定 2 + R9/be-2 按角色分码；按序短路，禁止合并）----
+
+
+# pending 会话写拒绝的通用无隐私文案（REST 409/9003 与 WS message:error
+# 9003 同文；不得暴露对方学校、认证状态、审核进度）
+PENDING_WRITE_MESSAGE = "会话当前不可操作，请稍后刷新重试"
+
+
+def derive_conversation_state(
+    conversation: Conversation, user_a: User, user_b: User
+) -> str:
+    """四态派生（唯一实现口径，按序短路）：① invalidated → ② suspended →
+    ③ pending → ④ verified。
+
+    ① ``invalidated_at`` 非空（单向永久墓碑）；② 任一方
+    ``auth_status != approved``（撤销期暂停，无列、派生态）；③
+    ``history_audit_state == "pending"``（只读待核）；④ 其余正常。
+    """
+    if conversation.invalidated_at is not None:
+        return "invalidated"
+    if user_a.auth_status != "approved" or user_b.auth_status != "approved":
+        return "suspended"
+    if conversation.history_audit_state == "pending":
+        return "pending"
+    return "verified"
+
+
+def check_membership_gated(
+    user: User, conversation_id: int, *, write: bool = False
+) -> tuple[Conversation, str]:
+    """成员校验 + 四态门控（REST 三端点与 WS send 共用同一权威口径）。
+
+    - invalidated / suspended：**对端（仍 approved 一方）** 读写一律
+      ``404/9002``「会话不存在」；被撤销方本人由 ``@verified_required``
+      （路由）/ 握手第⑤步先拦 ``1004``，到不了本判定（不得在此为其造 404）；
+    - pending：读放行（列表/历史照常）；**写拒绝**（REST ``409/9003``，
+      WS ``message:error 9003``——文案通用无隐私）；
+    - verified：全能力。
+    """
+    conversation = check_membership(user, conversation_id)
+    peer_id = (
+        conversation.user_b_id
+        if user.id == conversation.user_a_id
+        else conversation.user_a_id
+    )
+    peer = db.session.get(User, peer_id)
+    state = derive_conversation_state(conversation, user, peer)
+    if state in ("invalidated", "suspended"):
+        raise conversation_not_found()
+    if write and state == "pending":
+        raise ApiError(ErrorCode.CONFLICT, message=PENDING_WRITE_MESSAGE)
+    return conversation, state
+
+
 # ---- 创建 / 复用（幂等，FR-CHT-03）----
 
 
@@ -317,6 +371,10 @@ def get_or_create(user: User, payload: dict) -> dict:
         raise _fields_error({"peer_id": "不能与自己发起会话"})
     user_a_id, user_b_id = min(user.id, peer.id), max(user.id, peer.id)
     conversation = _find_pair(user_a_id, user_b_id)
+    if conversation is not None and conversation.invalidated_at is not None:
+        # §3.9-1 墓碑拒绝复用：不新建、不复用、不返回 200——与对端不存在/
+        # 异校/未认证等可比较分支同一完整 404 体（防探测同族）
+        raise peer_not_found()
     if conversation is None:
         conversation = Conversation(
             user_a_id=user_a_id,
@@ -330,6 +388,8 @@ def get_or_create(user: User, payload: dict) -> dict:
             # uk_user_pair 并发双开撞库：整体回滚后按同一规范化口径转复用
             db.session.rollback()
             conversation = _find_pair(user_a_id, user_b_id)
+            if conversation is not None and conversation.invalidated_at is not None:
+                raise peer_not_found() from None  # 撞唯一重查路径同口径
             if conversation is None:
                 raise
     _attach_room_to_online(conversation.id, (user.id, peer.id))
@@ -364,9 +424,20 @@ def list_conversations(user: User, page: int, page_size: int) -> dict:
     """
     if user.role == "admin":
         raise admin_rejected("查看会话列表")
+    # 「当前可用会话」（§3.9-1/8）：排除 invalidated 墓碑与撤销期暂停
+    # suspended——列表是过滤（不返 404）；pending 会话照常出现（读放行）
+    user_a_alias = db.aliased(User)
+    user_b_alias = db.aliased(User)
     query = (
         scoped_query(Conversation)
         .filter(*_own_conversation_filter(user.id, user.school_id))
+        .join(user_a_alias, Conversation.user_a_id == user_a_alias.id)
+        .join(user_b_alias, Conversation.user_b_id == user_b_alias.id)
+        .filter(
+            Conversation.invalidated_at.is_(None),
+            user_a_alias.auth_status == "approved",
+            user_b_alias.auth_status == "approved",
+        )
         .order_by(
             Conversation.last_message_at.is_(None),  # ASC：NULL（空会话）恒排最后
             Conversation.last_message_at.desc(),
@@ -470,7 +541,9 @@ def list_messages(user: User, conversation_id: int, page: int, page_size: int) -
     """
     if user.role == "admin":
         raise admin_rejected("查看聊天记录")
-    conversation = check_membership(user, conversation_id)
+    # 四态门控（读）：invalidated/suspended → 404/9002；pending 只读放行。
+    # can_write 是可过期 UI 提示（每次权威重算、fail-closed），不是授权。
+    conversation, state = check_membership_gated(user, conversation_id)
     base = (
         db.session.query(ChatMessage)
         .filter(ChatMessage.conversation_id == conversation.id)
@@ -489,7 +562,7 @@ def list_messages(user: User, conversation_id: int, page: int, page_size: int) -
                 }
             )
             items = [_recent_to_item(e, conversation.id, refs) for e in page_entries]
-            return _page(items, page, page_size, total)
+            return {**_page(items, page, page_size, total), "can_write": state == "verified"}
     rows = base.offset((page - 1) * page_size).limit(page_size).all()
     refs = _image_refs_for_image_ids(
         {int(m.content) for m in rows if m.content_type == "image" and m.content}
@@ -500,7 +573,8 @@ def list_messages(user: User, conversation_id: int, page: int, page_size: int) -
         )
         for m in rows
     ]
-    return _page(items, page, page_size, total)
+    # pending → can_write=false（通用能力信号，不返回原因或对端状态）
+    return {**_page(items, page, page_size, total), "can_write": state == "verified"}
 
 
 # ---- 已读上报（FR-CHT-05）----
@@ -520,7 +594,8 @@ def mark_read(user: User, conversation_id: int, payload: dict) -> tuple[dict, Co
     """
     if user.role == "admin":
         raise admin_rejected("上报已读")
-    conversation = check_membership(user, conversation_id)
+    # 四态门控（写）：pending → 409/9003 通用文案；invalidated/suspended → 404/9002
+    conversation, _state = check_membership_gated(user, conversation_id, write=True)
     if payload is None:
         payload = {}
     if not isinstance(payload, dict):
@@ -639,6 +714,21 @@ def send_message(user_id: int, conversation_id: int, payload: dict) -> dict:
     conversation = db.session.get(Conversation, conversation_id)
     if conversation is None or user_id not in (conversation.user_a_id, conversation.user_b_id):
         raise conversation_not_found()
+    # 四态门控（写）：pending → 9003（WS message:error 同文）；
+    # invalidated/suspended → 9002，入口即拒，不落库、不推对端
+    sender = db.session.get(User, user_id)
+    peer_id = (
+        conversation.user_b_id
+        if user_id == conversation.user_a_id
+        else conversation.user_a_id
+    )
+    state = derive_conversation_state(
+        conversation, sender, db.session.get(User, peer_id)
+    )
+    if state in ("invalidated", "suspended"):
+        raise conversation_not_found()
+    if state == "pending":
+        raise ApiError(ErrorCode.CONFLICT, message=PENDING_WRITE_MESSAGE)
     client_msg_id = payload.get("client_msg_id")
     content_type = payload.get("content_type")
     content = payload.get("content")
