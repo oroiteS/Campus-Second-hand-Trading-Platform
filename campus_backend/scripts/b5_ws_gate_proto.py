@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""E1 outbound-gate prototype, round 2: gate model candidate experiment.
+"""E1 outbound-gate prototype, round 3: review reservations R2/R3 filled.
 
 Round 1 (negative, kept in docs/review/b5-门控原型.md) proved that a naive
 blocking gate around Socket.IO emit deadlocks: engine.io Socket.send()
@@ -9,12 +9,20 @@ disconnect handler, which would re-acquire the gate.
 Round 2 candidate model (production would reuse this same module):
   G1. One non-reentrant gate lock serializes: epoch snapshot, final
       revalidation and the physical transport commit point, which is
-      engineio/socket.py:78 ``self.queue.put(pkt)`` (threading mode: unbounded
-      Queue.put, non-blocking; a dedicated writer thread drains it).
+      engineio/socket.py:77 ``self.queue.put(pkt)`` (threading mode:
+      unbounded Queue.put, non-blocking; a dedicated writer thread drains
+      it; line number corrected from :78 in round 3, review N-5).
   G2. Every disconnect-kind callback (Engine.IO close, Server.disconnect,
       client close) only writes an unlocked one-way mark and enqueues a reaper
       job; a reaper thread converts marks into generation bumps under the
-      gate. No callback ever re-enters the gate lock.
+      gate. No callback ever re-enters the gate lock. Round 3 adds the
+      missing cleanup-failure conversion (review R2/N-2): the tail thread
+      that called a disconnect and caught a failing manager cleanup marks
+      the SID quarantined through the controlled gate API (mark_quarantined,
+      O(1) under the gate); the reaper still owns the generation bump; the
+      revalidation treats quarantine BEFORE a plain close (a cleanup-failed
+      SID must not be laundered into a normal disconnect by the generation
+      bump), so the terminal state stays REJECTED_QUARANTINED (S9).
   G3. Delivery = snapshot under lock -> release -> out-of-lock authoritative
       read (simulated authority; production must use an independent DB
       current read) -> re-lock: revalidate (generation, alive, quarantine,
@@ -28,10 +36,25 @@ Round 2 candidate model (production would reuse this same module):
       T_DB=1000ms authoritative-read budget, T_WAIT=3000ms caller wait;
       injected slow-commit delay 600ms >= T_CS.
 
+Round 3 additions (this file keeps all round-2 checks passing):
+  S9: real end-to-end cleanup-failure -> quarantine: the failure is
+      injected on the REAL disconnect cleanup path (Server.disconnect ->
+      manager.disconnect -> per-room leave_room), the exception surfaces to
+      the tail thread, the conversion runs through mark_quarantined + the
+      reaper's locked generation bump (not a pre-seeded flag, unlike the
+      round-2 S3 setup), later delivery is rejected REJECTED_QUARANTINED
+      with zero downstream and another SID still delivers.
+  S10: join_room injected inside the gate's in-lock emit path (review
+      R3/N-1; task-card scenario ① literal element): the injected
+      Server.enter_room cannot re-enter or release the gate lock (probe),
+      does not deadlock, and causes zero mis-delivery; the room side
+      effect is observable and is cleaned out-of-lock afterwards.
+
 This script is an experiment instrument. It wraps library methods only to
 observe timestamps (send/close) or to inject controlled delays/exceptions
-(scenarios ③⑤⑥); production must not wrap library internals. The authority
-is a simulated in-process store: SQL semantics are NOT validated here.
+(scenarios ③⑤⑥ and the round-3 failure path); production must not wrap
+library internals. The authority is a simulated in-process store: SQL
+semantics are NOT validated here.
 
 Run from campus_backend with the existing venv:
   PYTHONPATH=. ../../../campus_backend/.venv/bin/python -u scripts/b5_ws_gate_proto.py
@@ -126,7 +149,8 @@ class CountingQueue:
     """Delegating Queue recording every physical put (the commit point).
 
     Instrument only. Wraps the per-socket Engine.IO queue created via
-    eio.create_queue; put() is the transport commit (engineio/socket.py:78).
+    eio.create_queue; put() is the transport commit (engineio/socket.py:77;
+    line number corrected from :78 in round 3, review N-5).
     """
 
     def __init__(self, inner):
@@ -454,6 +478,21 @@ class Gate:
         self.dead_marks[sid] = str(reason)      # unlocked write, one-way
         self.reap_queue.put(sid)
 
+    def mark_quarantined(self, sid) -> bool:
+        """Controlled conversion for a FAILED cleanup (round 3, R2).
+
+        The tail thread that called a disconnect and caught the cleanup
+        failure marks the SID quarantined under the gate: O(1) short
+        critical section, one-way (never revoked), no emit, no room
+        operations. The reaper still owns the generation bump.
+        """
+        with self.lock:
+            rec = self.sessions.get(sid)
+            if rec is None:
+                return False
+            rec.quarantined = True
+            return True
+
     def _reaper_loop(self):
         while not self.reaper_stop.is_set():
             try:
@@ -487,10 +526,15 @@ class Gate:
         if rec.generation != delivery.generation:
             return "REJECTED_GENERATION", (
                 f"gen {rec.generation} != snapshot {delivery.generation}")
-        if not rec.alive:
-            return "REJECTED_CLOSED", "record not alive"
+        # quarantine BEFORE the plain-close check (round 3, R2): a
+        # cleanup-failed SID must not be laundered into a normal disconnect
+        # by the reaper's generation bump, so the terminal state stays
+        # REJECTED_QUARANTINED even after the bump (S9). The round-2 S3
+        # setup (quarantined, still alive) hits the same branch.
         if rec.quarantined:
             return "REJECTED_QUARANTINED", "quarantined"
+        if not rec.alive:
+            return "REJECTED_CLOSED", "record not alive"
         if delivery.sid in self.dead_marks:
             return "REJECTED_CLOSED", (
                 f"dead mark: {self.dead_marks[delivery.sid]}")
@@ -924,6 +968,169 @@ def scenario_3(fixture, gate, collectors, results):
     rec.quarantined = False
 
 
+def scenario_9_cleanup_failure_e2e(fixture, gate, clients, results):
+    """R2 (review N-2): real end-to-end cleanup-failure -> quarantine.
+
+    Unlike the round-2 S3 setup (pre-seeded flag + direct calls), the
+    failure here is injected on the REAL disconnect cleanup path:
+    Server.disconnect -> manager.disconnect -> basic_disconnect ->
+    per-room basic_leave_room raises INSIDE the library call (the real
+    per-room cleanup entry; Manager.leave_room is only a pass-through the
+    internal loop does not use), the exception surfaces to the tail thread
+    that called the disconnect, that tail converts the failure through the
+    controlled gate API (mark_quarantined), and the reaper converts the
+    dead mark into a generation bump under the gate lock. A later delivery
+    to the SID must be REJECTED_QUARANTINED with zero downstream while
+    another SID still delivers (failure isolation).
+    """
+    a_client, a_col, a_sid = ensure_live_connection(
+        fixture, gate, clients, "uA")
+    b_client, b_col, b_sid = ensure_live_connection(
+        fixture, gate, clients, "uB")
+    q_room = "b5be-q-room"
+    orig_leave = fixture.sio.server.manager.basic_leave_room
+    arm = {"on": False}
+    failed_rooms = []
+
+    def failing_basic_leave_room(sid, namespace, room):
+        if arm["on"] and sid == b_sid and room == q_room:
+            failed_rooms.append(room)
+            raise RuntimeError("injected basic_leave_room failure on the "
+                               "real disconnect cleanup path")
+        return orig_leave(sid, namespace, room)
+
+    fixture.sio.server.manager.basic_leave_room = failing_basic_leave_room
+    gen_before = gate.sessions[b_sid].generation
+    pre_b_frames = b_col.count()
+    cleanup_error = None
+    marked = False
+    reaped = False
+    try:
+        # room setup is a normal out-of-lock operation BEFORE arming
+        fixture.sio.server.enter_room(b_sid, q_room, namespace="/")
+        arm["on"] = True
+        try:
+            # real library disconnect: the per-room cleanup inside it hits
+            # the injected failure and the exception surfaces here (the
+            # tail thread), NOT via a direct call to a mock
+            fixture.sio.server.disconnect(b_sid, namespace="/")
+        except RuntimeError as exc:
+            cleanup_error = str(exc)
+        # controlled conversion (the round-2 model's missing link): the
+        # tail that caught the failing cleanup marks quarantine; the
+        # reaper (already queued by the controlled disconnect handler)
+        # owns the generation bump under the gate lock
+        marked = gate.mark_quarantined(b_sid)
+        arm["on"] = False
+        reaped = wait_for(
+            lambda: gate.sessions.get(b_sid) is not None
+            and not gate.sessions[b_sid].alive, timeout=3)
+        gen_after = gate.sessions[b_sid].generation
+    finally:
+        arm["on"] = False
+        fixture.sio.server.manager.basic_leave_room = orig_leave
+    d = Delivery(sid=b_sid, generation=gate.sessions[b_sid].generation,
+                 user_id="uB", payload={"s": "9-q"})
+    gate.deliver_with_snapshot(d)
+    frames_b = b_col.count() - pre_b_frames
+    # failure isolation: another SID still delivers
+    pre_a_frames = a_col.count()
+    d2 = Delivery(sid=a_sid, generation=gate.sessions[a_sid].generation,
+                  user_id="uA", payload={"s": "9-iso"})
+    gate.deliver_with_snapshot(d2)
+    delivered = wait_for(lambda: a_col.count() > pre_a_frames, timeout=3)
+    ok = (cleanup_error is not None and len(failed_rooms) >= 1
+          and marked and reaped and gen_after > gen_before
+          and d.result == "REJECTED_QUARANTINED" and frames_b == 0
+          and d2.result == "DELIVERED" and bool(delivered))
+    results.add(
+        "S9 cleanup failure -> quarantine (e2e)", ok,
+        f"real Server.disconnect cleanup path: per-room basic_leave_room "
+        f"failure injected INSIDE the library call (RuntimeError surfaced "
+        f"to the tail thread, rooms={failed_rooms}); tail marked "
+        f"quarantined={bool(marked)} via the controlled API; reaper bumped "
+        f"gen {gen_before}->{gen_after} under the lock; later deliver -> "
+        f"{d.result} ({d.detail}), frames delta={frames_b}; other sid -> "
+        f"{d2.result}, frames delta={a_col.count() - pre_a_frames} "
+        f"(failure isolated)")
+
+
+def scenario_10_join_room_under_gate(fixture, gate, clients, results):
+    """R3 (review N-1): join_room injected inside the gate's in-lock emit
+    path (task-card scenario ① literal element).
+
+    A join_room callback (Server.enter_room -> manager.enter_room, the same
+    entry the flask_socketio join_room helper ends in) is invoked
+    synchronously from the gate's emit call stack. Asserts: the injection
+    really runs inside the gate critical section; the gate lock cannot be
+    re-entered (non-blocking probe must fail); no deadlock; zero
+    mis-delivery (exactly one frame to the target, zero to the joined SID);
+    the room side effect is observable and is cleaned out-of-lock.
+    """
+    a_client, a_col, a_sid = ensure_live_connection(
+        fixture, gate, clients, "uA")
+    b_client, b_col, b_sid = ensure_live_connection(
+        fixture, gate, clients, "uB")
+    room = "b5be-lock-join"
+    orig_send_eio_packet = fixture.sio.server._send_eio_packet
+    inj_on = {"on": False}
+    seen = {}
+
+    def injecting_send_eio_packet(eio_sid, pkt):
+        if inj_on["on"]:
+            # runs inside the gate critical section (deliver call stack)
+            seen["in_cs"] = (gate.holder == threading.get_ident())
+            # re-entry probe: while the gate is held, a non-blocking
+            # re-acquire must fail; proves join_room neither released nor
+            # re-entered the gate lock
+            seen["reentry"] = gate.lock.acquire(blocking=False)
+            if seen["reentry"]:
+                gate.lock.release()     # hygiene only; must not happen
+            try:
+                fixture.sio.server.enter_room(b_sid, room, namespace="/")
+                seen["join"] = "completed"
+            except Exception as exc:
+                seen["join"] = f"raised {type(exc).__name__}"
+        return orig_send_eio_packet(eio_sid, pkt)
+
+    fixture.sio.server._send_eio_packet = injecting_send_eio_packet
+    pre_a, pre_b = a_col.count(), b_col.count()
+    try:
+        inj_on["on"] = True
+        d = Delivery(sid=a_sid, generation=gate.sessions[a_sid].generation,
+                     user_id="uA", payload={"s": 10})
+        started = time.time()
+        gate.deliver_with_snapshot(d)
+        elapsed = time.time() - started
+        inj_on["on"] = False
+    finally:
+        fixture.sio.server._send_eio_packet = orig_send_eio_packet
+        inj_on["on"] = False
+    got = wait_for(lambda: a_col.count() - pre_a >= 1, timeout=3)
+    joined = {sid for sid, _ in fixture.sio.server.manager.get_participants(
+        "/", room)}
+    ok = (d.result == "DELIVERED" and bool(got)
+          and a_col.count() - pre_a == 1 and b_col.count() - pre_b == 0
+          and elapsed < 5.0
+          and seen.get("in_cs") is True and seen.get("reentry") is False
+          and seen.get("join") == "completed" and b_sid in joined)
+    results.add(
+        "S10 join_room injected under the gate", ok,
+        f"join_room (Server.enter_room -> manager.enter_room) injected on "
+        f"the gate's in-lock emit path: ran inside the critical section "
+        f"(in_cs={seen.get('in_cs')}); gate-lock re-entry probe refused "
+        f"(reentry={seen.get('reentry')}); join -> {seen.get('join')}; no "
+        f"deadlock ({elapsed:.2f}s); outer deliver -> {d.result} with "
+        f"exactly one frame to the target (delta={a_col.count() - pre_a}) "
+        f"and zero frames to the joined sid (delta={b_col.count() - pre_b}"
+        f"); room side effect observed (joined={b_sid in joined}), cleaned "
+        f"out-of-lock afterwards")
+    # room side effect cleaned OUT of the gate (allow-list: room operations
+    # belong outside the lock; leave_room on a room whose only member is the
+    # joined sid is idempotent and harmless per base_manager)
+    fixture.sio.server.manager.leave_room(b_sid, "/", room)
+
+
 def scenario_4(fixture, gate, collectors, results):
     """④ ABA: old deliveries must never land on a new connection."""
     a_client, a_col, a_sid = collectors["uA"]
@@ -1304,6 +1511,11 @@ def main() -> int:
         scenario_2(fixture, gate, clients, results)
         ensure_live_connection(fixture, gate, clients, "uA")
         scenario_3(fixture, gate, clients, results)
+        # round-3 review reservations: R2 e2e cleanup-failure -> quarantine
+        # (S9; leaves uB disconnected, re-established below) and R3 join_room
+        # under the gate (S10).
+        scenario_9_cleanup_failure_e2e(fixture, gate, clients, results)
+        scenario_10_join_room_under_gate(fixture, gate, clients, results)
         scenario_4(fixture, gate, clients, results)
         scenario_5(fixture, gate, clients, results)
         scenario_6(fixture, gate, clients, results)
@@ -1311,14 +1523,14 @@ def main() -> int:
 
         # -- verdict -------------------------------------------------------
         fails = [r for r in results.summary() if r[1] == "FAIL"]
-        print("\n==== E1 round-2 scenario verdicts ====", flush=True)
+        print("\n==== E1 round-3 scenario verdicts ====", flush=True)
         for s, v, d in results.summary():
             print(f"  {v:4s}  {s}: {d}", flush=True)
         if fails:
-            print(f"E1 ROUND-2: NOT PASSED ({len(fails)} failing checks)",
+            print(f"E1 ROUND-3: NOT PASSED ({len(fails)} failing checks)",
                   flush=True)
             return 1
-        print("E1 ROUND-2: all scenario checks passed (model-level; "
+        print("E1 ROUND-3: all scenario checks passed (model-level; "
               "prototype pass != production gate correctness)", flush=True)
         return 0
     finally:
