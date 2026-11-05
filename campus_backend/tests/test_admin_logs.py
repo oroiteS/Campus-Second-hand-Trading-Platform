@@ -1,12 +1,22 @@
-"""管理操作日志测试：record/list 语义、枚举值域、事务内写入、快照标签。
+"""管理操作日志测试：record/list 语义、枚举值域、事务内写入、快照标签、
+注入日志写入失败 → 四域业务变更整体回滚。
 
 靶点清单逐动作「在册」断言随第 5–9 步各功能用例落（test_admin_certification
 / test_admin_users / test_admin_products / test_admin_schools_categories），
-本文件钉住 helper 本身的口径；``import`` 靶点归 b5be2 卡验收。
+本文件钉住 helper 本身的口径与日志事务面；``import`` 靶点归 b5be2 卡验收。
 """
 
-from src.model import AdminLog, User, db
-from src.services import admin_log_service
+from types import SimpleNamespace
+
+import pytest
+
+from src.model import AdminLog, AuthApplication, Image, User, db
+from src.services import (
+    admin_log_service,
+    certification_service,
+    product_service,
+    user_service,
+)
 
 
 def _make_admin(session) -> User:
@@ -120,3 +130,111 @@ class TestListLogs:
                 "target_label", "action", "reason", "created_at",
             }
             assert item["operator"]["role"] == "admin"  # operator 为当前 UserSummary 引用
+
+
+class TestLogWriteFailureRollsBackFourDomains:
+    """注入 record_admin_log 抛异常 → approve/revoke/ban/takedown 四域
+    业务变更整体回滚、无半状态、无日志落库（T1 P5；审查重点 2）。
+
+    机制依据：record_admin_log 纯 add 不 commit（调用方事务内），日志
+    写入失败在 commit 前抛出 → 该域业务变更随事务整体回滚；学校域同款
+    注入回滚用例（test_recalc_failure_rolls_back_everything）已先行在位，
+    本参数化用例补齐其余四域。
+    """
+
+    @pytest.mark.parametrize("domain", ["approve", "revoke", "ban", "takedown"])
+    def test_log_failure_rolls_back_whole_transaction(
+        self, domain, app, db_create_all, user_factory, school_fixtures,
+        category_fixtures, product_factory, monkeypatch,
+    ):
+        admin = user_factory(role="admin")
+        admin_stub = SimpleNamespace(id=admin["id"])
+        seller = user_factory(
+            school_id=school_fixtures.multi.id,
+            campus_id=school_fixtures.east.id,
+            auth_status="approved",
+        )
+        # ---- 各域造数并定调用/零落库断言 ----
+        if domain == "approve":
+            applicant = user_factory()
+            image = Image(
+                owner_id=applicant["id"],
+                path="student_card/2026-10/rollback.png",
+                mime="image/png",
+                size_bytes=100,
+                sha256="b" * 64,
+                purpose="student_card",
+            )
+            db.session.add(image)
+            db.session.flush()
+            application = AuthApplication(
+                user_id=applicant["id"],
+                school_id=school_fixtures.multi.id,
+                campus_id=school_fixtures.east.id,
+                student_no=applicant["student_no"],
+                real_name="回滚同学",
+                student_card_image_id=image.id,
+                status="pending",
+            )
+            db.session.add(application)
+            applicant_row = db.session.get(User, applicant["id"])
+            applicant_row.auth_status = "pending"
+            db.session.commit()
+
+            def _call():
+                certification_service.review_application(
+                    admin_stub, application.id, {"action": "approve"}
+                )
+
+            def _assert_no_partial_state():
+                assert db.session.get(AuthApplication, application.id).status == "pending"
+                assert db.session.get(User, applicant["id"]).auth_status == "pending"
+
+        elif domain == "revoke":
+            target = seller
+            product = product_factory(target, category_fixtures.items[0].id)
+
+            def _call():
+                user_service.admin_revoke_certification(admin_stub, target["id"])
+
+            def _assert_no_partial_state():
+                row = db.session.get(User, target["id"])
+                assert row.auth_status == "approved"
+                assert row.school_id == school_fixtures.multi.id
+                assert db.session.get(type(product), product.id).status == "on_sale"
+
+        elif domain == "ban":
+            target = user_factory()
+
+            def _call():
+                user_service.admin_set_status(
+                    admin_stub, target["id"], {"action": "ban"}
+                )
+
+            def _assert_no_partial_state():
+                row = db.session.get(User, target["id"])
+                assert (row.status, row.token_version) == ("active", 0)
+
+        else:  # takedown（force_off）
+            product = product_factory(seller, category_fixtures.items[0].id)
+
+            def _call():
+                product_service.admin_takedown(
+                    admin_stub, product.id, {"action": "force_off", "reason": "x"}
+                )
+
+            def _assert_no_partial_state():
+                row = db.session.get(type(product), product.id)
+                assert (row.status, row.forced_off) == ("on_sale", False)
+                assert row.moderation_status == "normal"
+
+        # ---- 注入日志写入失败 → 调用 → 整体回滚 ----
+        def _boom(*args, **kwargs):
+            raise RuntimeError("注入日志写入失败")
+
+        monkeypatch.setattr(admin_log_service, "record_admin_log", _boom)
+        with pytest.raises(RuntimeError):
+            _call()
+        db.session.rollback()
+        _assert_no_partial_state()
+        assert db.session.query(AdminLog).count() == 0  # 日志同回滚
