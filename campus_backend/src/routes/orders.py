@@ -4,7 +4,15 @@
 与事件全部在 service（本层不写 db.session）。全部接口 verified（学生；
 管理员触发由 service 统一 9003）；pay-status 为 GET 且**不缓存**（轮询
 副作用接口，响应体恒最新）。
+
+v2.3 B：``POST /orders`` 从**原始 JSON token** 保真解析 ``expected_price``
+（``parse_float=Decimal``，不经默认 float——``1.000``/``1.23e0`` 等词法
+形态精确保留、超精度 token 在数学整数分判断处拒绝），构造
+``ExpectedPriceToken`` 转交 service；语法错误/非对象沿原 body 错优先。
 """
+
+import json
+from decimal import Decimal
 
 from flask import Blueprint, g, request
 
@@ -15,6 +23,55 @@ from src.common.pagination import parse_pagination
 from src.services import order_service, review_service
 
 bp = Blueprint("orders", __name__)
+
+# 非有限 JSON 常量哨兵（NaN/Infinity/-Infinity）：保真解析不落 float，
+# expected_price 位置按类型错处理，其余字段按各自类型校验拒绝
+_NON_FINITE = object()
+
+_BODY_FIELDS_ERROR = ApiError(
+    ErrorCode.VALIDATION_ERROR,
+    data={"fields": {"body": "请求体必须为 JSON 对象"}},
+)
+
+
+def _load_exact_payload() -> dict:
+    """原始 body 保真解析为 dict（``parse_float=Decimal``）。
+
+    语法错误/非对象沿原 body 错（9001 fields.body）优先——与既有
+    ``get_json(silent=True)`` 失败路径同一 envelope。
+    """
+    raw = request.get_data(cache=True)
+    try:
+        payload = json.loads(
+            raw,
+            parse_float=Decimal,
+            parse_constant=lambda _name: _NON_FINITE,
+        )
+    except (ValueError, RecursionError):
+        raise _BODY_FIELDS_ERROR from None
+    if not isinstance(payload, dict):
+        raise _BODY_FIELDS_ERROR
+    return payload
+
+
+def _expected_price_token(payload: dict) -> order_service.ExpectedPriceToken:
+    """从保真 dict 提取 expected_price token（类型判定不触发任何 float 化）。
+
+    - 缺失 → ``present=False``（必填拒绝）；
+    - ``null``/string/bool/容器/非有限哨兵 → ``type_error=True``；
+    - int/Decimal（JSON number token）→ 精确 Decimal 值。
+    """
+    if "expected_price" not in payload:
+        return order_service.ExpectedPriceToken()
+    raw = payload["expected_price"]
+    if (
+        raw is _NON_FINITE
+        or raw is None
+        or isinstance(raw, (str, bool, list, dict))
+    ):
+        return order_service.ExpectedPriceToken(present=True, type_error=True)
+    value = raw if isinstance(raw, Decimal) else Decimal(raw)  # int → Decimal 精确
+    return order_service.ExpectedPriceToken(present=True, value=value)
 
 
 def _json_payload(optional: bool = False) -> dict:
@@ -33,8 +90,13 @@ def _json_payload(optional: bool = False) -> dict:
 @bp.post("")
 @verified_required
 def create_order():
-    """POST /api/orders —— 下单（管理员 9003；返回 OrderDetail）。"""
-    order = order_service.create(g.current_user, _json_payload())
+    """POST /api/orders —— 下单（管理员 9003；返回 OrderDetail）。
+
+    v2.3：expected_price 原始 token 保真解析后转交 service（锁内比价）。
+    """
+    payload = _load_exact_payload()
+    token = _expected_price_token(payload)
+    order = order_service.create(g.current_user, payload, token)
     return responses.success(order_service.detail_payload(order))
 
 

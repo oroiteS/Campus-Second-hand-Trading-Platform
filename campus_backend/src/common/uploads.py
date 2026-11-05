@@ -61,6 +61,22 @@ _MAGIC_BY_EXT = {
     "webp": _match_webp,
 }
 
+_EXT_BY_MIME = {mime: ext for ext, mime in _EXT_MIME.items()}
+
+
+def magic_matches(mime: str, head: bytes) -> bool:
+    """按存储 MIME 校验文件头魔数（订单封面复制等读回再校验面复用）。
+
+    仅接受经五件套校验的 jpg/png/webp 三种 MIME；其余一律 False。
+    """
+    ext = _EXT_BY_MIME.get((mime or "").lower())
+    return ext is not None and bool(_MAGIC_BY_EXT[ext](head[:12]))
+
+
+def ext_for_mime(mime: str) -> str | None:
+    """存储 MIME → 规范扩展名（订单封面哈希文件名用）。"""
+    return _EXT_BY_MIME.get((mime or "").lower())
+
 # 契约格式约定：统一东八区
 _CST = timezone(timedelta(hours=8))
 

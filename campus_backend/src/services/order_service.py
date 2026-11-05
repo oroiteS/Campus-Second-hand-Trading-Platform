@@ -1,11 +1,29 @@
 """订单域服务（b3be）：创建 / 列表 / 详情 / 支付 / 完成 / 取消 / 超时关闭。
 
-事务与事件口径（任务卡「内部行为契约」，签名不得偏离）：
+事务与事件口径（任务卡「内部行为契约」+ v2.3 订单快照与价格执行规格）：
 
 - **下单双保险（NFR-10 / AC-10）**：Redis 锁 ``lock:product:{id}``（系统库
   ``SET NX EX 10s``）为第一道，DB 条件更新（``WHERE status='on_sale'``）为
-  **权威**——两道各自失败均 3001「商品已被锁定」；订单 + 商品锁定 + 首条
-  状态流水同一事务；**锁在 commit 后释放**（try/finally 防异常悬挂）。
+  **权威**——两道各自失败均 3001「商品已被锁定」；订单 + 快照三列 +
+  封面引用 + 商品锁定 + 首条状态流水同一事务；**锁在 commit 后释放**
+  （try/finally 防异常悬挂）。
+- **v2.3 下单锁序（§链.8 / R7 / 设计 §7）**：Redis 锁 → 买卖双方用户 id
+  升序逐主键 ``FOR UPDATE`` → 商品行 ``FOR UPDATE``（当前读复核本校/
+  on_sale/非自购/卖家 approved）→ ``expected_price`` 锁内精确比价
+  （不等仅本入口 ``409/9003`` 变价文案且零写）→ 图集 ProductImage/Image
+  行锁 → 「源+目标」按字节序文件锁（持至 DB commit 与最后文件操作
+  结束）→ 同版本写订单 amount/标题/成色/封面引用。SQLite（测试库）
+  ``FOR UPDATE`` 为 no-op，语义由锁后复核承担；真实 MySQL 交错移交 int5。
+- **封面私有副本（v2.3 A.3）**：源首图原始字节（含 EXIF）复制到
+  ``UPLOAD_DIR/order_cover/YYYY-MM/<随机唯一存储键>/<sha256>.<ext>``，
+  独占临时写入 + MIME/魔数 + 长度与 hash 核验 + ``O_CREAT|O_EXCL`` 不可
+  覆盖终建；源图缺失/损坏/写盘失败回滚并 ``503/9004``「商品图片暂不可
+  用，请稍后重试」，仅清理本次确认独占且确定未被引用的文件。
+  **结果未知语义（A.3，诚实边界）**：提交开始后连接异常（含 MySQL
+  2013）、提交成功后响应中断或代理 5xx 均可能结果未知——不可把返回
+  500/9005 或 rollback 尝试当成未提交证明，保留可能被引用的最终文件，
+  不自动重发、不发明强幂等；前端对一切创建 5xx 保守视为未知（前端面
+  归 b5fe/int5）。
 - **全部事件先 commit 后 emit**（订阅者异常由总线隔离）；商品状态联动
   （on_sale→trading / trading→on_sale / trading→sold）经条件更新，commit
   后失效商品详情缓存并 emit ``product.status_changed``。
@@ -13,29 +31,38 @@
   不自动补建）、幂等、恒成功；``close_expired`` 每单独立事务（线程可安全
   中断）。
 - 状态机唯一流转入口在 service 层，每次流转写 ``order_status_logs``
-  （创建行 ``from_status=None``），非法边一律 9003。
-- 订单查询按买家/卖家本人过滤（订单冗余 school_id 且买卖双方必同校）；
-  防探测：非买卖双方 / 不存在一律 404/9002；管理员所有交易接口 9003。
+  （创建行 ``from_status=None``），非法边一律 9003。流水投影（v2.3）统一
+  ``operator.label=操作方不可确定``、``note=订单状态已更新``，原始 note
+  仅留库不回显。
+- 订单读授权按参与者（v2.3 A.1/R8-be6：列表按本人 buyer/seller 成员，
+  不按当前学校）；防探测：非买卖双方 / 不存在一律 404/9002；管理员所有
+  交易接口 9003。
 """
 
+import hashlib
 import logging
 import secrets
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
 
 from flask import current_app
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
-from src.common import redis_client
+from src.common import file_coordination, redis_client, uploads
 from src.common.auth import scoped_key
 from src.common.errors import ApiError, ErrorCode
 from src.common.redis_client import SYSTEM_DB_OFFSET
-from src.common.scope import scoped_query
+from src.common.scope import scoped_query  # noqa: F401 - 列表改造（第 4 步投影）前仍被 list_orders 引用
 from src.model import (
     ORDER_STATUSES,
     PAYMENT_CHANNELS,
+    Image,
     Order,
+    OrderCover,
     OrderStatusLog,
     Payment,
     Product,
@@ -59,7 +86,16 @@ PAY_NO_PREFIX = "PAY"
 PAY_QR_CONTENT = "校园二手交易平台模拟支付：本二维码不具备真实支付能力"
 # 下单锁 TTL（秒，任务卡钉死 SET NX EX 10）
 LOCK_TTL_SECONDS = 10
-
+# v2.3 B：expected_price 域（与商品 price 同域，契约 OrderCreateInput）
+EXPECTED_PRICE_MIN = Decimal("0.01")
+EXPECTED_PRICE_MAX = Decimal("99999.99")
+# v2.3 五入口（pay_intent/pay_status/cancel/complete/review）固定 9003 文案
+# （契约逐字，含管理员/业务冲突/1213/1205；勿改一字）
+ORDER_ACTION_UNAVAILABLE_MESSAGE = "订单当前不可操作，请稍后刷新重试"
+# v2.3 B：创建入口变价固定文案（仅 POST /orders；勿改一字）
+PRICE_CHANGED_MESSAGE = "商品价格已变化，请刷新后重新确认"
+# v2.3 A.3：封面不可用固定文案（勿改一字）
+ORDER_COVER_UNAVAILABLE_MESSAGE = "商品图片暂不可用，请稍后重试"
 # 订单状态中文标签（仅出现在 message 文案）
 STATUS_LABELS = {
     "pending_payment": "待支付",
@@ -107,8 +143,75 @@ ORDER_DETAIL_LOADS = ORDER_SUMMARY_LOADS + (
 # ---- 错误助手（跨 service 只读复用的公开名）----
 
 
+@dataclass(frozen=True)
+class ExpectedPriceToken:
+    """``POST /orders`` 的 ``expected_price`` 原始 JSON token 解析结果（v2.3 B）。
+
+    由 ``routes/orders`` 从**原始 body** 以 ``json.loads(parse_float=
+    Decimal)`` 保真解析构造——**不经默认 float**，``1.000``/``1.23e0`` 的
+    词法尾零与指数被 Decimal 精确保留；``NaN``/``Infinity`` 等非有限字面量
+    以哨兵对象表示（``type_error=True``）。``value`` 仅在语法合法且为 JSON
+    number（int/Decimal）时非空。
+    """
+
+    present: bool = False
+    value: Decimal | None = None
+    type_error: bool = False
+
+    @classmethod
+    def from_value(cls, value: Decimal) -> "ExpectedPriceToken":
+        """测试/内部便利构造：合法数值 token。"""
+        return cls(present=True, value=value, type_error=False)
+
+
 def _fields_error(fields: dict[str, str]) -> ApiError:
     return ApiError(ErrorCode.VALIDATION_ERROR, data={"fields": fields})
+
+
+def _expected_price_field_error() -> ApiError:
+    """契约 create 422：fields.expected_price 固定文案（勿改一字）。"""
+    return _fields_error({"expected_price": "请提供有效的确认价格"})
+
+
+def _is_multiple_of_cent(price: Decimal) -> bool:
+    """数学 ``multipleOf 0.01`` 判断：``price × 100`` 必须为整数。
+
+    用 ``as_tuple()`` 纯整数判断，**不受 Decimal 上下文精度影响**（超长
+    token 不会在乘法处被静默舍入）：``1.000``（×100 后指数 -3+2+3=2）合法；
+    ``1.0000000000000001``（-16+2+0=-14）与 ``0.0100000000000000001``
+    （-19+2+0=-17）非整数倍拒绝。
+    """
+    _sign, digits, exponent = price.as_tuple()
+    if not isinstance(exponent, int):  # Infinity/NaN 无整数指数
+        return False
+    stripped = len(digits)
+    while stripped > 0 and digits[stripped - 1] == 0:  # 尾部零提升指数
+        stripped -= 1
+    if stripped == 0:  # 值恒为 0（范围校验已单独拒绝）
+        return True
+    effective_exponent = exponent + 2 + (len(digits) - stripped)
+    return effective_exponent >= 0
+
+
+def _validated_expected_price(token: ExpectedPriceToken) -> Decimal:
+    """expected_price 统一校验（锁内资源复核之后调用，契约校验链顺序）。
+
+    必填、非 null、JSON number、0.01–99999.99、数学 0.01 倍数；缺失/null/
+    string/bool/容器/非有限数/越界/非整数分一律 ``422/9001`` 固定文案
+    （语法坏/非对象由路由按 body 错先行，见 routes/orders）。
+    """
+    value = token.value
+    if (
+        not token.present
+        or token.type_error
+        or value is None
+        or not value.is_finite()
+        or value < EXPECTED_PRICE_MIN
+        or value > EXPECTED_PRICE_MAX
+        or not _is_multiple_of_cent(value)
+    ):
+        raise _expected_price_field_error()
+    return value
 
 
 def order_not_found() -> ApiError:
@@ -117,8 +220,26 @@ def order_not_found() -> ApiError:
 
 
 def admin_rejected(action: str) -> ApiError:
-    """管理员无交易能力（与 b2 发布/收藏口径一致，契约 create 9003 示例）。"""
+    """管理员无交易能力（与 b2 发布/收藏口径一致，契约 create 9003 示例）。
+
+    v2.3：五订单写入口（pay_intent/pay_status/cancel/complete/review）的
+    管理员拦截**不再走本函数**——统一改用五入口固定文案
+    ``ORDER_ACTION_UNAVAILABLE_MESSAGE``（契约 0.6.0 逐字）；创建入口
+    （POST /orders）管理员文案按契约 example 保持本函数原文。
+    """
     return ApiError(ErrorCode.CONFLICT, message=f"管理员无交易能力，不能{action}")
+
+
+def _order_action_unavailable() -> ApiError:
+    """五入口固定 9003（含管理员/状态冲突/认证学校不满足/1213·1205 兜底）。"""
+    return ApiError(ErrorCode.CONFLICT, message=ORDER_ACTION_UNAVAILABLE_MESSAGE)
+
+
+def _order_cover_unavailable() -> ApiError:
+    """v2.3 A.3：源图缺失/损坏/写盘失败 → 503/9004 固定文案（勿改一字）。"""
+    return ApiError(
+        ErrorCode.DEPENDENCY_UNAVAILABLE, message=ORDER_COVER_UNAVAILABLE_MESSAGE
+    )
 
 
 def _status_conflict(message: str) -> ApiError:
@@ -175,15 +296,12 @@ def _pay_deadline_of(order: Order) -> datetime:
     return order.created_at + timedelta(minutes=timeout)
 
 
-def _orderable_product_or_error(buyer: User, product_id: object) -> Product:
-    """下单校验链（契约顺序：管理员在 create 入口已拦）：
+def _assert_orderable(product: Product | None, buyer: User) -> None:
+    """下单可购性复核（无锁读提示与商品行锁内当前读复核共用同一语义）：
 
-    字段类型 9001 → 存在且本校且未删除 404/9002 → 非 on_sale 3001
-    （message 区分 已被锁定/已售/已下架）→ 自家商品 9003。
+    存在且本校且未删除 404/9002 → 非 on_sale 3001（message 区分
+    已被锁定/已售/已下架）→ 自家商品 9003。
     """
-    if isinstance(product_id, bool) or not isinstance(product_id, int):
-        raise _fields_error({"product_id": "商品 id 必须为整数"})
-    product = db.session.get(Product, product_id)
     if product is None or product.school_id != buyer.school_id or product.status == "deleted":
         raise product_service.product_not_found()
     if product.status != "on_sale":
@@ -193,7 +311,263 @@ def _orderable_product_or_error(buyer: User, product_id: object) -> Product:
         )
     if product.seller_id == buyer.id:
         raise _status_conflict("不能购买自己发布的商品")
+
+
+def _orderable_product_or_error(buyer: User, product_id: object) -> Product:
+    """无锁读提示（非锁定）：product_id 类型 9001 先行 + ``_assert_orderable``。
+
+    取到的行仅作 ID 提示；真正的判定在锁内当前读复核（v2.3 锁序）。
+    """
+    if isinstance(product_id, bool) or not isinstance(product_id, int):
+        raise _fields_error({"product_id": "商品 id 必须为整数"})
+    product = db.session.get(Product, product_id)
+    _assert_orderable(product, buyer)
     return product
+
+
+def _lock_party_rows(buyer_id: int, seller_id: int) -> dict[int, User]:
+    """买卖双方用户行按 **id 升序**逐主键 ``FOR UPDATE``（§链.8 / R7 锁序）。"""
+    rows: dict[int, User] = {}
+    for uid in sorted({buyer_id, seller_id}):
+        rows[uid] = db.session.execute(
+            db.select(User).where(User.id == uid).with_for_update()
+        ).scalar_one()
+    return rows
+
+
+def _lock_first_product_image(product_id: int) -> Image | None:
+    """图集行锁（ProductImage sort_order=0 → Image）后取首图（v2.3 A.3 锁序：
+    业务父资源商品 → 图集 → 文件锁）。图集为空按源图缺失（9004）处理。"""
+    link = db.session.execute(
+        db.select(ProductImage)
+        .where(ProductImage.product_id == product_id, ProductImage.sort_order == 0)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if link is None:
+        return None
+    return db.session.execute(
+        db.select(Image).where(Image.id == link.image_id).with_for_update()
+    ).scalar_one_or_none()
+
+
+def _cleanup_unreferenced_cover(target_abs: Path) -> None:
+    """仅清理本次确认独占创建、确定未被引用（事务已回滚）的封面文件。
+
+    目录键本次随机独占生成：只删文件 + 尝试移除空目录（非空保留防御）；
+    复用（``FileExistsError``）与他人终建文件绝不清理；清理失败保留待
+    人工核查（不阻断主流程）。
+    """
+    try:
+        target_abs.unlink(missing_ok=True)
+        target_abs.parent.rmdir()
+    except OSError as exc:
+        logger.warning("下单封面清理失败（保留待核查）：%s: %s", target_abs, exc)
+
+
+def _copy_cover_and_write_order(
+    locked_product: Product,
+    buyer: User,
+    amount: Decimal,
+    deal_place: str | None,
+    buyer_remark: str | None,
+) -> tuple[Order, Path | None]:
+    """图集/文件锁内：源首图核验 → 私有副本独占创建 → 订单/快照/引用/流水
+    与商品 trading 同事务落库（commit 由调用方重试语义承担）。
+
+    源图缺失/损坏/写盘失败：rollback 并 503/9004；尚未产生本次终建文件
+    时无清理面。返回 ``(已 flush 的 Order, 本次独占终建的绝对路径 | None)``
+    ——``None`` 表示复用了并发同哈希文件（uk 重试时**不得**清理他人文件）。
+    """
+    first_image = _lock_first_product_image(locked_product.id)
+    if first_image is None:
+        db.session.rollback()
+        raise _order_cover_unavailable()
+
+    upload_dir = Path(current_app.config["UPLOAD_DIR"])
+    max_bytes = int(current_app.config["MAX_UPLOAD_MB"]) * 1024 * 1024
+    ext = uploads.ext_for_mime(first_image.mime)
+    if ext is None:
+        db.session.rollback()
+        raise _order_cover_unavailable()
+
+    src_abs = file_coordination.canonical_upload_path(upload_dir, first_image.path)
+    # 目标存储键：order_cover/YYYY-MM/<随机唯一订单存储键>/<sha256>.<ext>
+    # （设计 §5：目录键本次随机生成、永不复用；哈希命名原始字节）
+    storage_key = (
+        f"order_cover/{cst_now().strftime('%Y-%m')}/"
+        f"{secrets.token_hex(8)}/{first_image.sha256}.{ext}"
+    )
+    target_abs = file_coordination.canonical_upload_path(upload_dir, storage_key)
+
+    with file_coordination.locked_paths((src_abs, target_abs)):
+        # 源字节核验（长度与 hash 对 Image 记录；魔数对存储 MIME 再校验）
+        try:
+            data = file_coordination.read_exclusive_source(src_abs, max_bytes)
+        except (OSError, ValueError):
+            db.session.rollback()
+            raise _order_cover_unavailable() from None
+        digest = hashlib.sha256(data).hexdigest()
+        if (
+            len(data) != first_image.size_bytes
+            or digest != first_image.sha256
+            or not uploads.magic_matches(first_image.mime, data[:12])
+        ):
+            db.session.rollback()
+            raise _order_cover_unavailable()
+
+        target_abs.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = file_coordination.write_temp_exclusive(target_abs.parent, data)
+        created_final = False
+        try:
+            # 独占临时写入核验后，最终哈希文件不可覆盖创建
+            file_coordination.exclusive_write(target_abs, data)
+            created_final = True
+        except FileExistsError:
+            existing = target_abs.read_bytes()
+            if hashlib.sha256(existing).hexdigest() != digest:
+                db.session.rollback()
+                raise _order_cover_unavailable() from None
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        # 同版本写订单 amount/标题/成色/封面引用 + 首流水（同一事务）
+        order = Order(
+            order_no=_generate_no(ORDER_NO_PREFIX),
+            product_id=locked_product.id,
+            seller_id=locked_product.seller_id,
+            buyer_id=buyer.id,
+            school_id=locked_product.school_id,
+            amount=amount,  # 锁内一致版本（与 expected_price 相等后写入）
+            status="pending_payment",
+            deal_place=deal_place or None,
+            buyer_remark=buyer_remark or None,
+            snapshot_state="available",
+            snapshot_title=locked_product.title,
+            snapshot_condition=locked_product.condition,
+        )
+        db.session.add(order)
+        db.session.flush()  # 取 order.id 供首条流水与封面引用
+        db.session.add(
+            OrderCover(
+                order_id=order.id,
+                storage_key=storage_key,
+                mime=first_image.mime,
+                size_bytes=len(data),
+                sha256=digest,
+            )
+        )
+        _write_log(order, None, "pending_payment", buyer.id, "创建订单，锁定商品")
+        _lock_product_row_or_conflict(locked_product.id)  # 条件更新（权威）
+        return order, (target_abs if created_final else None)
+
+
+def create(
+    buyer: User,
+    payload: dict,
+    expected_price: ExpectedPriceToken | Decimal | None = None,
+) -> Order:
+    """下单（AC-10 + v2.3）：校验链 → Redis 锁 → 用户升序/商品/图集/文件锁
+    → ``expected_price`` 锁内精确比价 → 订单+快照三列+封面引用+流水+商品
+    锁定单事务 → 锁释放 → emit。
+
+    ``expected_price``：路由传保真 ``ExpectedPriceToken``（原始 JSON token
+    Decimal，不经 float）；service 直调面允许传 ``Decimal``（测试便利）或
+    ``None``（视为缺价，字段错）。校验顺序（契约）：鉴权与本人状态 →
+    body/product_id → 非锁读提示 → 双用户升序锁 → 商品锁内当前读复核
+    资格/同校/状态/自购 → 价格及地点备注字段 → 价格比较 → 封面复制与
+    同版本写入。
+
+    - 变价：锁内比较不等仅本入口 ``409/9003``「商品价格已变化，请刷新后
+      重新确认」且零写（无订单/状态/流水/图集读取/文件/缓存变化/事件）；
+    - 1213/1205 由 app 级 ``OperationalError`` handler 映射「系统繁忙」，
+      **不误判变价**；提交中 2013 等结果未知面见模块 docstring（A.3）；
+    - ``order_no`` uk 冲突（并发同秒同随机串）整体回滚重试一次：本次终建
+      封面文件确定未被引用 → 清理后再试（新目录键）。
+    """
+    if buyer.role == "admin":
+        raise admin_rejected("下单")
+    if not isinstance(payload, dict):
+        raise _fields_error({"body": "请求体必须为 JSON 对象"})
+    if isinstance(expected_price, Decimal):
+        token = ExpectedPriceToken.from_value(expected_price)
+    elif expected_price is None:
+        token = ExpectedPriceToken()
+    else:
+        token = expected_price
+    # 非锁读提示（product_id 类型 9001 与可购性先在锁外给出稳定错误）
+    product = _orderable_product_or_error(buyer, payload.get("product_id"))
+
+    if not _acquire_product_lock(product.id):
+        raise ApiError(
+            ErrorCode.PRODUCT_STATUS_CONFLICT, message="商品已被锁定，请稍后重试"
+        )
+    try:
+        order: Order | None = None
+        for attempt in (1, 2):
+            # ---- v2.3 锁序：买卖双方用户 id 升序逐主键 → 商品行 ----
+            party_rows = _lock_party_rows(buyer.id, product.seller_id)
+            locked_product = db.session.execute(
+                db.select(Product).where(Product.id == product.id).with_for_update()
+            ).scalar_one()
+            _assert_orderable(locked_product, buyer)  # 锁后当前读复核
+            seller_row = party_rows[locked_product.seller_id]
+            # 卖家认证/学校防御复核（撤证与下架同事务原子，此态仅理论存在；
+            # 失败按「已下架」3001 语义映射，不泄漏对端状态）
+            if (
+                seller_row is None
+                or seller_row.auth_status != "approved"
+                or seller_row.school_id != locked_product.school_id
+            ):
+                raise ApiError(
+                    ErrorCode.PRODUCT_STATUS_CONFLICT,
+                    message=_ORDERABLE_CONFLICT_MESSAGES["off_sale"],
+                )
+            # ---- 价格及地点备注字段（资源复核后，契约校验链顺序）----
+            fields: dict[str, str] = {}
+            deal_place = payload.get("deal_place")
+            if deal_place is not None and (
+                not isinstance(deal_place, str) or len(deal_place) > 50
+            ):
+                fields["deal_place"] = "交易地点不得超过 50 字符"
+            buyer_remark = payload.get("buyer_remark")
+            if buyer_remark is not None and (
+                not isinstance(buyer_remark, str) or len(buyer_remark) > 200
+            ):
+                fields["buyer_remark"] = "买家备注不得超过 200 字符"
+            if fields:
+                db.session.rollback()
+                raise _fields_error(fields)
+            amount = _validated_expected_price(token)
+            # ---- 锁内精确比价（不等仅本入口变价 9003 且零写）----
+            if amount != locked_product.price:
+                db.session.rollback()
+                raise ApiError(ErrorCode.CONFLICT, message=PRICE_CHANGED_MESSAGE)
+
+            # ---- 图集/文件锁 + 私有封面副本 + 同版本写入 ----
+            try:
+                order, created_final_abs = _copy_cover_and_write_order(
+                    locked_product, buyer, amount, deal_place, buyer_remark
+                )
+                db.session.commit()
+            except IntegrityError:  # uk_order_no 撞唯一：整体回滚后重试一次
+                db.session.rollback()
+                # 本次终建文件确定未被引用（事务已回滚）→ 仅清理本次独占创建；
+                # 复用他人文件（created_final_abs=None）绝不清理
+                if created_final_abs is not None:
+                    _cleanup_unreferenced_cover(created_final_abs)
+                if attempt == 2:
+                    raise _status_conflict("订单号生成冲突，请重试") from None
+                continue
+            break
+    finally:
+        # commit 后释放（成功）/ 异常路径释放（防悬挂）；先释放再提交 = 并发窗口
+        _release_product_lock(product.id)
+
+    db.session.refresh(product)  # 条件更新绕过会话对象，回读 trading 供 emit 载荷
+    product_service.invalidate_detail_cache(product)
+    events.emit(events.PRODUCT_STATUS_CHANGED, product, "on_sale")
+    assert order is not None  # 循环必然 commit 成功或抛出
+    return order
 
 
 def _write_log(
@@ -263,74 +637,6 @@ def _mark_product_sold(product_id: int, sold_at: datetime) -> None:
     if result.rowcount == 0:
         db.session.rollback()
         raise _status_conflict("商品状态已变化，操作未生效")
-
-
-# ---- 创建 ----
-
-
-def create(buyer: User, payload: dict) -> Order:
-    """下单（AC-10）：校验链 → Redis 锁 → 订单+商品+流水单事务 → 锁释放 → emit。
-
-    ``order_no`` uk 冲突（并发同秒同随机串，概率极低）重试一次；重试自
-    条件更新重跑（首个尝试已整体回滚，商品未落 trading）。
-    """
-    if buyer.role == "admin":
-        raise admin_rejected("下单")
-    if not isinstance(payload, dict):
-        raise _fields_error({"body": "请求体必须为 JSON 对象"})
-    product = _orderable_product_or_error(buyer, payload.get("product_id"))
-    # 字段校验在状态检查之后（契约校验链顺序对齐 b2 收藏先例）
-    fields: dict[str, str] = {}
-    deal_place = payload.get("deal_place")
-    if deal_place is not None and (not isinstance(deal_place, str) or len(deal_place) > 50):
-        fields["deal_place"] = "交易地点不得超过 50 字符"
-    buyer_remark = payload.get("buyer_remark")
-    if buyer_remark is not None and (
-        not isinstance(buyer_remark, str) or len(buyer_remark) > 200
-    ):
-        fields["buyer_remark"] = "买家备注不得超过 200 字符"
-    if fields:
-        raise _fields_error(fields)
-
-    if not _acquire_product_lock(product.id):
-        raise ApiError(
-            ErrorCode.PRODUCT_STATUS_CONFLICT, message="商品已被锁定，请稍后重试"
-        )
-    try:
-        order: Order | None = None
-        for attempt in (1, 2):
-            _lock_product_row_or_conflict(product.id)  # 影响行数 0 → 3001（内部已回滚）
-            order = Order(
-                order_no=_generate_no(ORDER_NO_PREFIX),
-                product_id=product.id,
-                seller_id=product.seller_id,
-                buyer_id=buyer.id,
-                school_id=product.school_id,
-                amount=product.price,  # price 快照（DECIMAL(10,2)）
-                status="pending_payment",
-                deal_place=deal_place or None,
-                buyer_remark=buyer_remark or None,
-            )
-            db.session.add(order)
-            db.session.flush()  # 取 order.id 供首条流水
-            _write_log(order, None, "pending_payment", buyer.id, "创建订单，锁定商品")
-            try:
-                db.session.commit()
-            except IntegrityError:  # uk_order_no 撞唯一约束：整体回滚后重试一次
-                db.session.rollback()
-                if attempt == 2:
-                    raise _status_conflict("订单号生成冲突，请重试") from None
-                continue
-            break
-    finally:
-        # commit 后释放（成功）/ 异常路径释放（防悬挂）；先释放再提交 = 并发窗口
-        _release_product_lock(product.id)
-
-    db.session.refresh(product)  # 条件更新绕过会话对象，回读 trading 供 emit 载荷
-    product_service.invalidate_detail_cache(product)
-    events.emit(events.PRODUCT_STATUS_CHANGED, product, "on_sale")
-    assert order is not None  # 循环必然 commit 成功或抛出
-    return order
 
 
 # ---- 列表 / 详情 ----

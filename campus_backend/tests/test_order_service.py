@@ -1,6 +1,8 @@
 """订单域测试（b3be）：创建校验链 / AC-10 锁与条件更新双保险 / 状态机全边 /
 取消分叉 / 支付幂等与严格前置 / 防探测与准入 / 列表与详情。"""
 
+from decimal import Decimal
+
 import pytest
 
 from src.common.errors import ApiError
@@ -9,6 +11,14 @@ from src.services import order_service
 from tests.test_products import _verified
 
 ORDERS_URL = "/api/orders"
+
+def _buy_payload(product, **extra):
+    """v2.3 下单必带 expected_price（取商品当前价；变价负例显式传 expected）。"""
+    payload = {"product_id": product.id, "expected_price": float(product.price)}
+    payload.update(extra)
+    return payload
+
+
 QR_CONTENT = "校园二手交易平台模拟支付：本二维码不具备真实支付能力"
 
 
@@ -49,7 +59,7 @@ class TestCreateOrder:
         res = client.post(
             ORDERS_URL,
             headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id, "deal_place": "北门", "buyer_remark": "周末"},
+            json=_buy_payload(product, deal_place="北门", buyer_remark="周末"),
         )
         assert res.status_code == 200
         data = res.get_json()["data"]
@@ -87,7 +97,7 @@ class TestCreateOrder:
         product = product_factory(seller, category_fixtures.items[0].id)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(seller["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
         assert res.get_json()["message"] == "不能购买自己发布的商品"
@@ -103,7 +113,7 @@ class TestCreateOrder:
         )
         res = client.post(
             ORDERS_URL, headers=make_auth_header(seller["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 3001)
 
@@ -124,7 +134,7 @@ class TestCreateOrder:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 3001)
         assert res.get_json()["message"] == message
@@ -138,7 +148,7 @@ class TestCreateOrder:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (404, 9002)
 
@@ -153,7 +163,7 @@ class TestCreateOrder:
         )
         res = client.post(
             ORDERS_URL, headers=make_auth_header(outsider["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (404, 9002)
         res = client.post(
@@ -192,7 +202,7 @@ class TestCreateOrder:
         product = product_factory(seller, category_fixtures.items[0].id)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(_admin(user_factory, school_fixtures)["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
         assert res.get_json()["message"] == "管理员无交易能力，不能下单"
@@ -206,10 +216,10 @@ class TestCreateOrder:
         unverified = user_factory(username="unv01", school_id=school_fixtures.multi.id)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(unverified["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (403, 1004)
-        res = client.post(ORDERS_URL, json={"product_id": product.id})
+        res = client.post(ORDERS_URL, json=_buy_payload(product))
         assert res.status_code == 401
 
     def test_create_missing_product_id_9001(
@@ -234,7 +244,7 @@ class TestLockDoubleInsurance:
         fake_redis.set(f"lock:product:{product.id}", "1", nx=True, ex=10)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 3001)
         assert res.get_json()["message"] == "商品已被锁定，请稍后重试"
@@ -269,11 +279,11 @@ class TestLockDoubleInsurance:
         buyer_b = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
         first = client.post(
             ORDERS_URL, headers=make_auth_header(buyer_a["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         second = client.post(
             ORDERS_URL, headers=make_auth_header(buyer_b["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert first.status_code == 200
         assert (second.status_code, second.get_json()["code"]) == (409, 3001)
@@ -288,7 +298,7 @@ class TestLockDoubleInsurance:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = db.session.get(User, buyer["id"])
-        order_service.create(buyer_obj, {"product_id": product.id})
+        order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
         assert fake_redis.get(f"lock:product:{product.id}") is None  # commit 后释放
 
         product2 = product_factory(seller, category_fixtures.items[0].id)
@@ -298,7 +308,7 @@ class TestLockDoubleInsurance:
 
         monkeypatch.setattr(order_service, "_write_log", _boom)
         with pytest.raises(RuntimeError):
-            order_service.create(buyer_obj, {"product_id": product2.id})
+            order_service.create(buyer_obj, {"product_id": product2.id}, Decimal(product2.price))
         assert fake_redis.get(f"lock:product:{product2.id}") is None
         db.session.rollback()
 
@@ -313,7 +323,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         res = client.post(
             f"{ORDERS_URL}/{order['id']}/pay-intent",
@@ -343,7 +353,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         res = client.post(
             f"{ORDERS_URL}/{order['id']}/pay-intent",
@@ -362,7 +372,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         url = f"{ORDERS_URL}/{order['id']}/pay-intent"
         client.post(url, headers=make_auth_header(buyer["id"]))
@@ -381,7 +391,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         res = client.get(
             f"{ORDERS_URL}/{order['id']}/pay-status", headers=make_auth_header(buyer["id"])
@@ -401,7 +411,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         client.post(
             f"{ORDERS_URL}/{order['id']}/pay-intent", headers=make_auth_header(buyer["id"])
@@ -444,7 +454,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         client.post(f"{ORDERS_URL}/{order['id']}/cancel", headers=make_auth_header(buyer["id"]))
         res = client.get(
@@ -463,7 +473,7 @@ class TestPayFlow:
         third = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         seller_headers = make_auth_header(seller["id"])
         third_headers = make_auth_header(third["id"])
@@ -487,7 +497,7 @@ class TestCompleteAndCancel:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         headers = make_auth_header(buyer["id"])
         order = client.post(
-            ORDERS_URL, headers=headers, json={"product_id": product.id}
+            ORDERS_URL, headers=headers, json=_buy_payload(product)
         ).get_json()["data"]
         if status == "paid":
             client.post(f"{ORDERS_URL}/{order['id']}/pay-intent", headers=headers)
@@ -603,7 +613,7 @@ class TestOrderListAndDetail:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         headers = make_auth_header(buyer["id"])
         for p in (p1, p2):
-            client.post(ORDERS_URL, headers=headers, json={"product_id": p.id})
+            client.post(ORDERS_URL, headers=headers, json=_buy_payload(p))
         bought = client.get(
             ORDERS_URL, headers=headers, query_string={"role": "bought"}
         ).get_json()["data"]
@@ -629,7 +639,7 @@ class TestOrderListAndDetail:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         headers = make_auth_header(buyer["id"])
         for p in (p1, p2):
-            client.post(ORDERS_URL, headers=headers, json={"product_id": p.id})
+            client.post(ORDERS_URL, headers=headers, json=_buy_payload(p))
         client.post(f"{ORDERS_URL}/1/pay-intent", headers=headers)
         client.get(f"{ORDERS_URL}/1/pay-status", headers=headers)
         paid_only = client.get(
@@ -670,7 +680,7 @@ class TestOrderListAndDetail:
         third = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         for viewer, expected in ((buyer["id"], 200), (seller["id"], 200), (third["id"], 404)):
             res = client.get(
@@ -701,7 +711,7 @@ class TestOrderListAndDetail:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         res = client.get(
             f"{ORDERS_URL}/{order['id']}",
@@ -719,7 +729,7 @@ class TestOrderListAndDetail:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         client.post(f"{ORDERS_URL}/{order['id']}/cancel", headers=make_auth_header(buyer["id"]))
         db.session.expire_all()

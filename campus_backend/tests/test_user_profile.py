@@ -1,6 +1,8 @@
 """用户主页测试（b3be）：同校可见性 / 跨校 9002 防探测 / 管理员跨校 /
 reviews 分页与缓存 / 准入（401/1004）。"""
 
+from decimal import Decimal
+
 import pytest
 
 from src.common import security
@@ -23,7 +25,9 @@ def _profile_setup(
     )
     for i in range(n_reviews):
         product = product_factory(seller, category_fixtures.items[i % 6].id)
-        order = order_service.create(_user(buyer["id"]), {"product_id": product.id})
+        order = order_service.create(
+     _user(buyer["id"]), {"product_id": product.id}, Decimal(product.price)
+ )
         order_service.pay_intent(_user(buyer["id"]), order.id, None)
         order_service.pay_status(_user(buyer["id"]), order.id)
         order_service.complete(_user(buyer["id"]), order.id)
@@ -188,7 +192,9 @@ class TestReceivedReviews:
         assert review_list_cache_key(seller["id"], 1) in fake_redis.store
         # 缓存窗口内的库变更：新完成订单 + 直插评价（绕过 service，缓存不知情）
         extra = product_factory(seller, category_fixtures.items[3].id)
-        extra_order = order_service.create(_user(buyer["id"]), {"product_id": extra.id})
+        extra_order = order_service.create(
+     _user(buyer["id"]), {"product_id": extra.id}, Decimal(extra.price)
+ )
         order_service.pay_intent(_user(buyer["id"]), extra_order.id, None)
         order_service.pay_status(_user(buyer["id"]), extra_order.id)
         order_service.complete(_user(buyer["id"]), extra_order.id)
@@ -208,7 +214,9 @@ class TestReceivedReviews:
         assert len(second["items"]) == 1
         # 评价提交失效缓存后：条目与 total 一致（2 条直插窗口 + 1 笔新评价 = 3）
         product = product_factory(seller, category_fixtures.items[2].id)
-        order = order_service.create(_user(buyer["id"]), {"product_id": product.id})
+        order = order_service.create(
+     _user(buyer["id"]), {"product_id": product.id}, Decimal(product.price)
+ )
         order_service.pay_intent(_user(buyer["id"]), order.id, None)
         order_service.pay_status(_user(buyer["id"]), order.id)
         order_service.complete(_user(buyer["id"]), order.id)

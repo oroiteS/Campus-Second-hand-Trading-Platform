@@ -1,6 +1,8 @@
 """商品可见性 b3 增量测试：trading 买方可见（遗留 #7 后端半）、sold 仍不可见、
 keyword LIKE 转义字面用例（遗留 #3）。b2 既有矩阵回归在 test_products.py。"""
 
+from decimal import Decimal
+
 import pytest
 
 from src.model import User, db
@@ -19,7 +21,9 @@ class TestTradingBuyerVisibility:
     def _order_on_product(self, seller, buyer, product):
         """service 直建订单（商品 on_sale → trading）。"""
         return order_service.create(
-            db.session.get(User, buyer["id"]), {"product_id": product.id}
+            db.session.get(User, buyer["id"]),
+            {"product_id": product.id},
+            Decimal(product.price),
         )
 
     def test_trading_buyer_can_view_detail(
@@ -76,7 +80,7 @@ class TestTradingBuyerVisibility:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = db.session.get(User, buyer["id"])
-        order = order_service.create(buyer_obj, {"product_id": product.id})
+        order = order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
         order_service.pay_intent(buyer_obj, order.id, None)
         order_service.pay_status(buyer_obj, order.id)
         order_service.complete(buyer_obj, order.id)
@@ -92,7 +96,7 @@ class TestTradingBuyerVisibility:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = db.session.get(User, buyer["id"])
-        order = order_service.create(buyer_obj, {"product_id": product.id})
+        order = order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
         order_service.cancel(buyer_obj, order.id)
         res = client.get(f"{PRODUCTS_URL}/{product.id}", headers=_h(client, buyer["id"]))
         assert res.status_code == 200
@@ -110,12 +114,14 @@ class TestTradingBuyerVisibility:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = db.session.get(User, buyer["id"])
-        old = order_service.create(buyer_obj, {"product_id": product.id})
+        old = order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
         order_service.cancel(buyer_obj, old.id)  # 历史取消单
         # 商品被另一买家再次锁定为 trading
         other = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order_service.create(
-            db.session.get(User, other["id"]), {"product_id": product.id}
+            db.session.get(User, other["id"]),
+            {"product_id": product.id},
+            Decimal(product.price),
         )
         with pytest.raises(ApiError) as exc_info:
             from src.services.product_service import _get_visible_product

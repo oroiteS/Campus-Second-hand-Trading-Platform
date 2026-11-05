@@ -23,7 +23,9 @@ def _completed_order(
     seller = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
     product = product_factory(seller, category_fixtures.items[0].id)
     buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
-    order = order_service.create(_user(buyer["id"]), {"product_id": product.id})
+    order = order_service.create(
+     _user(buyer["id"]), {"product_id": product.id}, Decimal(product.price)
+ )
     order_service.pay_intent(_user(buyer["id"]), order.id, None)
     order_service.pay_status(_user(buyer["id"]), order.id)
     order_service.complete(_user(buyer["id"]), order.id)
@@ -68,7 +70,9 @@ class TestReviewCreate:
         seller = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
-        order = order_service.create(_user(buyer["id"]), {"product_id": product.id})
+        order = order_service.create(
+     _user(buyer["id"]), {"product_id": product.id}, Decimal(product.price)
+ )
         with pytest.raises(Exception) as exc_info:
             review_service.create(_user(buyer["id"]), order.id, {"rating": 5})
         assert exc_info.value.error.code == 9003
@@ -205,7 +209,9 @@ class TestReviewCreate:
         review_service.create(_user(buyer["id"]), order1.id, {"rating": 4})
         # 第二件商品再走全链路
         product2 = product_factory(seller, category_fixtures.items[1].id)
-        order2 = order_service.create(_user(buyer["id"]), {"product_id": product2.id})
+        order2 = order_service.create(
+     _user(buyer["id"]), {"product_id": product2.id}, Decimal(product2.price)
+ )
         order_service.pay_intent(_user(buyer["id"]), order2.id, None)
         order_service.pay_status(_user(buyer["id"]), order2.id)
         order_service.complete(_user(buyer["id"]), order2.id)

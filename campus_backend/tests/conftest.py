@@ -65,8 +65,17 @@ class TestConfig(Config):
 
 
 @pytest.fixture()
-def app():
-    return create_app(TestConfig)
+def app(tmp_path):
+    """应用实例；UPLOAD_DIR 统一指向用例级临时目录。
+
+    v2.3 下单封面复制（A.3）按 Image 记录读真实磁盘源字节——任何造数
+    工厂/服务层直调都会触达 ``app.config["UPLOAD_DIR"]``，因此全部用例
+    （不再仅上传类）都指向 tmp，避免写仓库 uploads/。既有 ``upload_app``
+    夹具保留同值重复设置（向后兼容显式引用）。
+    """
+    application = create_app(TestConfig)
+    application.config["UPLOAD_DIR"] = str(tmp_path / "uploads")
+    return application
 
 
 @pytest.fixture(autouse=True)
@@ -516,7 +525,16 @@ def product_factory(db_create_all):
 
     参数化 status/school/campus/price/condition/forced_off/image_count；
     默认卖家本人的学校与校区、1 张图、在售。
+
+    v2.3 下单封面复制（A.3）按 Image 记录读真实源字节并核验 hash/魔数/
+    长度——本工厂为每张图落真实 PNG 字节到 ``UPLOAD_DIR``（逐图尾字节
+    区分内容，sha256/size 与记录一致）。
     """
+    import hashlib as _hashlib
+    from pathlib import Path as _Path
+
+    from flask import current_app as _current_app
+
     from src.model import Product, ProductImage
 
     _img_seq = count(1)
@@ -535,17 +553,25 @@ def product_factory(db_create_all):
         image_count: int = 1,
         forced_off: bool = False,
     ) -> Product:
-        images = [
-            Image(
-                owner_id=seller["id"],
-                path=f"product/2026-10/{next(_img_seq):04d}.png",
-                mime="image/png",
-                size_bytes=100,
-                sha256=f"{next(_img_seq):064x}",
-                purpose="product",
+        upload_dir = _Path(_current_app.config["UPLOAD_DIR"])
+        images = []
+        for _ in range(image_count):
+            seq = next(_img_seq)
+            rel = f"product/2026-10/{seq:04d}.png"
+            data = PNG_1PX + bytes([seq % 256])  # 尾字节区分内容（PNG 头不破坏）
+            abs_path = upload_dir / rel
+            abs_path.parent.mkdir(parents=True, exist_ok=True)
+            abs_path.write_bytes(data)
+            images.append(
+                Image(
+                    owner_id=seller["id"],
+                    path=rel,
+                    mime="image/png",
+                    size_bytes=len(data),
+                    sha256=_hashlib.sha256(data).hexdigest(),
+                    purpose="product",
+                )
             )
-            for _ in range(image_count)
-        ]
         product = Product(
             seller_id=seller["id"],
             school_id=school_id if school_id is not None else seller["school_id"],
