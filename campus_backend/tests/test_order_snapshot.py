@@ -17,6 +17,7 @@
 """
 
 import hashlib
+import json
 import re
 from decimal import Decimal
 from pathlib import Path
@@ -89,7 +90,10 @@ class TestSnapshotWrite:
         order = db.session.get(Order, db.session.query(Order.id).scalar())
         # ---- 快照三列同版本（商品锁内当前读标题/成色；amount=确认价）----
         assert order.snapshot_state == "available"
-        assert order.snapshot_title == "  机械键盘 "  # 原样保存（不 strip）
+        # 注意：product_factory 直插 DB 不经 service 校验，本断言仅证
+        # 「快照原样映射商品行」，不构成「API→商品→订单快照原文往返」的
+        # 证据——service 面原文往返见 TestTitleFidelity（v2.3 A.8）。
+        assert order.snapshot_title == "  机械键盘 "
         assert order.snapshot_condition == "good"
         assert str(order.amount) == "199.00"
         # ---- 封面引用 ----
@@ -307,6 +311,216 @@ class TestExpectedPriceValidation:
         assert res.get_json()["data"]["fields"] == {"body": "请求体必须为 JSON 对象"}
         res = self._post(client, make_auth_header(buyer["id"]), b"[1,2]")
         assert res.get_json()["data"]["fields"] == {"body": "请求体必须为 JSON 对象"}
+
+
+class TestTitleFidelity:
+    """v2.3 A.8「标题空白与编码」：原文码点长度 + 判空 + 原样保存 + 不可编码防护。
+
+    - 长度按**原文** Unicode 码点数（``len``）1–50；去空白仅用于判空
+      （固定空白集合 = ``str.strip()`` 默认集；U+FEFF 不在集合）；
+    - 入库/订单快照**存原文**（含前后空格/换行），不将去空白后的值存库
+      ——API→商品→订单快照原文往返；
+    - 纯空白（含 U+0085/U+001C–001F 规范空白组）→ 422/9001 非空校验失败
+      且零写入；
+    - 无效/不可编码 Unicode（孤立代理码点）→ 422/9001 字段错误且零写入
+      （不得让 MySQL utf8mb4 写入报 500/9005）。
+    """
+
+    ORDERS_URL = "/api/orders"
+
+    @staticmethod
+    def _post_product(client, headers, category_id, image_ids, title):
+        return client.post(
+            "/api/products",
+            headers=headers,
+            json={
+                "title": title, "description": "d", "price": 9.9,
+                "category_id": category_id, "condition": "good",
+                "image_ids": image_ids,
+            },
+        )
+
+    @staticmethod
+    def _post_product_raw(client, headers, category_id, image_ids, title):
+        """以 ``\\udXXX`` 转义 ASCII 字节发送（客户端不先行编码失败），
+        服务端 json.loads 解出含孤立代理的 str——真实跨端到达路径。"""
+        raw = json.dumps(
+            {
+                "title": title, "description": "d", "price": 9.9,
+                "category_id": category_id, "condition": "good",
+                "image_ids": image_ids,
+            },
+            ensure_ascii=True,
+        ).encode("ascii")
+        return client.post(
+            "/api/products", headers=headers, data=raw,
+            content_type="application/json",
+        )
+
+    def test_roundtrip_50_codepoints_with_whitespace(
+        self, client, db_create_all, category_fixtures,
+        make_auth_header, order_pair, fake_redis, png_upload,
+    ):
+        """50 码点含前后空格/换行：成功且商品行/响应/订单快照字节含原文。
+
+        全程真实链路：POST /api/uploads 真实字节图 → POST /api/products
+        → GET 详情 → POST /api/orders → GET 订单详情。"""
+        seller, buyer = order_pair
+        up = client.post(
+            "/api/uploads",
+            headers=make_auth_header(seller["id"]),
+            data={"purpose": "product", **png_upload()},
+        )
+        assert up.status_code == 200
+        image_ids = [up.get_json()["data"]["id"]]
+        # 5 前导（\n \t U+3000 空格 U+00A0）+ 40 正文 + 5 尾部（空格 \n \r
+        # \x0c 空格）= 恰 50 码点；strip 后仅 40 码点
+        title = "\n\t\u3000 \u00a0" + "原" * 40 + " \n\r\x0c "
+        assert len(title) == 50
+        res = self._post_product(
+            client, make_auth_header(seller["id"]),
+            category_fixtures.items[0].id, image_ids, title,
+        )
+        assert res.status_code == 200, res.get_json()
+        assert res.get_json()["data"]["title"] == title  # 响应原文
+        db.session.expire_all()
+        product = db.session.get(Product, res.get_json()["data"]["id"])
+        assert product.title == title  # 商品行存原文（非去空白后的值）
+        res = client.get(
+            f"/api/products/{product.id}", headers=make_auth_header(seller["id"])
+        )
+        assert res.get_json()["data"]["title"] == title  # 详情原文往返
+        # 下单 → 订单快照同版本原样保存
+        res = client.post(
+            self.ORDERS_URL,
+            headers=make_auth_header(buyer["id"]),
+            json={"product_id": product.id, "expected_price": 9.9},
+        )
+        assert res.status_code == 200, res.get_json()
+        db.session.expire_all()
+        order = db.session.get(Order, db.session.query(Order.id).scalar())
+        assert order.snapshot_title == title  # 快照字节含原文（含空白/换行）
+        res = client.get(
+            f"{self.ORDERS_URL}/{order.id}", headers=make_auth_header(buyer["id"])
+        )
+        assert res.get_json()["data"]["product"]["title"] == title  # 投影原文
+
+    def test_51_codepoints_with_trailing_space_422_zero_write(
+        self, client, db_create_all, category_fixtures, owned_product_images,
+        make_auth_header, order_pair,
+    ):
+        """51 码点含尾部空格（strip 后 50）：按原文码点判长拒绝且零写入。"""
+        seller, _ = order_pair
+        image_ids = owned_product_images(seller["id"], 1)
+        title = "原" * 50 + " "
+        assert len(title) == 51 and len(title.strip()) == 50
+        res = self._post_product(
+            client, make_auth_header(seller["id"]),
+            category_fixtures.items[0].id, image_ids, title,
+        )
+        body = res.get_json()
+        assert (res.status_code, body["code"]) == (422, 9001)
+        assert "title" in body["data"]["fields"]
+        db.session.expire_all()
+        assert db.session.query(Product.id).count() == 0  # 零写入
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "",
+            " ",
+            "\t\n\r\x0b\x0c",  # U+0009–000D
+            "\x1c\x1d\x1e\x1f",  # U+001C–001F
+            "\u0085",  # NEL
+            "\u00a0\u1680\u2000\u200a",  # NBSP/OGHAM/EN QUAD–HAIR SPACE
+            "\u2028\u2029\u202f\u205f\u3000",  # 行分隔/窄不换行/全角空格
+        ],
+        ids=[
+            "空串", "单个空格", "C0 控制空白", "U+001C-001F 组",
+            "U+0085", "U+00A0 组", "U+2028 组",
+        ],
+    )
+    def test_whitespace_only_422_zero_write(
+        self, client, db_create_all, category_fixtures, owned_product_images,
+        make_auth_header, order_pair, title,
+    ):
+        """纯规范空白（含 U+0085/U+001C–001F 组合按规范空白集判空）→ 422。"""
+        seller, _ = order_pair
+        image_ids = owned_product_images(seller["id"], 1)
+        res = self._post_product(
+            client, make_auth_header(seller["id"]),
+            category_fixtures.items[0].id, image_ids, title,
+        )
+        body = res.get_json()
+        assert (res.status_code, body["code"]) == (422, 9001), title
+        assert "title" in body["data"]["fields"]
+        db.session.expire_all()
+        assert db.session.query(Product.id).count() == 0  # 零写入
+
+    def test_non_blank_with_u0085_and_c1_group_accepted_verbatim(
+        self, client, db_create_all, category_fixtures, owned_product_images,
+        make_auth_header, order_pair,
+    ):
+        """U+0085/U+001C–001F 仅参与判空：与正文混合非纯空白 → 合法且存原文。"""
+        seller, _ = order_pair
+        image_ids = owned_product_images(seller["id"], 1)
+        title = "a\u0085b\x1cc\x1d"  # 6 码点，strip 后非空
+        res = self._post_product(
+            client, make_auth_header(seller["id"]),
+            category_fixtures.items[0].id, image_ids, title,
+        )
+        assert res.status_code == 200, res.get_json()
+        db.session.expire_all()
+        assert db.session.get(Product, res.get_json()["data"]["id"]).title == title
+        # U+FEFF 不在规范空白集合：纯 U+FEFF 为合法 1 码点标题
+        bom = "\ufeff"
+        image_ids = owned_product_images(seller["id"], 1)
+        res = self._post_product(
+            client, make_auth_header(seller["id"]),
+            category_fixtures.items[0].id, image_ids, bom,
+        )
+        assert res.status_code == 200, res.get_json()
+        db.session.expire_all()
+        assert db.session.get(Product, res.get_json()["data"]["id"]).title == bom
+
+    @pytest.mark.parametrize(
+        "title",
+        ["\ud800", "\udcff", "标题\ud800正文"],
+        ids=["孤立高代理", "孤立低代理", "正文内嵌孤立代理"],
+    )
+    def test_unpaired_surrogate_422_zero_write(
+        self, client, db_create_all, category_fixtures, owned_product_images,
+        make_auth_header, order_pair, title,
+    ):
+        """孤立代理码点不可编码（MySQL utf8mb4 写入将报错 500）→ 422 零写。"""
+        seller, _ = order_pair
+        image_ids = owned_product_images(seller["id"], 1)
+        res = self._post_product_raw(
+            client, make_auth_header(seller["id"]),
+            category_fixtures.items[0].id, image_ids, title,
+        )
+        body = res.get_json()
+        assert (res.status_code, body["code"]) == (422, 9001), title
+        assert "title" in body["data"]["fields"]
+        db.session.expire_all()
+        assert db.session.query(Product.id).count() == 0  # 零写入
+
+    def test_valid_surrogate_pair_emoji_accepted_verbatim(
+        self, client, db_create_all, category_fixtures, owned_product_images,
+        make_auth_header, order_pair,
+    ):
+        """合法代理对经 JSON 转义组合为单码点 emoji（非 BMP）→ 200 且存原文
+        （不可编码防护不得误杀合法非 BMP 字符）。"""
+        seller, _ = order_pair
+        image_ids = owned_product_images(seller["id"], 1)
+        res = self._post_product_raw(
+            client, make_auth_header(seller["id"]),
+            category_fixtures.items[0].id, image_ids, "\ud83d\ude00",
+        )
+        assert res.status_code == 200, res.get_json()
+        db.session.expire_all()
+        product = db.session.get(Product, res.get_json()["data"]["id"])
+        assert product.title == "\U0001f600"  # 已组合为单码点（1 码点非 BMP）
 
 
 class TestUkRetryCleanup:

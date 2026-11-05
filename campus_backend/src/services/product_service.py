@@ -151,11 +151,43 @@ def _resolve_image_ids(user: User, payload: dict, fields: dict[str, str]) -> lis
     return list(image_ids)
 
 
+def _title_unencodable(title: str) -> bool:
+    """标题含不可编码 Unicode（孤立代理码点等）检测（v2.3 A.8）。
+
+    MySQL utf8mb4 无法存储孤立代理（U+D800–U+DFFF 不成对出现），写入将
+    报错并 500/9005——按规格在 service 层拦截为 422/9001 字段错误且零
+    写入。``str.encode("utf-8")`` 对任何含孤立代理的字符串抛
+    UnicodeEncodeError，对全部合法标量值（含非 BMP 字符/组合字符/合法
+    代理对）恒成功，无需逐码点枚举。
+    """
+    try:
+        title.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
 def _validate_product_payload(user: User, payload: dict) -> dict:
-    """发布/编辑共用校验（3.0 对照表逐项）；全部失败一次性收集为 9001。"""
+    """发布/编辑共用校验（3.0 对照表逐项）；全部失败一次性收集为 9001。
+
+    标题文字安全（v2.3 A.8「原样保存」口径）：
+    - **非空判定**仅以去空白结果承担（固定空白集合 = ``str.strip()``
+      默认集，U+FEFF 不在集合——纯 U+FEFF 是合法 1 码点标题）；
+    - **长度按原文 Unicode 码点数**（``len``）1–50，前后空白计入；
+    - 不可编码 Unicode（孤立代理）→ 422/9001 且零写入；
+    - **入库/返回/订单快照一律存原文**，不将去空白后的值存库。
+    """
     fields: dict[str, str] = {}
     title = payload.get("title")
-    if not isinstance(title, str) or not 1 <= len(title.strip()) <= TITLE_MAX:
+    if not isinstance(title, str):
+        fields["title"] = f"标题长度须为 1–{TITLE_MAX} 字符"
+    elif _title_unencodable(title):
+        fields["title"] = "标题含有无法存储的无效字符"
+    elif not title.strip():
+        # 纯空白（固定空白集合去空白后为空）→ 非空校验失败
+        fields["title"] = "标题不能为空白"
+    elif not 1 <= len(title) <= TITLE_MAX:
+        # 长度按原文码点数（前后空白计入）；去空白仅用于上面的判空
         fields["title"] = f"标题长度须为 1–{TITLE_MAX} 字符"
     description = payload.get("description")
     if not isinstance(description, str) or not 1 <= len(description) <= DESCRIPTION_MAX:
@@ -175,7 +207,7 @@ def _validate_product_payload(user: User, payload: dict) -> dict:
     if fields:
         raise _fields_error(fields)
     return {
-        "title": title.strip(),
+        "title": title,  # 原样保存（v2.3 A.8）：不将去空白后的值存库
         "description": description,
         "price": price,
         "original_price": original_price,
