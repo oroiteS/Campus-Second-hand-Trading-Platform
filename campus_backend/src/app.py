@@ -43,6 +43,17 @@ def create_app(config_object: object = None) -> Flask:
 
     register_routes(app)
     _register_error_handlers(app)
+    # ---- v2.3 C：启动单实例守卫（R7/设计 §7）——先于任何后台线程与请求：
+    # 对共享 UPLOAD_DIR 固定锁文件取非阻塞系统独占锁并持至进程退出；取锁
+    # 失败即停止启动（禁止第二实例/未协调写者）。TESTING 跳过（同进程
+    # 多次 create_app 与 flock ofd 语义天然互斥）；真实子进程互斥验证移交
+    # int5。lease 挂 extensions 防同进程重复取锁，不继承子进程。
+    if not app.config.get("TESTING"):
+        from src.common.file_coordination import acquire_single_instance_lock
+
+        app.extensions["single_instance_lock"] = acquire_single_instance_lock(
+            app.config["UPLOAD_DIR"]
+        )
     # ---- b5be 迁移窗口停写（R8/be-3 + R9/be-5）：三处后台启动入口在
     # MIGRATION_WINDOW=1 时全部跳过——flask db upgrade 同样经 create_app，
     # 迁移进程自身的后台线程/同步任务也必须停写（守卫先于任何后台启动）。

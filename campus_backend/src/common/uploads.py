@@ -5,15 +5,21 @@ MAX_UPLOAD_MB）+ 内容魔数嗅探（客户端 MIME 可伪造，以文件头�
 准）+ 文件名重写为内容 sha256。实体文件落
 ``UPLOAD_DIR/<purpose>/<年月>/``；images 表记录由调用方 service 随业务
 同一事务提交（本模块只写文件、不碰 db.session）。
+
+v2.3 C（文件协调）：落盘接统一路径锁注册表——哈希同名并发上传互斥，
+最终哈希路径以 ``O_CREAT | O_EXCL`` 独占创建，已存在则读回核验同哈希
+后复用，**绝不截断覆盖**；路径经规范路径检查（拒绝 ``..``/软硬链接
+别名）。锁由调用方（先锁 owner User 后取文件锁）持有至事务结束，本
+模块内的注册表锁覆盖「校验→落盘」窗口，防同 path 双写交错。
 """
 
 import hashlib
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from flask import current_app
 
+from src.common import file_coordination
 from src.common.errors import ApiError, ErrorCode
 from src.model import Image
 
@@ -64,6 +70,28 @@ def _file_error(reason: str) -> ApiError:
     return ApiError(ErrorCode.VALIDATION_ERROR, data={"fields": {"file": reason}})
 
 
+def _save_exclusive(rel_path: str, data: bytes) -> None:
+    """规范路径独占落盘（注册表锁内；同哈希复用前核验字节一致）。
+
+    绝不截断覆盖：目标已存在 → 读回比对 sha256，一致复用、不一致拒绝
+    （磁盘内容被外部改写属异常，不停写面）。临时文件失败清理由本函数
+    承担（仅清理本次确认独占创建的临时文件）。
+    """
+    upload_dir = current_app.config["UPLOAD_DIR"]
+    abs_path = file_coordination.canonical_upload_path(upload_dir, rel_path)
+    lock = file_coordination.lock_for(abs_path)
+    with lock:
+        abs_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            file_coordination.exclusive_write(abs_path, data)
+            return
+        except FileExistsError:
+            pass  # 同哈希并发已写：读回核验后复用
+        existing = abs_path.read_bytes()
+        if hashlib.sha256(existing).hexdigest() != hashlib.sha256(data).hexdigest():
+            raise _file_error("文件内容校验失败，请重试")
+
+
 def validate_and_save(file_storage: "FileStorage | None", purpose: str) -> Image:
     """校验并保存上传文件，返回**未入库**的 Image（owner 由 service 补齐提交）。"""
     if purpose not in _PURPOSES:
@@ -95,9 +123,7 @@ def validate_and_save(file_storage: "FileStorage | None", purpose: str) -> Image
     digest = hashlib.sha256(data).hexdigest()
     month_dir = datetime.now(_CST).strftime("%Y-%m")
     rel_path = f"{purpose}/{month_dir}/{digest}.{ext}"
-    abs_dir = Path(current_app.config["UPLOAD_DIR"]) / purpose / month_dir
-    abs_dir.mkdir(parents=True, exist_ok=True)
-    (abs_dir / f"{digest}.{ext}").write_bytes(data)
+    _save_exclusive(rel_path, data)
 
     return Image(
         path=rel_path,
