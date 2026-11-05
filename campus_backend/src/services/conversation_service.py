@@ -299,6 +299,24 @@ def derive_conversation_state(
     return "verified"
 
 
+def conversation_readable_for_viewer(conversation: Conversation, viewer: User) -> bool:
+    """图片读取面的会话可读判定（复用 ``derive_conversation_state`` 四态）。
+
+    viewer 须为会话双方之一；invalidated / suspended（任一方非 approved）
+    不可读；pending（只读待核）**可读**；verified 可读。不抛错——供
+    image_service 对多会话引用并集遍历使用（v2.3 A.5/A.6）。
+    """
+    if viewer.id not in (conversation.user_a_id, conversation.user_b_id):
+        return False
+    peer_id = (
+        conversation.user_b_id
+        if viewer.id == conversation.user_a_id
+        else conversation.user_a_id
+    )
+    peer = db.session.get(User, peer_id)
+    return derive_conversation_state(conversation, viewer, peer) in ("pending", "verified")
+
+
 def check_membership_gated(
     user: User, conversation_id: int, *, write: bool = False
 ) -> tuple[Conversation, str]:
@@ -759,6 +777,9 @@ def send_message(user_id: int, conversation_id: int, payload: dict) -> dict:
         image = db.session.get(Image, image_id)
         if image is None or image.owner_id != user_id or image.purpose != "image_message":
             raise _fields_error({"image_id": "图片引用无效或不属于本人"})
+        # v2.3 A.6：合法绑定事务内置 consumed（unused/unknown → consumed；
+        # 失败随事务回滚、解绑不回退）；只控制独立预览，不是绑定资格
+        image.preview_state = "consumed"
         stored_content = str(image_id)
     receiver_id = (
         conversation.user_b_id if user_id == conversation.user_a_id else conversation.user_a_id

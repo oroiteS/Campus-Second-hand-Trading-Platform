@@ -186,6 +186,15 @@ def _validate_product_payload(user: User, payload: dict) -> dict:
     }
 
 
+def _mark_images_consumed(image_ids: list[int]) -> None:
+    """v2.3 A.6：合法绑定事务内 unused/unknown → consumed（失败回滚、解绑
+    不回退；consumed 仍可由同一 owner 复用于其他商品/重复排序重建）。"""
+    for image_id in image_ids:
+        image = db.session.get(Image, image_id)
+        if image is not None:
+            image.preview_state = "consumed"
+
+
 def _moderation_for_text(title: str, description: str) -> str:
     """敏感词挂钩（§链.4，决策点 6）：命中 → pending_review，否则 normal。
 
@@ -239,6 +248,7 @@ def create(user: User, payload: dict) -> Product:
         product.product_images.append(
             ProductImage(image_id=image_id, sort_order=sort_order)
         )
+    _mark_images_consumed(normalized["image_ids"])  # v2.3 A.6 同事务置 consumed
     db.session.add(product)
     db.session.commit()
     events.emit(events.PRODUCT_PUBLISHED, product)
@@ -716,6 +726,7 @@ def update(user: User, product_id: int, payload: dict) -> Product:
         ProductImage(image_id=image_id, sort_order=i)
         for i, image_id in enumerate(normalized["image_ids"])
     ]
+    _mark_images_consumed(normalized["image_ids"])  # v2.3 A.6 同事务置 consumed
     db.session.commit()
     invalidate_detail_cache(product)
     events.emit(events.PRODUCT_UPDATED, product, changed)
