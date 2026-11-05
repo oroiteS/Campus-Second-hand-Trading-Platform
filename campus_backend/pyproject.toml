@@ -39,7 +39,7 @@ dev = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-exclude = ["migrations", ".venv"]
+exclude = ["migrations", ".venv", "scripts/b5_ws_gate_proto.py"]  # 末项：E1 终审原型脚本（2026-11-05 用户批准排除；生产实现时 Gate 模块按生产标准迁入 src 白名单内）
 
 [tool.ruff.lint]
 select = [
