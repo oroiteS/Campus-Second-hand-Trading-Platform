@@ -109,15 +109,15 @@ class TestAdminHttpSmoke:
 
 
 class TestUrlMapMatchesContract:
-    """url_map 与冻结契约 0.6.0 逐条对齐：本卡 15 op / 13 path 在场。
+    """url_map 与冻结契约 0.6.0 逐条对齐：本卡 15 op / 13 path 在场，
+    另加 ``/images/order-covers/{order_id}`` GET（v2.3 第 12 步已实装；
+    HEAD 为自动派生语义、非契约 operation，与契约口径说明一致）。
 
-    ``/images/order-covers/{order_id}`` 属第 12 步（v2.3 私有封面/快照），
-    本轮未实现——契约路径在位、实现侧显式挂账，随第 12 步补齐后移除该
-    例外；b5be2 三 path（import/stats）同样按接力分账未实现，例外的集合
-    与任务卡 §6 分账逐条对应，不虚增也不遗漏。
+    b5be2 三 path（import/stats）仍按接力分账未实现，例外集合与任务卡
+    §6 分账逐条对应，不虚增也不遗漏。
     """
 
-    _PENDING_STEP12 = {"/images/order-covers/{}"}
+    _PENDING_STEP12: set[str] = set()  # 第 12 步封面已实装，挂账清空
     _PENDING_B5BE2 = {"/admin/schools/import", "/admin/stats/overview", "/admin/stats/trend"}
 
     def test_admin_paths_match_contract(self, app):
@@ -153,15 +153,26 @@ class TestUrlMapMatchesContract:
         assert actual == expected
 
     def test_pending_paths_are_contract_registered_but_unimplemented(self, app):
-        """挂账面：第 12 步与 b5be2 的契约路径在场、实现侧规则缺位（显式）。"""
+        """挂账面：仍未实现的接力 path 契约在场、实现侧规则缺位（显式）。"""
         actual_paths = {
             re.sub(r"<(?:int|string|path):[^>]+>", "{}", r.rule).removeprefix("/api")
             for r in app.url_map.iter_rules()
             if r.rule.startswith("/api/")
         }
-        for path in self._PENDING_STEP12 | self._PENDING_B5BE2:
+        assert set() == self._PENDING_STEP12  # 封面已实装（防例外集合陈旧）
+        for path in self._PENDING_B5BE2:
             assert path in self._contract_paths()  # 契约在场
-            assert path not in actual_paths  # 实现未挂（挂账待后续步骤）
+            assert path not in actual_paths  # 实现未挂（挂账待接力）
+
+    def test_order_cover_route_registered(self, app):
+        """第 12 步实装面：/api/images/order-covers/<order_id> 规则在位，
+        GET 显式注册、HEAD 自动派生（非契约 operation）。"""
+        for rule in app.url_map.iter_rules():
+            if rule.rule == "/api/images/order-covers/<int:order_id>":
+                assert "GET" in rule.methods and "HEAD" in rule.methods
+                break
+        else:  # pragma: no cover - 断言守护
+            raise AssertionError("order-covers route missing")
 
     @staticmethod
     def _contract_paths() -> set[str]:

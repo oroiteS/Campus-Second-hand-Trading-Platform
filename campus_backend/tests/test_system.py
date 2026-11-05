@@ -163,11 +163,11 @@ class TestOpenApiEndpoints:
             "/admin/categories",
             "/admin/categories/{id}",
             "/admin/logs",
+            # §3.10 订单封面（v2.3 第 12 步实装：GET 显式 + HEAD 自动派生）
+            "/images/order-covers/{order_id}",
             "/admin/schools/import",
             "/admin/stats/overview",
             "/admin/stats/trend",
-            # §3.10 订单封面（b5be 第 12 步实现；契约路径先冻结在位）
-            "/images/order-covers/{order_id}",
         }
         assert res.content_type.startswith("application/json")
 
@@ -178,9 +178,9 @@ class TestOpenApiEndpoints:
         归一口径：werkzeug ``<converter:name>`` 与契约 ``{name}`` 都映射为
         匿名占位符 ``{}``（实现侧变量名 product_id/order_id 与契约 id 不逐字）。
 
-        **本轮挂账（显式，不虚勾）**：``/images/order-covers/{order_id}``
-        与 b5be2 三 path（import/stats）属第 12 步 / 接力卡范围——契约
-        路径已冻结在位、实现规则随对应步骤补齐后并入本断言集合。
+        v2.3 第 12 步：``/images/order-covers/{order_id}`` 已实装（GET
+        显式注册、HEAD 自动派生无体——非契约 operation），并入本断言
+        集合；b5be2 三 path（import/stats）仍属接力卡挂账。
         """
         import re
 
@@ -189,7 +189,6 @@ class TestOpenApiEndpoints:
         from src.config import Config
 
         _PENDING = {
-            "/images/order-covers/{}",
             "/admin/schools/import",
             "/admin/stats/overview",
             "/admin/stats/trend",
