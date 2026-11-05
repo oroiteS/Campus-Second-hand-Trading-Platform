@@ -9,6 +9,7 @@ from flask import Flask, request
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager
 from flask_migrate import Migrate
+from sqlalchemy.exc import OperationalError
 from werkzeug.exceptions import HTTPException, MethodNotAllowed
 
 from src.common import responses
@@ -18,6 +19,20 @@ from src.common.socketio import socketio
 from src.config import get_config_class
 from src.model import db
 from src.router import register_routes
+
+# v2.3 §链.8：五个已有订单写入口的 endpoint 名（蓝图.视图函数）——按已
+# 匹配的 method + endpoint 判别，**不凭 URL 子串或共享 code 推断**。
+# 创建入口（orders.create_order）与其余接口走「系统繁忙」文案。
+_ORDER_WRITE_ENDPOINTS = frozenset({
+    "orders.pay_intent",
+    "orders.pay_status",
+    "orders.cancel_order",
+    "orders.complete_order",
+    "orders.review_order",
+})
+_MYSQL_DEADLOCK = 1213
+_MYSQL_LOCK_WAIT_TIMEOUT = 1205
+_BUSY_MESSAGE = "系统繁忙，请稍后重试"  # 契约 0.6.0 逐字（创建/其他接口）
 
 
 def create_app(config_object: object = None) -> Flask:
@@ -132,6 +147,45 @@ def _register_error_handlers(app: Flask) -> None:
         # 契约 0.3.0：405 场景统一走 envelope，业务码 9007（b0 遗留清账）
         app.logger.info("方法不支持 %s %s", request.method, request.path)
         return responses.failure(ErrorCode.METHOD_NOT_ALLOWED, status=405)
+
+    @app.errorhandler(OperationalError)
+    def handle_operational_error(err: OperationalError):
+        """v2.3 §链.8（R5/B5 + R8/B2）：MySQL 1213/1205 → rollback 后按
+        endpoint 判别五入口固定文案 / 其他接口系统忙，均 ``409/9003``。
+
+        - 仅 ``e.orig`` 为 MySQL **1213（死锁）/1205（锁等待超时）** 映射
+          409；**其他错误号（1062/2013 等）不误映射**——在本 handler 内
+          直接构造 ``500/9005`` envelope（Flask errorhandler 内重新 raise
+          不会再被其他 handler 采集，须在此收口）；提交中 2013 的 rollback
+          不作未提交证明，结果未知语义由下单面 docstring 与前端保守未知
+          承担；
+        - **不自动重试**；真实交错移交 int5，SQLite 注入用例核 HTTP、
+          完整 message、data、回滚与无部分写入（tests/test_app_errors）；
+        - 鉴权（403/1004 等）由装饰器先序不变——本 handler 只处理
+          view/service 内抛出的 OperationalError。
+        """
+        orig = getattr(err, "orig", None)
+        code = None
+        if orig is not None:
+            args = getattr(orig, "args", ())
+            code = args[0] if args else None
+        if code not in (_MYSQL_DEADLOCK, _MYSQL_LOCK_WAIT_TIMEOUT):
+            # 非映射错误号：不 rollback（语义未知）、不映射 409，直接 9005
+            app.logger.exception("未映射 OperationalError（code=%s）: %s", code, err)
+            return responses.failure(ErrorCode.INTERNAL_ERROR)
+        db.session.rollback()  # 释放行锁/回滚未提交写（不含文件面清理）
+        app.logger.warning(
+            "MySQL %s：已回滚 endpoint=%s %s", code, request.method, request.endpoint
+        )
+        if request.endpoint in _ORDER_WRITE_ENDPOINTS:
+            from src.services.order_service import ORDER_ACTION_UNAVAILABLE_MESSAGE
+
+            return responses.failure(
+                ErrorCode.CONFLICT, message=ORDER_ACTION_UNAVAILABLE_MESSAGE, status=409
+            )
+        return responses.failure(
+            ErrorCode.CONFLICT, message=_BUSY_MESSAGE, status=409
+        )
 
     @app.errorhandler(HTTPException)
     def handle_http_exception(err: HTTPException):

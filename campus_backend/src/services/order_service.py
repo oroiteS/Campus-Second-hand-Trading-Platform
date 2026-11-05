@@ -56,7 +56,6 @@ from src.common import file_coordination, redis_client, uploads
 from src.common.auth import scoped_key
 from src.common.errors import ApiError, ErrorCode
 from src.common.redis_client import SYSTEM_DB_OFFSET
-from src.common.scope import scoped_query  # noqa: F401 - 列表改造（第 4 步投影）前仍被 list_orders 引用
 from src.model import (
     ORDER_STATUSES,
     PAYMENT_CHANNELS,
@@ -67,7 +66,6 @@ from src.model import (
     Payment,
     Product,
     ProductImage,
-    Review,
     User,
     cst_now,
     db,
@@ -119,24 +117,13 @@ _ORDERABLE_CONFLICT_MESSAGES = {
     "off_sale": "商品已下架，无法下单",
 }
 
-# 列表/详情序列化预载（product 快照自身关联 + 买卖双方头像 + 时间线操作者）
-ORDER_SUMMARY_LOADS = (
-    selectinload(Order.product)
-    .selectinload(Product.product_images)
-    .selectinload(ProductImage.image),
-    selectinload(Order.product).selectinload(Product.seller).selectinload(User.avatar),
-    selectinload(Order.product).selectinload(Product.category),
-    selectinload(Order.product).selectinload(Product.campus),
-    selectinload(Order.buyer).selectinload(User.avatar),
-    selectinload(Order.seller).selectinload(User.avatar),
-)
-ORDER_DETAIL_LOADS = ORDER_SUMMARY_LOADS + (
-    selectinload(Order.status_logs)
-    .selectinload(OrderStatusLog.operator)
-    .selectinload(User.avatar),
+# v2.3 投影预载：列表投影仅用 orders 自身列（快照三列），零关联预载；
+# 详情投影需 timeline/payment/review（单订单懒加载无 N+1 面，不预载
+# operator/reviewer/product——投影固定不读实时 User/商品）。
+ORDER_DETAIL_LOADS = (
+    selectinload(Order.status_logs),
     selectinload(Order.payment),
-    selectinload(Order.review).selectinload(Review.reviewer).selectinload(User.avatar),
-    selectinload(Order.review).selectinload(Review.product),
+    selectinload(Order.review),
 )
 
 
@@ -325,13 +312,28 @@ def _orderable_product_or_error(buyer: User, product_id: object) -> Product:
     return product
 
 
+def _lock_row(model, /, **filters):
+    """单行锁定当前读：``FOR UPDATE`` + ``populate_existing``。
+
+    ``populate_existing`` 是「锁后当前读复核」的 ORM 承接点——identity map
+    中已加载的旧快照**必须**被本次当前读刷新（否则锁外旧值会被当作锁内
+    复核结论，B-1/B-2 交错面回归）。SQLite（测试库）``FOR UPDATE`` 为
+    no-op，刷新语义仍生效；真实 MySQL 行锁等待验证移交 int5。
+    """
+    stmt = (
+        db.select(model)
+        .filter_by(**filters)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return db.session.execute(stmt).scalar_one_or_none()
+
+
 def _lock_party_rows(buyer_id: int, seller_id: int) -> dict[int, User]:
     """买卖双方用户行按 **id 升序**逐主键 ``FOR UPDATE``（§链.8 / R7 锁序）。"""
     rows: dict[int, User] = {}
     for uid in sorted({buyer_id, seller_id}):
-        rows[uid] = db.session.execute(
-            db.select(User).where(User.id == uid).with_for_update()
-        ).scalar_one()
+        rows[uid] = _lock_row(User, id=uid)
     return rows
 
 
@@ -346,7 +348,10 @@ def _lock_first_product_image(product_id: int) -> Image | None:
     if link is None:
         return None
     return db.session.execute(
-        db.select(Image).where(Image.id == link.image_id).with_for_update()
+        db.select(Image)
+        .where(Image.id == link.image_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
 
 
@@ -506,9 +511,7 @@ def create(
         for attempt in (1, 2):
             # ---- v2.3 锁序：买卖双方用户 id 升序逐主键 → 商品行 ----
             party_rows = _lock_party_rows(buyer.id, product.seller_id)
-            locked_product = db.session.execute(
-                db.select(Product).where(Product.id == product.id).with_for_update()
-            ).scalar_one()
+            locked_product = _lock_row(Product, id=product.id)
             _assert_orderable(locked_product, buyer)  # 锁后当前读复核
             seller_row = party_rows[locked_product.seller_id]
             # 卖家认证/学校防御复核（撤证与下架同事务原子，此态仅理论存在；
@@ -639,21 +642,95 @@ def _mark_product_sold(product_id: int, sold_at: datetime) -> None:
         raise _status_conflict("商品状态已变化，操作未生效")
 
 
+# ---- 投影（v2.3 A.2：精确字段 + viewer_role，不含实时对端身份/商品链接）----
+
+
+def _snapshot_payload(order: Order) -> dict:
+    """OrderProductSnapshot：新单 available（标题/成色/封面非空）；旧单
+    unavailable 三者 null——**永久不回填当前商品/图片**（含封面文件丢失，
+    仍保持 available 标记，由封面路由 404 表达）。"""
+    if order.snapshot_state != "available":
+        return {
+            "snapshot_state": "unavailable",
+            "title": None,
+            "condition": None,
+            "cover": None,
+        }
+    return {
+        "snapshot_state": "available",
+        "title": order.snapshot_title,
+        "condition": order.snapshot_condition,
+        "cover": {"url": f"/api/images/order-covers/{order.id}"},
+    }
+
+
+def _review_payload(order: Order) -> dict | None:
+    """OrderReview：reviewer 恒 ``{"label": "买家"}``；product_title 仅取
+    本订单快照标题（旧单 null），不读 Review.product 当前标题、不含商品/
+    评价者 ID。评价创建成功响应共用本投影（review_service）。"""
+    review = order.review
+    if review is None:
+        return None
+    return {
+        "id": review.id,
+        "order_id": order.id,
+        "rating": review.rating,
+        "content": review.content,
+        "reviewer": {"label": "买家"},
+        "created_at": iso8(review.created_at),
+        "product_title": order.snapshot_title,
+    }
+
+
+def summary_payload(order: Order, viewer_id: int) -> dict:
+    """契约 OrderSummary：``id, order_no, status, amount, created_at,
+    viewer_role, product`` 精确七字段——viewer_role 仅为本人角色，不返回
+    对端稳定 ID/主页/商品链接（防探测：调用方已保证 viewer 是参与者）。"""
+    return {
+        "id": order.id,
+        "order_no": order.order_no,
+        "status": order.status,
+        "amount": money(order.amount),
+        "created_at": iso8(order.created_at),
+        "viewer_role": "buyer" if viewer_id == order.buyer_id else "seller",
+        "product": _snapshot_payload(order),
+    }
+
+
+def detail_payload(order: Order, viewer_id: int) -> dict:
+    """契约 OrderDetail：Summary 加且仅加 ``deal_place, buyer_remark,
+    pay_deadline, timeline, payment, review``。timeline 按 ``(created_at,
+    id)`` 稳定排序（元素形态见 ``OrderStatusLog.to_dict`` 固定投影）；
+    ``pay_deadline`` 为配置派生值。"""
+    data = summary_payload(order, viewer_id)
+    data.update(
+        {
+            "deal_place": order.deal_place,
+            "buyer_remark": order.buyer_remark,
+            "pay_deadline": iso8(_pay_deadline_of(order)),
+            "timeline": [
+                log.to_dict()
+                for log in sorted(order.status_logs, key=lambda item: (item.created_at, item.id))
+            ],
+            "payment": order.payment.to_dict() if order.payment is not None else None,
+            "review": _review_payload(order),
+        }
+    )
+    return data
+
+
 # ---- 列表 / 详情 ----
-
-
-def detail_payload(order: Order) -> dict:
-    """组装契约 OrderDetail 响应（详情 / 下单 / 完成 / 取消成功响应共用）。"""
-    return order.to_detail_dict(pay_deadline=_pay_deadline_of(order))
 
 
 def list_orders(
     user: User, role: str, status: str | None, page: int, page_size: int
 ) -> dict:
-    """订单列表：role=bought 买到的（缺省）/ sold 卖出的；status 单选；倒序分页。
+    """订单列表（v2.3 A.1 / R8-be6）：按本人 buyer/seller **成员**过滤，
+    **显式绕过 ``scoped_query``**——订单读授权按参与者，不按当前学校
+    （迁校后旧校订单仍可读历史；商品/用户等旧校资源仍按各自可见性）。
 
-    只看自己为买家/卖家的订单（本校天然满足）；经 ``scoped_query`` 起点与
-    隔离三件套对齐（管理员在入口即 9003，实际恒走学生作用域分支）。
+    role=bought 买到的（缺省）/ sold 卖出的；status 单选；
+    ``(created_at DESC, id DESC)`` 倒序分页。管理员入口 9003。
     """
     if user.role == "admin":
         raise admin_rejected("查看订单")
@@ -664,15 +741,17 @@ def list_orders(
         fields["status"] = "status 取值非法"
     if fields:
         raise _fields_error(fields)
-    owner_column = Order.buyer_id if role == "bought" else Order.seller_id
-    query = scoped_query(Order).filter(owner_column == user.id)
+    # 订单读授权按参与者（buyer_id/seller_id 成员），不按当前学校——
+    # 注释即实现意图声明（R8/be-6：不注入 school_id 过滤）
+    member_column = Order.buyer_id if role == "bought" else Order.seller_id
+    query = db.session.query(Order).filter(member_column == user.id)
     if status is not None:
         query = query.filter(Order.status == status)
     query = query.order_by(Order.created_at.desc(), Order.id.desc())
     total = query.count()
-    rows = query.options(*ORDER_SUMMARY_LOADS).offset((page - 1) * page_size).limit(page_size).all()
+    rows = query.offset((page - 1) * page_size).limit(page_size).all()
     return {
-        "items": [o.to_summary_dict() for o in rows],
+        "items": [summary_payload(o, user.id) for o in rows],
         "page": page,
         "page_size": page_size,
         "total": total,
@@ -681,9 +760,10 @@ def list_orders(
 
 
 def _own_order_or_404(user: User, order_id: int, *, buyer_only: bool) -> Order:
-    """取本人订单：详情买卖双方皆可；支付/完成/取消/评价仅买家本人。
+    """取本人订单（防探测）：详情买卖双方皆可；支付/完成/取消/评价仅买家。
 
-    非本人 / 不存在一律 404/9002（防探测，不区分两种情况）。
+    非本人 / 不存在一律 404/9002（不区分两种情况）。v2.3 读路径不按当前
+    学校过滤（订单读授权按参与者）。
     """
     order = db.session.get(Order, order_id)
     if order is None:
@@ -697,22 +777,76 @@ def _own_order_or_404(user: User, order_id: int, *, buyer_only: bool) -> Order:
 
 
 def get_detail(user: User, order_id: int) -> dict:
-    """订单详情（买卖双方；product 快照绕过可见性矩阵由序列化实现）。"""
+    """订单详情（买卖双方；v2.3 快照投影——不含实时对端身份/商品链接）。"""
     if user.role == "admin":
         raise admin_rejected("查看订单")
     order = _own_order_or_404(user, order_id, buyer_only=False)
-    return detail_payload(order)
+    return detail_payload(order, user.id)
 
 
 def get_buyer_order(user: User, order_id: int) -> Order:
     """公开入口：取买家本人的订单（非买家/不存在一律 404/9002）。
 
-    review_service 跨 service 复用（遗留 #8 教训：不引用对方私有名）。
+    review_service 五入口锁定改造后经 ``_locked_order_for_action`` 取单，
+    本函数保留为非锁定读取面（跨 service 只读复用，不引用对方私有名）。
     """
     return _own_order_or_404(user, order_id, buyer_only=True)
 
 
-# ---- 支付 / 完成 / 取消 ----
+# ---- 支付 / 完成 / 取消（v2.3 五入口锁序重排 §链.8 / R7 规则 3）----
+
+
+def _locked_order_for_action(
+    user: User, order_id: int, *, buyer_only: bool
+) -> tuple[Order, Product]:
+    """五入口（pay_intent/pay_status/cancel/complete/review）共用锁定取单。
+
+    锁序（R7 规则 3）：防探测取单（无锁提示，非成员/缺失 404/9002）→
+    买卖双方用户 id **升序**逐主键 ``FOR UPDATE`` → 商品行 → 订单行；
+    锁后当前读复核：
+
+    - 本人成员资格（防探测面，404/9002）；
+    - 本人 ``approved`` 且 ``school_id == order.school_id``——不满足即
+      ``403/1004``（本人未认证先 1004；装饰器先拦后此处复核收口时窗）；
+    - 对端 ``approved`` 且同订单校——不满足即五入口固定 ``409/9003``
+      （双方禁写、不透露对端状态；不核对端当前学校以外的实时资料）；
+    - 订单状态域由各入口在持有订单行锁后继续复核（固定文案）。
+
+    SQLite（测试库）``FOR UPDATE`` 为 no-op，语义由锁后复核承担；真实
+    MySQL 双事务交错验证移交 int5。
+    """
+    if user.role == "admin":
+        raise _order_action_unavailable()
+    hint = db.session.get(Order, order_id)
+    if hint is None:
+        raise order_not_found()
+    if buyer_only:
+        if hint.buyer_id != user.id:
+            raise order_not_found()
+    elif user.id not in (hint.buyer_id, hint.seller_id):
+        raise order_not_found()
+    party_rows = _lock_party_rows(hint.buyer_id, hint.seller_id)
+    product = _lock_row(Product, id=hint.product_id)
+    order = _lock_row(Order, id=order_id)
+    # 锁后复核成员资格（订单行当前读；buyer/seller 于行内固定，防会话
+    # 对象陈旧/并发换单的假阳性）
+    if buyer_only:
+        if order.buyer_id != user.id:
+            raise order_not_found()
+    elif user.id not in (order.buyer_id, order.seller_id):
+        raise order_not_found()
+    me = party_rows[user.id]
+    other_id = order.seller_id if user.id == order.buyer_id else order.buyer_id
+    other = party_rows.get(other_id)
+    if me is None or me.auth_status != "approved" or me.school_id != order.school_id:
+        raise ApiError(ErrorCode.CAMPUS_VERIFICATION_REQUIRED)  # 本人未认证 403/1004
+    if (
+        other is None
+        or other.auth_status != "approved"
+        or other.school_id != order.school_id
+    ):
+        raise _order_action_unavailable()  # 对端不满足 → 双方禁写固定文案
+    return order, product
 
 
 def pay_intent(user: User, order_id: int, payload: dict | None) -> dict:
@@ -720,12 +854,11 @@ def pay_intent(user: User, order_id: int, payload: dict | None) -> dict:
 
     幂等复用：已有支付记录（含重复调用）原样返回二维码数据，channel 保持
     首次发起值；qr_content 为契约固定文案常量（AC-11，勿改一字）。
+    v2.3：全部状态冲突（含管理员/重复发起）统一五入口固定 9003 文案。
     """
-    if user.role == "admin":
-        raise admin_rejected("发起支付")
-    order = _own_order_or_404(user, order_id, buyer_only=True)
-    channel = "wechat"
     fields: dict[str, str] = {}
+    order, _product = _locked_order_for_action(user, order_id, buyer_only=True)
+    channel = "wechat"
     raw_channel = (payload or {}).get("channel")
     if raw_channel is not None:
         if raw_channel in PAYMENT_CHANNELS:
@@ -733,11 +866,11 @@ def pay_intent(user: User, order_id: int, payload: dict | None) -> dict:
         else:
             fields["channel"] = "channel 取值须为 wechat 或 alipay"
     if fields:
+        db.session.rollback()
         raise _fields_error(fields)
     if order.status != "pending_payment":
-        raise _status_conflict(
-            f"订单当前状态为{STATUS_LABELS[order.status]}，不允许重复发起支付"
-        )
+        db.session.rollback()
+        raise _order_action_unavailable()
     payment = order.payment
     if payment is None:
         payment = Payment(
@@ -748,6 +881,8 @@ def pay_intent(user: User, order_id: int, payload: dict | None) -> dict:
         )
         db.session.add(payment)
         db.session.commit()
+    else:
+        db.session.rollback()  # 幂等复用零写入（释放行锁）
     return {
         "order_id": order.id,
         "order_no": order.order_no,
@@ -771,52 +906,29 @@ def _pay_status_payload(order: Order, payment: Payment) -> dict:
 def pay_status(user: User, order_id: int) -> dict:
     """查询支付状态（GET 携带推进副作用，需求显式简化；决策点 17 三查）：
 
-    - **严格前置**：无支付记录 → 9003「请先发起支付」，**不自动补建**
-      （决策点 10 用户改选）；
+    - **v2.3 锁序**：五入口共用 ``_locked_order_for_action``（用户升序→
+      商品→订单行锁）后复核推进——订单行锁持有下无并发推进者，原条件
+      更新抢权（B-1）由行锁 + 当前读复核承接（SQLite 测试库由复核承担）；
+    - **严格前置**：无支付记录 → 五入口固定 9003（契约「未发起支付属状
+      态冲突」），**不自动补建**（决策点 10 用户改选）；
     - **查询即推进**：pending_payment → 同一事务（支付记录 paid + 订单
       paid + 状态流水）→ commit 后失效商品详情缓存并 emit ORDER_PAID
       （购买画像在支付时点触发，决策点 12）；
-    - **并发防线**（B-1，对齐 ``_close_single`` 先例）：推进以条件更新
-      ``WHERE status='pending_payment'`` 抢推进权；抢不到（rowcount=0，
-      赢家可能是另一 pay-status，也可能是并发 cancel / 超时关单）→
-      回滚回读复核终态：paid 幂等直返（不写流水、不 emit、不改支付
-      记录），非 paid 转串行同款 9003（B-2）；
-    - **幂等**：已 paid 直返（不重复推进、不重复 emit）；
-    - cancelled / closed / completed → 9003。
+    - **幂等**：已 paid 直返（不重复推进、不重复 emit，rollback 释放锁）；
+    - cancelled / closed / completed → 五入口固定 9003。
     """
-    if user.role == "admin":
-        raise admin_rejected("查询支付")
-    order = _own_order_or_404(user, order_id, buyer_only=True)
+    order, _product = _locked_order_for_action(user, order_id, buyer_only=True)
     payment = order.payment
     if payment is None:
-        raise _status_conflict("请先发起支付")
-    if order.status == "paid":
-        return _pay_status_payload(order, payment)  # 幂等：复访直返
-    if order.status != "pending_payment":
-        raise _status_conflict("订单当前状态不允许查询支付")
-    now = cst_now()
-    # 条件更新抢推进权（唯一权威防线）：并发双轮询各持 pending 快照时，
-    # 后到者 rowcount=0 → 回滚回读复核终态（paid 幂等直返 / 非 paid
-    # 9003）——不再产生重复 (pending_payment, paid) 流水与重复
-    # ORDER_PAID 发射。
-    # synchronize_session=False：不同步会话对象，让 order 保持 pending
-    # 快照交由 _transition 照常推进（默认 auto 会预同步为 paid 而误判
-    # 非法边）。
-    result = db.session.execute(
-        sa_update(Order)
-        .where(Order.id == order.id, Order.status == "pending_payment")
-        .values(status="paid", paid_at=now)
-        .execution_options(synchronize_session=False)
-    )
-    if result.rowcount == 0:
         db.session.rollback()
-        db.session.refresh(order)
-        # 赢家未必是另一 pay-status：并发 cancel / 超时 ``_close_single``
-        # 同样会抢走 pending——复核刷新后终态，非 paid 转串行同款 9003
-        # （B-2：不得对 cancelled/closed 订单错报 paid）。
-        if order.status != "paid":
-            raise _status_conflict("订单当前状态不允许查询支付")
-        return _pay_status_payload(order, order.payment)
+        raise _order_action_unavailable()  # 未发起支付属状态冲突（契约固定文案）
+    if order.status == "paid":
+        db.session.rollback()  # 幂等直返（零写入；释放行锁）
+        return _pay_status_payload(order, payment)
+    if order.status != "pending_payment":
+        db.session.rollback()
+        raise _order_action_unavailable()
+    now = cst_now()
     payment.status = "paid"
     payment.paid_at = now
     order.paid_at = now
@@ -830,19 +942,14 @@ def pay_status(user: User, order_id: int) -> dict:
 def complete(user: User, order_id: int) -> Order:
     """确认交易完成：paid → completed + 商品 trading → sold（sold_at 落库）。
 
-    订单 + 商品 + 流水同一事务；commit 后失效商品详情缓存并 emit
-    product.status_changed（购买画像已在支付成功时点触发）。
+    订单 + 商品 + 流水同一事务（v2.3 五入口锁序）；commit 后失效商品详情
+    缓存并 emit product.status_changed（购买画像已在支付成功时点触发）。
+    全部状态冲突统一五入口固定 9003 文案。
     """
-    if user.role == "admin":
-        raise admin_rejected("确认完成")
-    order = _own_order_or_404(user, order_id, buyer_only=True)
+    order, _product = _locked_order_for_action(user, order_id, buyer_only=True)
     if order.status != "paid":
-        message = (
-            "订单当前状态为待支付，确认完成前须先完成支付"
-            if order.status == "pending_payment"
-            else f"订单当前状态为{STATUS_LABELS[order.status]}，不允许确认完成"
-        )
-        raise _status_conflict(message)
+        db.session.rollback()
+        raise _order_action_unavailable()
     now = cst_now()
     order.completed_at = now
     _transition(order, "completed", user.id, "买家确认交易完成")
@@ -853,29 +960,23 @@ def complete(user: User, order_id: int) -> Order:
     return order
 
 
-_CANCEL_BLOCK_MESSAGES = {
-    "completed": "订单已完成，无法取消",
-    "cancelled": "订单已取消，无法重复取消",
-    "closed": "订单已关闭，无法取消",
-}
-
-
 def cancel(user: User, order_id: int) -> Order:
     """取消订单（按状态分叉）：pending 直接取消 / paid 协商取消（支付置 refunded）。
 
     商品回架（trading → on_sale 条件更新）、状态流水、缓存失效同一事务；
     commit 后 emit product.status_changed（向量 metadata 同步回 on_sale，
     复用 b2 订阅方）；购买画像不回滚（决策点 12 已知取舍）。
+    v2.3：撤销认证后用户 cancel 不可成功（锁内本人复核 1004/对端复核
+    9003）；全部状态冲突统一五入口固定 9003 文案。
     """
-    if user.role == "admin":
-        raise admin_rejected("取消订单")
-    order = _own_order_or_404(user, order_id, buyer_only=True)
+    order, _product = _locked_order_for_action(user, order_id, buyer_only=True)
     if order.status == "pending_payment":
         note = "买家取消订单，商品重新上架"
     elif order.status == "paid":
         note = "协商取消，支付退款，商品重新上架"
     else:
-        raise _status_conflict(_CANCEL_BLOCK_MESSAGES[order.status])
+        db.session.rollback()
+        raise _order_action_unavailable()
     if order.status == "paid" and order.payment is not None:
         order.payment.status = "refunded"
     _transition(order, "cancelled", user.id, note)
@@ -922,25 +1023,55 @@ def close_expired(now: datetime | None = None) -> int:
 
 
 def _close_single(order_id: int) -> bool:
-    """关闭单个超时订单（独立事务：订单关闭 + 商品回架 + 流水）。
+    """关闭单个超时订单（独立事务：订单关闭 + 商品回架分叉 + 流水）。
 
-    返回是否实际关闭（竞态落败 / 商品联动失败回滚均算未关闭）。
+    v2.3/R7 系统超时锁序：**卖家用户 → 商品 → 订单**当前读（不检查买家
+    准入）。订单行锁 + 当前读复核承担竞态判定（并发 cancel/另一扫描已
+    处置 → 复核非 pending → 跳过）。回架分叉（R7 规则 3）：
+    ``trading`` 且卖家 approved 且同商品校 → on_sale；卖家未认证/异校 →
+    保持 off_sale（不代为上架）；``forced_off`` 维持处置（off_sale 不动）；
+    商品已脱离 trading（并发编辑/删除等）→ 保持原状不回滚关单。
+    返回是否实际关闭。
     """
-    order = db.session.get(Order, order_id)
-    if order is None or order.status != "pending_payment":
+    hint = db.session.get(Order, order_id)
+    if hint is None or hint.status != "pending_payment":
         return False
-    result = db.session.execute(
-        sa_update(Order)
-        .where(Order.id == order_id, Order.status == "pending_payment")
-        .values(status="closed")
-    )
-    if result.rowcount == 0:  # 与 cancel 并发竞态：订单已被处置，跳过
+    seller = db.session.execute(
+        db.select(User).where(User.id == hint.seller_id).with_for_update()
+    ).scalar_one()
+    product = _lock_row(Product, id=hint.product_id)
+    order = _lock_row(Order, id=order_id)
+    if order.status != "pending_payment":  # 与 cancel/另一轮扫描竞态：跳过
         db.session.rollback()
         return False
-    db.session.refresh(order)  # 条件更新绕过会话对象，回读 closed 保持一致
+    order.status = "closed"
     _write_log(order, "pending_payment", "closed", order.buyer_id, "支付超时自动关闭")
-    _restore_product_on_sale(order.product_id)
+    _restock_after_timeout(product, seller)
     db.session.commit()
     product_service.invalidate_detail_cache(order.product)
     events.emit(events.PRODUCT_STATUS_CHANGED, order.product, "trading")
     return True
+
+
+def _restock_after_timeout(product: Product, seller: User | None) -> None:
+    """超时关闭后的商品回架分叉（R7：不承诺回架成功才允许关单）。
+
+    - 商品非 ``trading``（已并发处置/删除）→ 保持原状；
+    - ``forced_off`` → 置回 off_sale（处置维持，商品不回架——R2/B3）；
+    - 卖家 approved 且 ``school_id == product.school_id`` → on_sale；
+    - 卖家未认证/异校（或行缺失防御）→ 置 off_sale（R7 规则 3，不代为
+      上架；等卖家重新认证后自行上架）。
+    """
+    if product.status != "trading":
+        return
+    if product.forced_off:
+        product.status = "off_sale"
+        return
+    if (
+        seller is not None
+        and seller.auth_status == "approved"
+        and seller.school_id == product.school_id
+    ):
+        product.status = "on_sale"
+    else:
+        product.status = "off_sale"

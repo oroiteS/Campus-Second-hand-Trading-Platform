@@ -97,7 +97,7 @@ def create_order():
     payload = _load_exact_payload()
     token = _expected_price_token(payload)
     order = order_service.create(g.current_user, payload, token)
-    return responses.success(order_service.detail_payload(order))
+    return responses.success(order_service.detail_payload(order, g.current_user.id))
 
 
 @bp.get("")
@@ -148,7 +148,7 @@ def pay_status(order_id: int):
 def complete_order(order_id: int):
     """POST /api/orders/{id}/complete —— 买家确认交易完成（返回 OrderDetail）。"""
     order = order_service.complete(g.current_user, order_id)
-    return responses.success(order_service.detail_payload(order))
+    return responses.success(order_service.detail_payload(order, g.current_user.id))
 
 
 @bp.post("/<int:order_id>/cancel")
@@ -156,7 +156,7 @@ def complete_order(order_id: int):
 def cancel_order(order_id: int):
     """POST /api/orders/{id}/cancel —— 取消（pending 直接 / paid 协商退款）。"""
     order = order_service.cancel(g.current_user, order_id)
-    return responses.success(order_service.detail_payload(order))
+    return responses.success(order_service.detail_payload(order, g.current_user.id))
 
 
 @bp.post("/<int:order_id>/review")

@@ -699,56 +699,10 @@ class Order(db.Model):
     payment = db.relationship("Payment", uselist=False, cascade="all, delete-orphan")
     review = db.relationship("Review", uselist=False, cascade="all, delete-orphan")
 
-    def to_summary_dict(self, *, product: dict | None = "auto") -> dict:
-        """契约 OrderSummary 形态。
-
-        ``product`` 快照为订单语境实时关联序列化：默认（``"auto"``）取关联
-        商品本体序列化，商品已删除（``status="deleted"``）→ ``null``——
-        **绕过商品可见性矩阵**（sold 商品在订单语境可见，决策点 15）；
-        显式传 ``None`` 跳过（调用方已判定不输出商品本体的场景预留）。
-        """
-        snapshot = product
-        if snapshot == "auto":
-            snapshot = (
-                self.product.to_summary_dict()
-                if self.product is not None and self.product.status != "deleted"
-                else None
-            )
-        return {
-            "id": self.id,
-            "order_no": self.order_no,
-            "status": self.status,
-            "amount": _money(self.amount),
-            "product": snapshot,
-            "buyer": self.buyer.to_summary_dict(),
-            "seller": self.seller.to_summary_dict(),
-            "created_at": _iso8(self.created_at),
-        }
-
-    def to_detail_dict(
-        self,
-        *,
-        pay_deadline: datetime | None,
-    ) -> dict:
-        """契约 OrderDetail 形态（summary + 时间线 / 支付记录 / 评价）。
-
-        ``pay_deadline`` 由调用方按「下单时间 + 支付超时窗口」计算后传入
-        （``PAY_TIMEOUT_MINUTES`` 是配置项，模型层不读配置）——固定派生值，
-        各状态均原样输出（与契约各成功示例一致），超时线程注入窗口同口径。
-        时间线 / 支付记录 / 评价经关系懒加载（详情单订单场景无 N+1 面）。
-        """
-        data = self.to_summary_dict()
-        data.update(
-            {
-                "deal_place": self.deal_place,
-                "buyer_remark": self.buyer_remark,
-                "pay_deadline": _iso8(pay_deadline),
-                "timeline": [log.to_dict() for log in self.status_logs],
-                "payment": self.payment.to_dict() if self.payment is not None else None,
-                "review": self.review.to_item_dict() if self.review is not None else None,
-            }
-        )
-        return data
+    # v2.3 投影（OrderSummary/OrderDetail 精确字段 + viewer_role）在
+    # order_service（请求者相关且含封面 URL 组装）；模型不再输出实时
+    # buyer/seller 身份的旧序列化面——旧 to_summary_dict/to_detail_dict
+    # 已随 v2.3 改型移除，防实时身份/商品链接/对端状态泄漏面残留。
 
 
 class OrderStatusLog(db.Model):
@@ -776,12 +730,17 @@ class OrderStatusLog(db.Model):
     operator = db.relationship("User", foreign_keys=[operator_id])
 
     def to_dict(self) -> dict:
-        """契约 OrderStatusLogItem 形态。"""
+        """v2.3 OrderStatusLogItem 形态（契约 A.2/总纲 §3.10 OrderActor）。
+
+        所有流水（新单与旧单）统一 ``operator.label=「操作方不可确定」``、
+        ``note=「订单状态已更新」``——不读实时 User、不以 buyer_id 或可变
+        note 猜角色；原始 note 仅留库不回显（投影层固定文案）。
+        """
         return {
             "from_status": self.from_status,
             "to_status": self.to_status,
-            "operator": self.operator.to_summary_dict(),
-            "note": self.note,
+            "operator": {"label": "操作方不可确定"},
+            "note": "订单状态已更新",
             "created_at": _iso8(self.created_at),
         }
 
@@ -855,18 +814,11 @@ class Review(db.Model):
     reviewer = db.relationship("User", foreign_keys=[reviewer_id])
     product = db.relationship("Product", foreign_keys=[product_id])
 
-    def to_item_dict(self) -> dict:
-        """契约 ReviewItem 形态（订单详情内嵌与用户主页列表共用）。"""
-        return {
-            "id": self.id,
-            "order_id": self.order_id,
-            "product_id": self.product_id,
-            "product_title": self.product.title if self.product is not None else None,
-            "rating": self.rating,
-            "content": self.content,
-            "reviewer": self.reviewer.to_summary_dict(),
-            "created_at": _iso8(self.created_at),
-        }
+    # v2.3 投影分离：订单语境 OrderReview（含订单快照标题）在
+    # order_service._review_payload；主页语境 PublicReviewItem（匿名、
+    # 固定「买家」）在 review_service.list_public_reviews。旧 ReviewItem
+    # 实时身份序列化（reviewer=UserSummary + product 实时标题）已随改型
+    # 移除，防评价者身份/商品标题/ID 泄漏面残留。
 
 # ============================================================
 # b4 聊天域两模型（Conversation / ChatMessage）

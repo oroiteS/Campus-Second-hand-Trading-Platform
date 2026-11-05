@@ -158,10 +158,11 @@ def get_public_profile(viewer: User, target_id: int) -> dict:
 def list_received_reviews(
     viewer: User, target_id: int, page: int, page_size: int
 ) -> dict:
-    """收到的评价分页（created_at 倒序；条目缓存 TTL 300s 评价提交时失效）。"""
+    """收到的评价分页（v2.3 PublicReviewItem 匿名投影；created_at 倒序；
+    条目缓存 TTL 300s 评价提交时失效——v2 键版本隔离旧 ReviewItem 缓存）。"""
     target = _visible_user_or_404(viewer, target_id)
     total = review_service.count_reviews(target.id)
-    items = review_service.list_review_items(target.id, page, page_size)
+    items = review_service.list_public_reviews(target.id, page, page_size)
     return {
         "items": items,
         "page": page,
