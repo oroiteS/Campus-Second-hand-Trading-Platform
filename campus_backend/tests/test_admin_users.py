@@ -228,13 +228,17 @@ class TestBanTwoChains:
         assert (res.status_code, res.get_json()["code"]) == (401, 1003)
         assert fake_redis.zsets.get(token_store.JTIS_KEY.format(user_id=target["id"])) is None
 
-    def test_chain_b_unregistered_token_returns_2006_on_three_entries(
+    def test_chain_b_unregistered_token_returns_2006_on_four_entries(
         self, app, client, db_create_all, user_factory, admin, make_token
     ):
-        """链 B：未登记（登录前签发）→ 403/2006，verified/admin/img 三入口。
+        """链 B：未登记（登录前签发）→ 403/2006，verified/admin/img/login
+        四装饰器入口各显式请求断言（任务卡验收口径）。
 
         此时 tv 必然落后（ban 同事务自增），返回 2006 而非 1003 即同时
-        证明汇合点 status 先于 tv；admin 入口经 inject_scope 缓存命中路径。
+        证明汇合点 status 先于 tv；admin 入口断言返回 2006 而非角色拒绝
+        1005，同时钉住「汇合点（status/tv 比对）先于角色检查」的顺序
+        语义——admin_required 同经 ``_load_current_user()`` 汇合点后才
+        做 role 判定。
         """
         target = user_factory()
         stale = make_token(target["id"], token_version=0)
@@ -248,7 +252,10 @@ class TestBanTwoChains:
         # img 入口（真实路由；无有效 Authorization 头时也走 Bearer 装回路径）
         res = client.get("/api/images/999999", headers=stale)
         assert (res.status_code, res.get_json()["code"]) == (403, 2006)
-        # 缓存命中路径已由 inject_scope 先填 g.current_user——三入口均覆盖
+        # admin 入口（真实路由）：封禁拦截先于角色检查——若角色检查先行
+        # 则此处为 403/1005，断言 2006 即排除该颠倒
+        res = client.get("/api/admin/users", headers=stale)
+        assert (res.status_code, res.get_json()["code"]) == (403, 2006)
 
     def test_chain_b_redis_down_still_2006(
         self, app, client, db_create_all, user_factory, admin, make_token, fake_redis
