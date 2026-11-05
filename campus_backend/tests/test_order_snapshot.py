@@ -528,27 +528,76 @@ class TestUkRetryCleanup:
         self, db_create_all, category_fixtures, product_factory, order_pair,
         fake_redis, app, monkeypatch,
     ):
-        """uk 冲突：首试终建文件确定未被引用 → 清理（目录不残留）后重试成功。"""
+        """真实 uk 冲突：预插同 ``order_no`` 行使首试在 helper 内 flush 即撞
+        ``uk_order_no``（报告 F3 插桩口径）→ 本次独占终建文件清理后重试成功。
+
+        插桩断言非空转：helper 调用 ≥2、单号生成 ≥2、首试清理恰 1 次、
+        重试成功后孤儿文件零残留（order_cover 下仅剩成功单封面）。
+        修复前行为：``except IntegrityError`` 分支引用未绑定变量
+        ``created_final_abs`` → NameError → 500/9005（red 复现）。
+        """
         seller, buyer = order_pair
         product = product_factory(seller, category_fixtures.items[0].id)
+        conflict_no = "ORD" + "9" * 20
+        # 预插同 order_no 行（不经 service）：首试 flush 真实撞 uk
+        db.session.add(
+            Order(
+                order_no=conflict_no,
+                product_id=product.id,
+                seller_id=product.seller_id,
+                buyer_id=buyer["id"],
+                school_id=product.school_id,
+                amount=Decimal("100.00"),
+                status="canceled",  # 预插行不占用商品 trading 态
+            )
+        )
+        db.session.commit()
+
         real_generate = order_service._generate_no
-        calls = {"n": 0}
+        no_calls = {"n": 0}
 
         def _conflict_once(prefix: str) -> str:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return "ORD" + "9" * 20  # 与第二次生成不同即可触发 uk
+            no_calls["n"] += 1
+            if no_calls["n"] == 1:
+                return conflict_no  # 首试与预插行真撞 uk_order_no
             return real_generate(prefix)
 
         monkeypatch.setattr(order_service, "_generate_no", _conflict_once)
+
+        real_helper = order_service._copy_cover_and_write_order
+        helper_calls = {"n": 0}
+
+        def _counting_helper(*args, **kwargs):
+            helper_calls["n"] += 1
+            return real_helper(*args, **kwargs)
+
+        monkeypatch.setattr(
+            order_service, "_copy_cover_and_write_order", _counting_helper
+        )
+
+        real_cleanup = order_service._cleanup_unreferenced_cover
+        cleanup_calls: list[Path] = []
+
+        def _counting_cleanup(target_abs: Path) -> None:
+            cleanup_calls.append(target_abs)
+            real_cleanup(target_abs)
+
+        monkeypatch.setattr(
+            order_service, "_cleanup_unreferenced_cover", _counting_cleanup
+        )
+
         order = order_service.create(
             _user(buyer["id"]), {"product_id": product.id}, Decimal("100.00")
         )
         assert order.id > 0
+        # ---- 插桩非空转断言（报告 F3 口径）----
+        assert helper_calls["n"] >= 2  # 首试 + 重试
+        assert no_calls["n"] >= 2  # 重试重新生成新目录键下的单号
+        assert len(cleanup_calls) == 1  # 首试本次独占终建文件被清理恰一次
         db.session.expire_all()
-        assert db.session.query(Order.id).count() == 1
-        assert db.session.query(OrderCover.order_id).count() == 1
-        # 首试目录已清理：order_cover 下仅剩成功那单的文件
+        assert db.session.query(Order.id).count() == 2  # 预插行 + 重试成功单
+        assert db.session.query(OrderCover.order_id).count() == 1  # 仅成功单有封面
+        # 孤儿文件零残留：order_cover 下仅剩成功单封面（首试终建已清理）
         files = _cover_files()
         assert len(files) == 1
         cover = db.session.get(OrderCover, order.id)

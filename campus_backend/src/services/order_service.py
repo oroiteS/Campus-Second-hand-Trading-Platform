@@ -451,7 +451,16 @@ def _copy_cover_and_write_order(
             snapshot_condition=locked_product.condition,
         )
         db.session.add(order)
-        db.session.flush()  # 取 order.id 供首条流水与封面引用
+        try:
+            db.session.flush()  # 取 order.id 供首条流水与封面引用
+        except IntegrityError:
+            # ``uk_order_no`` 冲突在 flush 即抛（早于 commit，报告 F3）：
+            # 事务将被调用方整体回滚，本次独占终建文件确定未被引用 →
+            # 就地清理后原样抛出，由调用方 except 分支重试（新目录键）；
+            # 复用他人文件（created_final=False）绝不清理
+            if created_final:
+                _cleanup_unreferenced_cover(target_abs)
+            raise
         db.session.add(
             OrderCover(
                 order_id=order.id,
@@ -547,6 +556,12 @@ def create(
                 raise ApiError(ErrorCode.CONFLICT, message=PRICE_CHANGED_MESSAGE)
 
             # ---- 图集/文件锁 + 私有封面副本 + 同版本写入 ----
+            # created_final_abs 先置 None（报告 F3）：uk 冲突真实发生在
+            # helper 内 flush 处（早于返回赋值），except 分支不得引用未
+            # 绑定变量；flush 处冲突的本次独占终建文件已由 helper 就地
+            # 清理，None 不二次清理；commit 处冲突（理论面）变量已绑定 →
+            # 由此处清理
+            created_final_abs: Path | None = None
             try:
                 order, created_final_abs = _copy_cover_and_write_order(
                     locked_product, buyer, amount, deal_place, buyer_remark
@@ -554,8 +569,8 @@ def create(
                 db.session.commit()
             except IntegrityError:  # uk_order_no 撞唯一：整体回滚后重试一次
                 db.session.rollback()
-                # 本次终建文件确定未被引用（事务已回滚）→ 仅清理本次独占创建；
-                # 复用他人文件（created_final_abs=None）绝不清理
+                # 仅清理本次独占创建且确定未被引用的终建文件（helper 已
+                # 就地清理 flush 处冲突时为 None）；复用他人文件绝不清理
                 if created_final_abs is not None:
                     _cleanup_unreferenced_cover(created_final_abs)
                 if attempt == 2:
