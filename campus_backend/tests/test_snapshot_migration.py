@@ -22,6 +22,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -358,6 +359,41 @@ class TestMigrationWindow:
         monkeypatch.setattr(upload_service, "run_startup_tasks", lambda: calls.append("startup"))
         create_app(WindowConfig)
         assert calls == []
+
+    def test_legacy_gc_permanently_disabled_regardless_of_window(
+        self, db_create_all, app, tmp_path,
+    ):
+        """v2.3 C：旧商品图启动 GC 永久停用（与 MIGRATION_WINDOW 正交）——
+        run_startup_tasks 在任何窗口取值下都不清理孤儿（保留函数供停服
+        维护窗口离线调用）。"""
+        import hashlib
+        from pathlib import Path as _Path
+
+        from src.model import Image
+        from src.services import upload_service
+
+        # 造一条「超龄无引用」孤儿商品图记录 + 真实文件（满足旧 GC 判据）
+        upload_dir = _Path(app.config["UPLOAD_DIR"])
+        rel = "product/2020-01/orphan.png"
+        data = b"orphan-bytes"
+        (upload_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        (upload_dir / rel).write_bytes(data)
+        image = Image(
+            owner_id=1,
+            path=rel,
+            mime="image/png",
+            size_bytes=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+            purpose="product",
+            created_at=datetime(2020, 1, 2, 0, 0, 0),
+        )
+        db.session.add(image)
+        db.session.commit()
+        # 启动任务跑（窗口开关两种取值均等价——函数体不触 GC）
+        upload_service.run_startup_tasks()
+        db.session.expire_all()
+        assert db.session.get(Image, image.id) is not None  # 记录保留
+        assert (upload_dir / rel).is_file()  # 文件保留（未清理）
 
     def test_window_zero_starts_background_as_configured(self, monkeypatch):
         """未启用迁移窗口：两个 worker 与启动任务按原配置启动（TESTING 除外）。"""
