@@ -389,6 +389,71 @@ class TestSellerDeleteActiveOrder:
         product_service.delete(db.session.get(User, seller["id"]), product.id)
         assert db.session.get(Product, product.id).status == "deleted"
 
+    def test_seller_delete_lock_order_seller_then_product_then_orders(
+        self, seller, category_fixtures, product_factory, monkeypatch
+    ):
+        """§链.9/R5/B3 锁序断言：卖家行 → 商品行 → 活跃订单当前读。
+
+        SQLite 下 FOR UPDATE 编译为 no-op，按语句对象的锁定标记与实体
+        断言三条 SELECT FOR UPDATE 的**获取顺序**（真实 MySQL 全序互斥
+        交错归 int5，与实现注释声明一致）。
+        """
+        from sqlalchemy.orm import Session
+
+        seq: list[str] = []
+        real_execute = Session.execute
+
+        def _spy(session, statement, *args, **kwargs):
+            if getattr(statement, "_for_update_arg", None) is not None:
+                entity = statement.column_descriptions[0]["entity"]
+                if entity is not None:
+                    seq.append(entity.__name__)
+            return real_execute(session, statement, *args, **kwargs)
+
+        monkeypatch.setattr(Session, "execute", _spy)
+        product = product_factory(seller, category_fixtures.items[0].id)
+        product_service.delete(db.session.get(User, seller["id"]), product.id)
+        assert seq == ["User", "Product", "Order"]
+
+    def test_moderated_product_seller_delete_then_restore_is_explicit_404(
+        self, admin, seller, category_fixtures, product_factory
+    ):
+        """与 restore 并发残余窗口的桩级用例（报告 P1 影响面）。
+
+        处置中（off_sale + forced_off，无活跃单）商品被卖家删除 →
+        restore 对 deleted 商品锁后复核明确 404/9002、零写入、无复活
+        （不出现 deleted 被覆盖回 on_sale 的第三态）。对称的 restore-先
+        分支（恢复成功 → 卖家随后删除，合法时序）同断言。SQLite 桩锁
+        no-op，两个方向即全序串行化下仅有的两种确定结果；真实 MySQL
+        交错归 int5。
+        """
+        # delete-先侧：处置中商品被卖家删除 → restore 明确 404
+        product = product_factory(seller, category_fixtures.items[0].id)
+        product_service.admin_takedown(
+            AdminStub(admin["id"]), product.id, {"action": "force_off", "reason": "x"}
+        )
+        product_service.delete(db.session.get(User, seller["id"]), product.id)
+        assert db.session.get(Product, product.id).status == "deleted"
+        with pytest.raises(ApiError) as exc:
+            product_service.admin_takedown(
+                AdminStub(admin["id"]), product.id, {"action": "restore"}
+            )
+        assert exc.value.error.code == 9002
+        row = db.session.get(Product, product.id)
+        assert (row.status, row.forced_off) == ("deleted", True)  # 零写入无复活
+
+        # restore-先侧：处置中商品恢复（approved 同校 → on_sale）→ 卖家删除
+        p2 = product_factory(seller, category_fixtures.items[0].id)
+        product_service.admin_takedown(
+            AdminStub(admin["id"]), p2.id, {"action": "force_off", "reason": "x"}
+        )
+        product_service.admin_takedown(
+            AdminStub(admin["id"]), p2.id, {"action": "restore"}
+        )
+        assert db.session.get(Product, p2.id).status == "on_sale"
+        product_service.delete(db.session.get(User, seller["id"]), p2.id)
+        assert db.session.get(Product, p2.id).status == "deleted"
+
 
 class TestSensitiveHook:
     """敏感词挂钩（发布/编辑命中 → pending_review 照常上架；变异测试）。"""

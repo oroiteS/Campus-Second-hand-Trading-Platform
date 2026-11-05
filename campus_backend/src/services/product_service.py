@@ -655,9 +655,20 @@ def delete(user: User, product_id: int) -> None:
 
     b5（R3/B6，§链.9）：卖家删除入口增加**活跃订单校验**——与管理员
     删除同判据（存在 pending_payment/paid 活跃单即 9003），封堵「处置中
-    off_sale 商品被卖家从另一入口删除 → 订单无法闭合」路径。
+    off_sale 商品被卖家从另一入口删除 → 订单无法闭合」路径。锁序
+    （R5/B3 全序：用户/卖家行 → 商品行 → 订单行，与 revoke/admin_
+    takedown 同序）：卖家行 FOR UPDATE（认证态当前读）→ 商品行 FOR
+    UPDATE → 锁定当前读活跃订单 → 软删；状态域在商品行锁后复核。
     """
     product = _own_product_or_404(user, product_id)
+    # 锁序：卖家行 → 商品行（SQLite FOR UPDATE 为 no-op，复核承担语义；
+    # 真实 MySQL 交错验证移交 int5）
+    db.session.execute(
+        db.select(User).where(User.id == user.id).with_for_update()
+    ).scalar_one()
+    product = db.session.execute(
+        db.select(Product).where(Product.id == product_id).with_for_update()
+    ).scalar_one()
     if product.status == "deleted":
         raise product_not_found()
     if product.status not in _DELETABLE_STATUSES:
