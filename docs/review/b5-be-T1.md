@@ -238,3 +238,42 @@
 - 本审查全程未改动被审分支任何文件（本报告为唯一新增文件）；基线验证经 `git archive` 导出 /tmp 完成，临时产物已清理；未安装任何包（`.venv/bin/python` 直调）；未 git reset/clean；未删除/改动任何既有工作树。
 - 凭据未回显、未写入报告；真实 MySQL/Redis 操作均限 `b5be-` 前缀与 db4–7，收尾核验零残留。
 - 无法验证面（如实）：真实 MySQL 双事务锁序交错、真实 Redis 多设备/TTL 持久化、多进程部署——桩与 SQLite 环境不可证明，已按开发标注归 int5/第 10 步，本审查确认其移交声明的完整性而非替代执行。
+
+---
+
+## R2 · 聚焦复审（P1–P5 修复，同源）
+
+- 复审对象：`6e6a41fe..49ed2201`（4 提交：`206e1705`/`f3c25e17`/`66f6d6fc`/`49ed2201`），工作树干净
+- 复审方式：同源聚焦——逐提交 diff 对账 T1 P1–P5 最小修复方向 + 判别力变异独立复现（/tmp 副本，工作树零留痕）+ 独立复跑，不重跑 T1 全量清单
+
+### 1. 范围与逐提交对账 — ✅
+
+- **恰 5 文件 / 4 提交 / 无夹带**：src 仅 2 文件（product_service.py +13/-1、school_service.py +3/-2）+ tests 3 文件（test_admin_products.py +65、test_admin_users.py +11/-4、test_admin_logs.py +122/-4）；`src/common`、`src/routes`、`migrations`、docs 零触碰（R7/R9 红线面守约）✅
+- **P1（206e1705）**：`delete` 在 `_own_product_or_404`（普通读提示）之后补卖家行 `SELECT … FOR UPDATE` → 商品行 `SELECT … FOR UPDATE`，既有活跃订单锁定当前读与状态域复核原位不动——与 §链.9「卖家行→商品行→锁定当前读活跃订单→软删」逐级一致，与 revoke（user_service.py:359-374）/admin_takedown 同构同序；未触第 12 步五入口面 ✅（即 T1 P1 最小修复方向「补齐前置锁」第一选项的精确落地）
+- **P2（f3c25e17）**：`_apply_campus_set` 注解 `-> int` → `-> tuple[int, set[int]]` + docstring 补第二返回值语义，零行为变化——与 T1 P2 最小修复方向逐字一致 ✅
+- **P3**：零 diff（4 提交文件清单中无 docs）✅；改述文本交主 agent 看板留痕（不在本仓 diff 面，符合「零 diff」处置）
+- **P4（66f6d6fc）**：`test_chain_b_…on_three_entries` 改名 `…on_four_entries`，补 `GET /api/admin/users` 显式 `(403, 2006)` 断言——与 T1 P4 最小修复方向一致；注释钉住顺序语义「若角色检查先行则此处为 403/1005，断言 2006 即排除该颠倒」，docstring 同步修正误导表述 ✅
+- **P5（49ed2201）**：`TestLogWriteFailureRollsBackFourDomains` 参数化 approve/revoke/ban/takedown 四域，注入 `record_admin_log` 抛异常 → 各域零半状态断言（申请 pending/认证态 pending；approved+school_id+商品 on_sale；`(active, 0)`；`(on_sale, False, normal)`——均为具体值断言非恒真）+ `AdminLog` 零落库——与 T1 P5 最小修复方向一致 ✅
+
+### 2. 判别力抽验（变异独立复现，/tmp 副本零留痕）— ✅
+
+- **P1 spy 机制独立核验** ✅：SQLAlchemy 2.1.5 下 `with_for_update()` 语句携带 `_for_update_arg`（`ForUpdateArg` 实例），普通 select 为 `None`——spy 过滤条件精确（只记 FOR UPDATE 语句，不误记普通读）；`column_descriptions[0]["entity"]` 实体识别正确；`Session.execute` 同步调用序即语句发出序，SQLite 桩下作为 MySQL 全序锁获取顺序的代理合理（真实交错仍归 int5，与实现注释一致）
+- **P1 red 变异独立复现** ✅：/tmp 副本移除 delete 两行前置锁（还原 T1 修复前形态）→ `test_seller_delete_lock_order_…` **恰红**：`assert ['Order'] == ['User', 'Product', 'Order']` 失败——与开发声明的 red 形态逐字一致；副本已清理，工作树 `git status` 零留痕复核通过
+- **P5 变异独立复现** ✅：/tmp 副本把 ban 分支 `db.session.commit()` 提前到 `record_admin_log` 之前（业务变更先提交、日志写在 commit 后）→ `test_log_failure_rolls_back_whole_transaction[ban]` **恰红**（`'banned' != 'active'`——业务泄漏被「整体回滚」断言击穿），其余三域仍 PASS——P5 对「同一 commit」纪律的判别力实证，与开发侧变异声明一致
+- P4 变异（admin_required 角色先行 → 恰红 1005）开发侧已实证；本审查基于 P4 断言口径（2006 vs 1005 可区分两种顺序）独立确认其判别逻辑成立，未重复执行
+
+### 3. 独立复跑 — ✅
+
+| 项 | 结果 |
+| --- | --- |
+| ruff（campus_backend） | All checks passed，exit 0 |
+| pytest 全量 | **893 passed / 0 failed / 0 skipped**（229.58s；887 + P1 两例 + P5 四例 = 893，与交付自检一致） |
+| 隔离收尾 | Redis db4–7 全 0 键；MySQL `b5be-` 前缀 18 表不变；无残留进程；/tmp 变异副本与 basetemp 已清理；工作树干净 |
+
+### 4. R2 结论
+
+**P1–P5 全部修复到位且经独立判别力验证，维持 T1「0 阻断」结论——5 条建议全部出账，无新增问题。** 修复面最小（恰 5 文件）、红线未触碰（common/routes/migrations/docs 零改动）、全量回归 893/0/0、隔离干净。
+
+**最终判定建议：后端可记待汇合（G1）。** 第 10 步 WS 与第 12 步订单快照分账、int5 真实环境移交项（真实 MySQL 锁序交错/真实 Redis TTL/真实并发 barrier 场景⑥/E1 四处衔接打勾）保持 T1 登记不变，随对应阶段对账。
+
+> 本节为 R2 聚焦复审追加记录，仅追加不删改 T1 原文；变异均在 /tmp 副本执行，被审分支除本报告追加外零改动（提交前 `git status` 复核仅含本文件变更）。
