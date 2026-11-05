@@ -248,39 +248,49 @@ def create(user: User, payload: dict) -> Product:
 # ---- 详情 ----
 
 
-def _get_visible_product(viewer: User, product_id: int) -> Product:
-    """可见性矩阵（越权/他校/不存在一律 404/9002，防探测）：
+def _assert_visible(product: Product, viewer: User, session=None) -> None:
+    """可见性矩阵（越权/他校/不存在一律 404/9002，防探测；v2.3 A.7）：
 
-    - on_sale 本校全员（管理员跨校）；trading 卖家 / 该商品 active 订单
-      买方 / 管理员（b3 遗留 #7 后端半：买方判定**直查 Order 模型**，
-      不 import order_service 防同层成环）；off_sale 仅卖家与管理员；
-      sold / deleted 无人可见（订单语境的 sold 可见走 order_service
-      序列化，不经本矩阵——决策点 15）。
+    **所有状态（含 trading/off_sale）先验学生本校，再判状态/角色**（管理员
+    跨校例外不变——R8-be6：迁校后旧校商品详情不开放）。on_sale 本校全员；
+    trading 卖家 / 该商品 active 订单买方 / 管理员（买方判定直查 Order
+    模型，不 import order_service 防同层成环）；off_sale 仅卖家与管理员；
+    sold / deleted 无人可见（订单语境走 order_service 快照投影）。
+
+    ``session`` 供 fresh 权威路径传入锁定会话（同一版本当前读复核）。
     """
-    product = db.session.get(Product, product_id)
-    if product is None or product.status in ("sold", "deleted"):
+    if product.status in ("sold", "deleted"):
         raise product_not_found()
     is_admin = viewer.role == "admin"
-    if product.status == "on_sale":
-        if not is_admin and product.school_id != viewer.school_id:
-            raise product_not_found()
-    elif product.status == "trading":
-        if (
-            not is_admin
-            and product.seller_id != viewer.id
-            and db.session.query(Order.id)
-            .filter(
-                Order.product_id == product.id,
-                Order.buyer_id == viewer.id,
-                # trading 态商品的唯一 active 订单（取消/完成即脱离 trading）
-                Order.status.in_(("pending_payment", "paid")),
-            )
-            .first()
-            is None
-        ):
-            raise product_not_found()
-    elif product.seller_id != viewer.id and not is_admin:
+    # v2.3 A.7：本校校验先于状态/角色（非管理员）
+    if not is_admin and product.school_id != viewer.school_id:
         raise product_not_found()
+    if product.status == "on_sale":
+        return
+    if product.status == "trading":
+        if is_admin or product.seller_id == viewer.id:
+            return
+        query = (session or db.session).query(Order.id).filter(
+            Order.product_id == product.id,
+            Order.buyer_id == viewer.id,
+            # trading 态商品的唯一 active 订单（取消/完成即脱离 trading）
+            Order.status.in_(("pending_payment", "paid")),
+        )
+        if query.first() is None:
+            raise product_not_found()
+        return
+    if product.seller_id == viewer.id or is_admin:
+        return
+    raise product_not_found()
+
+
+def _get_visible_product(viewer: User, product_id: int) -> Product:
+    """装载 + 可见性判定（无锁读取面；fresh=true 的锁内复核由
+    ``_fresh_authoritative_detail`` 在锁定会话内用 ``_assert_visible`` 重做）。"""
+    product = db.session.get(Product, product_id)
+    if product is None:
+        raise product_not_found()
+    _assert_visible(product, viewer)
     return product
 
 
@@ -352,14 +362,109 @@ def invalidate_detail_cache(product: Product) -> None:
         current_app.logger.warning("detail 缓存失效失败（降级容忍）: %s", exc)
 
 
-def get_detail(viewer: User, product_id: int) -> dict:
-    """详情：可见性 → 浏览 +1（commit）→ emit VIEWED → 缓存体组装响应。"""
-    product = _get_visible_product(viewer, product_id)
+def get_detail(
+    viewer: User, product_id: int, *, fresh_values: list[str] | None = None
+) -> dict:
+    """详情（v2.3 B fresh 面）：可见性 → fresh 解析（**授权后**才校验参数）
+    → false/缺省走原 Redis 缓存链路；true 走独立会话 RC 当前读权威重取。
+
+    fresh 解析（契约）：缺省或单个小写 ``false`` → 缓存路径；单个小写
+    ``true`` → 权威路径；空/大小写/1/0/其他值/任何重复（含同值）→ 在本人
+    及目标可见性检查通过后 ``422/9001``（fields.fresh 固定文案；不做存在
+    性侧信道）。含任意 fresh 的成功与错误统一由路由 after_request 打
+    ``private, no-store``。
+    """
+    product = _get_visible_product(viewer, product_id)  # 授权/可见性优先
+    fresh = _parse_fresh(fresh_values or [])
+    if fresh is None:
+        raise _FRESH_FIELD_ERROR
+    if fresh:
+        return _fresh_authoritative_detail(viewer, product_id)
     _increment_view_count(product)
     events.emit(events.PRODUCT_VIEWED, viewer.id, product)
     body = _cached_detail_body(product)
     body["view_count"] = product.view_count
     body["is_favorited"] = _is_favorited(viewer, product.id)
+    return body
+
+
+# fresh query 非法（空/大小写/1/0/其他值/任何重复含同值）→ 422 固定文案
+# （契约 GET /products/{id} 422 example 逐字，勿改一字）
+_FRESH_FIELD_ERROR = ApiError(
+    ErrorCode.VALIDATION_ERROR,
+    data={"fields": {"fresh": "fresh 须为 true 或 false 且只能出现一次"}},
+)
+
+
+def _parse_fresh(fresh_values: list[str]) -> bool | None:
+    """fresh query 解析：False=缓存路径 / True=权威路径 / None=非法。"""
+    if not fresh_values:
+        return False
+    if len(fresh_values) > 1:
+        return None  # 任何重复（包括同值）非法
+    if fresh_values[0] == "true":
+        return True
+    if fresh_values[0] == "false":
+        return False
+    return None  # 空串/TRUE/True/1/0/其他字面量
+
+
+def _fresh_authoritative_detail(viewer: User, product_id: int) -> dict:
+    """fresh=true 权威重取（设计 §3）：独立新会话 READ COMMITTED 当前读。
+
+    - 商品行 ``FOR UPDATE``（``populate_existing`` 当前读）同一行版本复核
+      school/status/可见性与 price——不使用旧 RR 快照或 identity map；
+    - 同一行锁内原子 ``view_count + 1`` 并回读新计数；
+    - commit 前**物化**完整 ``ProductDetail``（图集/卖家/校区/分类等关联
+      预载 + is_favorited），``expire_on_commit=False`` + close 后对象
+      detach（订阅者兼容实测见 tests/test_fresh）；
+    - **先 commit 释放 DB 锁**，再按原签名 ``PRODUCT_VIEWED(viewer.id,
+      product)`` 触发（订阅者异常由总线隔离、Mongo/向量/embedding 全在
+      锁外），最后用已物化快照组装响应（不再访问 ORM/Redis 还原）；
+    - 权限/参数失败不加浏览、不发事件。
+
+    SQLite（测试库）无服务器端隔离级别（跳过 SET TRANSACTION，语义由
+    ``populate_existing`` 当前读承担）；真实 MySQL RC/行锁/锁外消费者屏
+    障移交 int5。
+    """
+    from sqlalchemy.orm import Session
+
+    engine = db.engine
+    session = Session(bind=engine, expire_on_commit=False)
+    try:
+        if engine.dialect.name != "sqlite":
+            session.connection(
+                execution_options={"isolation_level": "READ COMMITTED"}
+            )
+        locked = session.execute(
+            db.select(Product)
+            .options(*SUMMARY_LOADS)
+            .where(Product.id == product_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if locked is None:
+            raise product_not_found()
+        # 同一行版本当前读复核可见性（期间编辑/下架/删除/迁校即拒绝）
+        _assert_visible(locked, viewer, session=session)
+        # 原子浏览计数 +1（同一行锁内），并回读更新后的计数
+        session.execute(
+            sa_update(Product)
+            .where(Product.id == locked.id)
+            .values(view_count=Product.view_count + 1, updated_at=Product.updated_at)
+        )
+        new_count = session.execute(
+            db.select(Product.view_count).where(Product.id == locked.id)
+        ).scalar_one()
+        # commit 前物化响应快照（含事件订阅者所需 id/school_id/title/
+        # description/condition/category.name——SUMMARY_LOADS 已预载）
+        body = locked.to_detail_dict()
+        body["view_count"] = int(new_count)
+        body["is_favorited"] = _is_favorited(viewer, locked.id)
+        session.commit()
+    finally:
+        session.close()
+    events.emit(events.PRODUCT_VIEWED, viewer.id, locked)  # commit 后按原签名
     return body
 
 
