@@ -730,12 +730,16 @@ class TestNewConversationRoomAttach:
         _drain(alice_client)
         _drain(bob_client)
         # 注入停用补挂钩子：创建成功但双方不在房间（模拟快照盲区残留态）
+        original_attacher = cs._room_attacher
         monkeypatch.setattr(cs, "_room_attacher", None)
         conv_id = _rest_create_conversation(client, make_auth_header, alice["id"], bob["id"])
         _emit_send(alice_client, conv_id, content="无人收的一条")
         assert _of(_drain(alice_client), "message:new") == []  # 房间内无人（含发送者）
         assert _of(_drain(bob_client), "message:new") == []
-        monkeypatch.undo()  # 恢复真实补挂钩子
+        # b5be 隔离卫生修正：改回**只恢复补挂钩子**——原先的 monkeypatch.undo()
+        # 会连 autouse fake_redis 桩一并拆掉，其后 WS send 的消息缓存落真实
+        # Redis db4（隔离槽位残留键根因）；只精确还原本用例注入的目标。
+        monkeypatch.setattr(cs, "_room_attacher", original_attacher)
         _rest_create_conversation(client, make_auth_header, alice["id"], bob["id"])  # 复用
         _emit_send(alice_client, conv_id, client_msg_id="cmid-2", content="恢复后一条")
         assert [n["content"] for n in _of(_drain(bob_client), "message:new")] == ["恢复后一条"]
