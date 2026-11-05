@@ -141,10 +141,16 @@ def validate_and_save(file_storage: "FileStorage | None", purpose: str) -> Image
     rel_path = f"{purpose}/{month_dir}/{digest}.{ext}"
     _save_exclusive(rel_path, data)
 
+    # v2.3 A.5/A.6 三态：**新上传一律 unused**（owner 未绑定独立预览的
+    # 半边）；模型列默认 unknown 仅服务存量旧图（迁移 server_default 同），
+    # 不得作为新上传值——在此定义点显式写，三个调用方（商品图/聊天图上
+    # 传、avatar、student_card）统一生效；绑定资格不检查本字段（绑定事
+    # 务 unused/unknown → consumed），avatar/student_card 读取路径亦不读。
     return Image(
         path=rel_path,
         mime=expected_mime,
         size_bytes=len(data),
         sha256=digest,
         purpose=purpose,
+        preview_state="unused",
     )

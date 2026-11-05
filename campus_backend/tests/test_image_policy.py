@@ -372,6 +372,83 @@ class TestPreviewStateBinding:
         assert db.session.get(Image, image_id).preview_state == "consumed"
 
 
+class TestRealUploadPreviewState:
+    """v2.3 A.5/A.6 三态「新上传写 unused」真实链路（上传→owner GET）。
+
+    此前 preview_state 用例全部手工构造行（``_image`` 直插），真实上传
+    落库值零覆盖——本类经 ``POST /api/uploads`` 真实链路断言：新上传即
+    ``unused``（owner 未绑定可预览 200）、非 owner 未绑定仍 404、发布/
+    发送合法绑定事务置 ``consumed``。avatar/student_card 走 owner/管理员
+    专用路径，不读 preview_state，其授权语义不因本链路改变。
+    """
+
+    def test_product_upload_owner_preview_then_binding_consumed(
+        self, client, db_create_all, pair, make_auth_header,
+        category_fixtures, owned_product_images, png_upload,
+    ):
+        seller, other = pair
+        res = client.post(
+            "/api/uploads",
+            headers=make_auth_header(seller["id"]),
+            data={"purpose": "product", **png_upload()},
+        )
+        assert res.status_code == 200
+        image_id = res.get_json()["data"]["id"]
+        db.session.expire_all()
+        assert db.session.get(Image, image_id).preview_state == "unused"
+        # owner 本人未绑定预览 200（真实上传落 unused；unknown 会 404）
+        res = client.get(
+            f"/api/images/{image_id}", headers=make_auth_header(seller["id"])
+        )
+        assert res.status_code == 200
+        # 非 owner 未绑定仍 404（unused 仅 owner 独立预览）
+        res = client.get(
+            f"/api/images/{image_id}", headers=make_auth_header(other["id"])
+        )
+        assert (res.status_code, res.get_json()["code"]) == (404, 9002)
+        # 发布绑定事务置 consumed；owner 经商品关联仍 200
+        res = client.post(
+            "/api/products",
+            headers=make_auth_header(seller["id"]),
+            json={
+                "title": "真实上传绑定", "description": "d", "price": 9.9,
+                "category_id": category_fixtures.items[0].id,
+                "condition": "good", "image_ids": [image_id],
+            },
+        )
+        assert res.status_code == 200
+        db.session.expire_all()
+        assert db.session.get(Image, image_id).preview_state == "consumed"
+        res = client.get(
+            f"/api/images/{image_id}", headers=make_auth_header(seller["id"])
+        )
+        assert res.status_code == 200  # consumed 后经关联商品可读
+
+    def test_chat_upload_owner_preview_other_404(
+        self, client, db_create_all, pair, make_auth_header, png_upload,
+    ):
+        """聊天图真实上传：owner 未发送预览 200、非 owner 404（A.5 四态
+        面的真实链路补盖，此前仅手工构造行）。"""
+        seller, other = pair
+        res = client.post(
+            "/api/uploads",
+            headers=make_auth_header(seller["id"]),
+            data={"purpose": "image_message", **png_upload()},
+        )
+        assert res.status_code == 200
+        image_id = res.get_json()["data"]["id"]
+        db.session.expire_all()
+        assert db.session.get(Image, image_id).preview_state == "unused"
+        res = client.get(
+            f"/api/images/{image_id}", headers=make_auth_header(seller["id"])
+        )
+        assert res.status_code == 200
+        res = client.get(
+            f"/api/images/{image_id}", headers=make_auth_header(other["id"])
+        )
+        assert (res.status_code, res.get_json()["code"]) == (404, 9002)
+
+
 class TestUnknownPurpose:
     def test_unknown_purpose_rejected(self, client, db_create_all, pair,
                                       make_auth_header):
