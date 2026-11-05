@@ -262,13 +262,14 @@ def admin_create_school(operator: User, payload: dict) -> dict:
 
 def _apply_campus_set(
     school: School, campuses: list[dict], fields: dict, *, delete_missing: bool = True
-) -> int:
+) -> tuple[int, set[int]]:
     """校区集合替换：带 id 更新/保留、不带新建、缺失既有 id 删除。
 
     删除前核引用（users/auth_applications/products 任一引用 → 9003）；
     ``true→false`` 关多校区场景传 ``delete_missing=False``——被删校区的
     三表迁移先行、迁移完成后由关闭分支统一删除（避免迁移前误判被引用）。
-    返回被删除校区数。id 归属校验（须属该校）在此处完成。
+    返回 (被删除校区数, 改名校区 id 集合)——后者供改名联动展示名重算
+    （recalc_targets）。id 归属校验（须属该校）在此处完成。
     """
     existing = {campus.id: campus for campus in school.campuses}
     submitted_ids = {item["id"] for item in campuses if "id" in item}
