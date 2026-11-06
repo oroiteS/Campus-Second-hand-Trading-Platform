@@ -5,6 +5,7 @@
 昵称变更 → ``display_name`` 重算（FR-USR-10 / AC-04）。
 """
 
+import logging
 import re
 import time
 from typing import TYPE_CHECKING
@@ -16,6 +17,8 @@ from src.common.errors import ApiError, ErrorCode
 from src.model import Order, Product, User, db, iso8, money
 from src.services import admin_log_service, review_service
 from src.services.auth_service import EMAIL_RE, PASSWORD_RE
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from werkzeug.datastructures import FileStorage
@@ -274,21 +277,30 @@ def admin_list_users(
 
 
 def admin_set_status(admin: User, user_id: int, payload: dict) -> dict:
-    """封禁 / 解封（校验链 R1 顺序；ban 双保险 + 持久版本层）。
+    """封禁 / 解封（校验链 R1 顺序；ban 双保险 + 持久版本层 + WS 扫描）。
 
     校验链：9001(action) → 404/9002(不存在) → 409/9003(目标是自己) →
     404/9002(目标 role!=student——admin 不可封，防枚举) → 409/9003(重复
-    封禁/解封)。ban 单事务：status=banned + token_version += 1 + 日志
-    （reason 不含数量）；commit 后 revoke_all（加速层，失败仅告警——
-    拒绝即时性由版本层 + 汇合点保证）。unban 仅翻 status、version 不回退。
-    （WS 主动断开属第 10 步 chat-ws，本轮未实施。）
+    封禁/解封)。ban 单事务（R7 规则 3 + 第 10 步接线）：目标行
+    ``FOR UPDATE``（与握手当前读全序互斥）→ **关门 bump** → status=banned
+    + token_version += 1 + 日志（reason 不含数量）→ commit/rollback →
+    **开门 bump**（世代绝不回退）；commit 后 revoke_all（加速层，失败仅
+    告警——拒绝即时性由版本层 + 汇合点保证）与 ``disconnect_user_sockets``
+    （§链.3 commit → 扫描；清理失败 → quarantine，S9 模式）。unban 仅翻
+    status、version 不回退。
     """
     if not isinstance(payload, dict):
         raise _fields_error({"body": "请求体必须为 JSON 对象"})
     action = payload.get("action")
     if action not in ("ban", "unban"):
         raise _fields_error({"action": "action 取值非法"})
-    target = db.session.get(User, user_id)
+    from src.common import socketio as ws_common
+
+    # 目标行 FOR UPDATE 当前读（SQLite 下 no-op，语义由锁后判定承担；
+    # 与握手 FOR UPDATE 读全序互斥——封禁期间的握手必读到 banned）
+    target = db.session.execute(
+        db.select(User).where(User.id == user_id).with_for_update()
+    ).scalar_one_or_none()
     if target is None:
         raise ApiError(ErrorCode.NOT_FOUND)
     if target.id == admin.id:
@@ -300,15 +312,26 @@ def admin_set_status(admin: User, user_id: int, payload: dict) -> dict:
         raise ApiError(ErrorCode.CONFLICT)  # 重复封禁/解封
 
     if action == "ban":
-        target.status = "banned"
-        target.token_version += 1  # 与 status 同一 commit（MySQL 权威）
-        admin_log_service.record_admin_log(
-            admin, "user", target.id, f"用户 {target.nickname}", "ban",
-            reason=_BAN_LOG_REASON,
-        )
-        db.session.commit()
-        # commit 后加速层（失败仅告警；commit → 扫描为顺序约定）
+        ws_common.close_gate([target.id])  # 先锁用户行 → 关门 bump（持锁）
+        try:
+            target.status = "banned"
+            target.token_version += 1  # 与 status 同一 commit（MySQL 权威）
+            admin_log_service.record_admin_log(
+                admin, "user", target.id, f"用户 {target.nickname}", "ban",
+                reason=_BAN_LOG_REASON,
+            )
+            db.session.commit()
+        except Exception:
+            db.session.rollback()  # 回滚后开门（结果与提交对称，R7）
+            raise
+        finally:
+            ws_common.open_gate([target.id])  # commit/rollback 后开门 bump
+        # commit 后加速层 + WS 扫描（失败仅告警；commit → 扫描为顺序约定）
         token_store.revoke_all(target.id, time.time())
+        disconnected = ws_common.disconnect_user_sockets(target.id)
+        logger.info(
+            "ban post-commit sweep user=%s disconnected_sids=%d",
+            target.id, disconnected)
     else:
         target.status = "active"  # token_version 不回退（解封不复活旧令牌）
         admin_log_service.record_admin_log(
@@ -336,13 +359,17 @@ def _admin_counts(user_id: int) -> tuple[int, int]:
 def admin_revoke_certification(admin: User, user_id: int) -> dict:
     """撤销校园认证（仅 student；其他角色含 admin 一律 404/9002）。
 
-    锁序（R5/B3）：卖家行 FOR UPDATE（当前读复核仍 approved——并发审核
-    败者 9003）→ 该用户名下商品行批量 FOR UPDATE（持卖家行期间发布与
-    订单回架无法并发，集合锁内稳定）→ on_sale 置 off_sale → 认证态
-    unverified + school/campus 清空 + 展示名仅昵称 + 日志，单事务 commit。
+    锁序（R5/B3 + R7 规则 3 + 第 10 步接线）：卖家行 FOR UPDATE（当前读
+    复核仍 approved——并发审核败者 9003）→ **关门 bump** → 该用户名下
+    商品行批量 FOR UPDATE（持卖家行期间发布与订单回架无法并发，集合锁内
+    稳定）→ on_sale 置 off_sale → 认证态 unverified + school/campus 清空 +
+    展示名仅昵称 + 日志 → commit/rollback → **开门 bump**（世代绝不回退）。
     不动 forced_off/moderation_status；``last_approved_school_id``/``known``
-    保留（撤销保留旧校）；commit 后 WS 断开属第 10 步（本轮未实施）。
+    保留（撤销保留旧校）；commit 后 ``disconnect_user_sockets``（§链.3
+    commit → 扫描；清理失败 → quarantine，S9 模式）。
     """
+    from src.common import socketio as ws_common
+
     target = db.session.get(User, user_id)
     if target is None or target.role != "student":  # 含管理员自请求 → 404
         raise ApiError(ErrorCode.NOT_FOUND)
@@ -352,25 +379,37 @@ def admin_revoke_certification(admin: User, user_id: int) -> dict:
     ).scalar_one()
     if target is None or target.auth_status != "approved":
         raise ApiError(ErrorCode.CONFLICT)
-    # ② 商品行批量 FOR UPDATE 扫描（集合锁内稳定）
-    products = db.session.scalars(
-        db.select(Product)
-        .where(
-            Product.seller_id == target.id,
-            Product.status.in_(("on_sale", "off_sale")),
+    ws_common.close_gate([target.id])  # 先锁用户行 → 关门 bump（持锁）
+    try:
+        # ② 商品行批量 FOR UPDATE 扫描（集合锁内稳定）
+        products = db.session.scalars(
+            db.select(Product)
+            .where(
+                Product.seller_id == target.id,
+                Product.status.in_(("on_sale", "off_sale")),
+            )
+            .with_for_update()
+        ).all()
+        for product in products:
+            if product.status == "on_sale":
+                product.status = "off_sale"  # trading 保持（由活跃订单保护）
+        # ③ 认证态回退（保留 last_approved_school_id / school_history_state）
+        target.auth_status = "unverified"
+        target.school_id = None
+        target.campus_id = None
+        target.display_name_recalc(None, None)
+        admin_log_service.record_admin_log(
+            admin, "user", target.id, f"用户 {target.nickname}", "revoke_cert"
         )
-        .with_for_update()
-    ).all()
-    for product in products:
-        if product.status == "on_sale":
-            product.status = "off_sale"  # trading 保持（由活跃订单保护）
-    # ③ 认证态回退（保留 last_approved_school_id / school_history_state）
-    target.auth_status = "unverified"
-    target.school_id = None
-    target.campus_id = None
-    target.display_name_recalc(None, None)
-    admin_log_service.record_admin_log(
-        admin, "user", target.id, f"用户 {target.nickname}", "revoke_cert"
-    )
-    db.session.commit()
+        db.session.commit()
+    except Exception:
+        db.session.rollback()  # 回滚后开门（结果与提交对称，R7）
+        raise
+    finally:
+        ws_common.open_gate([target.id])  # commit/rollback 后开门 bump
+    # commit 后 WS 扫描（静默客户端一并断开；清理失败 → quarantine 并告警）
+    disconnected = ws_common.disconnect_user_sockets(target.id)
+    logger.info(
+        "revoke post-commit sweep user=%s disconnected_sids=%d",
+        target.id, disconnected)
     return _admin_user_item(target, *_admin_counts(target.id))

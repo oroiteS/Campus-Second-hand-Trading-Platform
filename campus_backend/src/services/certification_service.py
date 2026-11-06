@@ -291,6 +291,27 @@ def review_application(admin: User, application_id: int, payload: dict) -> dict:
     prev_history_state = user.school_history_state
     prev_school_id = user.last_approved_school_id
 
+    # 第 10 步接线（R7 规则 3）：锁后复核通过 → 关门 bump（WS 出站门控；
+    # 在线审核致会话状态迁移窗口内零新授权下行）→ 业务事务 → commit/
+    # rollback → 开门 bump（世代绝不回退）。失败者/校验链失败不经此处。
+    from src.common import socketio as ws_common
+
+    ws_common.close_gate([user_id])
+    try:
+        return _review_application_locked(
+            admin, application, user, school, campus, action, reason, now,
+            prev_history_state, prev_school_id,
+        )
+    finally:
+        ws_common.open_gate([user_id])
+
+
+def _review_application_locked(
+    admin: User, application: AuthApplication, user: User, school, campus,
+    action: str, reason: str | None, now, prev_history_state: str,
+    prev_school_id: int | None,
+) -> dict:
+    """锁+关门窗口内的审核事务本体（approve/reject 各自单事务同 commit）。"""
     if action == "approve":
         application.status = "approved"
         application.reviewer_id = admin.id
