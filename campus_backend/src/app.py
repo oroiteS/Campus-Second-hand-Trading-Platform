@@ -154,9 +154,11 @@ def _register_error_handlers(app: Flask) -> None:
         endpoint 判别五入口固定文案 / 其他接口系统忙，均 ``409/9003``。
 
         - 仅 ``e.orig`` 为 MySQL **1213（死锁）/1205（锁等待超时）** 映射
-          409；**其他错误号（1062/2013 等）不误映射**——在本 handler 内
-          直接构造 ``500/9005`` envelope（Flask errorhandler 内重新 raise
-          不会再被其他 handler 采集，须在此收口）；提交中 2013 的 rollback
+          409；**其他错误号（1062/2013 等）不误映射**——非映射错误号在
+          本 handler 内直接构造 ``500/9005`` envelope 返回，不走 re-raise
+          路径（errorhandler 内 re-raise 仍会被 ``wsgi_app`` 兜底采集并落
+          入已注册 ``Exception`` handler，不能借 re-raise 跨 handler 采
+          集）；提交中 2013 的 rollback
           不作未提交证明，结果未知语义由下单面 docstring 与前端保守未知
           承担；
         - **不自动重试**；真实交错移交 int5，SQLite 注入用例核 HTTP、
