@@ -24,6 +24,7 @@ dependencies = [
     "pyyaml>=6.0.3",
     "redis>=8.1.0",
     "simple-websocket>=1.1.0",
+    "websocket-client>=1.9.2",
 ]
 
 [[tool.uv.index]]
