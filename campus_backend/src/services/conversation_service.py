@@ -344,6 +344,106 @@ def check_membership_gated(
     return conversation, state
 
 
+# ---- WS 出站门控权威读（第 10 步；对账方案 ③/D2/D3）----
+
+
+def _ws_rc_session():
+    """WS 权威读专用**独立短连接**会话（对账方案 D2）。
+
+    每语句新快照的 READ COMMITTED 当前读（非 SQLite 方言显式设置隔离级别），
+    **禁用 ``FOR UPDATE``**——当前读不锁行、不等行锁，锁外阶段耗时可控且
+    不违反 R7「锁外不等 DB 行锁」；RR 旧快照歧义由关门 ``closed_users`` +
+    epoch 双防线兜底（对账方案 ③.2）。模式与 ``product_service``
+    ``_fresh_authoritative_detail`` 的独立会话先例一致；SQLite（测试库）
+    无服务器端隔离级别（跳过 SET TRANSACTION），语义由「调用方已 commit +
+    独立会话当前读」承担，真实 MySQL RC 移交 int5。
+    """
+    from sqlalchemy.orm import Session
+
+    engine = db.engine
+    session = Session(bind=engine, expire_on_commit=False)
+    if engine.dialect.name != "sqlite":
+        session.connection(
+            execution_options={"isolation_level": "READ COMMITTED"}
+        )
+    return session
+
+
+def ws_conversation_members_hint(conversation_id: int) -> tuple[int, int] | None:
+    """候选提示（P2.4 ①）：RR 会话行标量读，仅取双方 user_id。
+
+    只作候选枚举输入，不是授权——权威判定一律在 ``ws_conversation_authority``
+    （独立 RC 当前读）+ 门控 phase③ 重验。会话不存在返回 ``None``（零候选）。
+    """
+    row = (
+        db.session.query(Conversation.user_a_id, Conversation.user_b_id)
+        .filter(Conversation.id == conversation_id)
+        .first()
+    )
+    return (row[0], row[1]) if row else None
+
+
+def ws_conversation_authority(
+    conversation_id: int, member_ids: tuple[int, ...]
+) -> str:
+    """WS 出站门控 phase② 权威读（P2.4：核双方身份、会话成员及 ID、学校、
+    状态、墓碑及 audit_state；D2 独立 RC 当前读、禁 FOR UPDATE）。
+
+    返回 ``"active"`` 仅当：会话存在且未墓碑、成员与提示完全一致、双方
+    用户存在且 ``status=active``、``auth_status=approved``、学校一致，且
+    四态派生为 ``verified``（pending 只读会话的业务推送不可新授权提交）。
+    其余返回具体受限态（≠ ``"active"`` → 门控 ``REJECTED_STATE``）；查询
+    异常**上抛**（门控转 ``REJECTED_AUTH_FAILED``）——D3：失败/不确定一律
+    拒绝、单次尝试、无补发。
+    """
+    with _ws_rc_session() as session:
+        conversation = session.get(Conversation, conversation_id)
+        if conversation is None:
+            return "invalidated"
+        conv_members = (conversation.user_a_id, conversation.user_b_id)
+        if set(conv_members) != set(member_ids):
+            return "invalidated"  # 成员与候选提示不一致：fail-closed 拒绝
+        user_a = session.get(User, conversation.user_a_id)
+        user_b = session.get(User, conversation.user_b_id)
+        if user_a is None or user_b is None:
+            return "invalidated"
+        for user in (user_a, user_b):
+            if user.status != "active":
+                return "banned"
+            if user.auth_status != "approved":
+                return "suspended"
+        if (
+            user_a.school_id is not None
+            and user_b.school_id is not None
+            and user_a.school_id != user_b.school_id
+        ):
+            return "suspended"  # 学校一致性复核（迁校/审核窗口 fail-closed）
+        state = derive_conversation_state(conversation, user_a, user_b)
+        # 四态语义映射到门控权威裁定：仅 verified 可新授权推送；
+        # pending（只读）/suspended/invalidated 均为拒绝态（≠ "active"）
+        return "active" if state == "verified" else state
+
+
+def ws_self_authority(user_id: int) -> str:
+    """自回执（``message:ack``/``message:error``）phase② 权威读。
+
+    独立 RC 连接用户行当前读：仅 ``status=active`` 且 ``role=student`` 且
+    ``auth_status=approved`` 返回 ``"active"``（握手五步链同口径）；其余
+    （含用户消失）返回 ``"inactive"`` → 门控拒绝——已关闭或不具备接收条件
+    的 SID 不因回执复活（契约 message:error 行）。
+    """
+    with _ws_rc_session() as session:
+        user = session.get(User, user_id)
+        if (
+            user is None
+            or user.status != "active"
+            or user.role != "student"
+            or user.auth_status != "approved"
+        ):
+            return "inactive"
+        return "active"
+
+
 # ---- 创建 / 复用（幂等，FR-CHT-03）----
 
 
