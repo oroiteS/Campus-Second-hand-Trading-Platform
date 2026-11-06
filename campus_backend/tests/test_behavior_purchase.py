@@ -5,6 +5,8 @@
 桩），断言风格与 b2be2 既有测试一致。
 """
 
+from decimal import Decimal
+
 from src.model import OrderStatusLog, User, db
 from src.services import events, order_service, review_service
 from tests.test_products import _verified
@@ -17,7 +19,7 @@ def _user(user_id: int):
 def _order_and_pay(seller, buyer, product):
     """造数：下单 → pay-intent → pay-status（触发 ORDER_PAID）。"""
     buyer_obj = _user(buyer["id"])
-    order = order_service.create(buyer_obj, {"product_id": product.id})
+    order = order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
     order_service.pay_intent(buyer_obj, order.id, None)
     order_service.pay_status(buyer_obj, order.id)
     return order
@@ -58,7 +60,7 @@ class TestPurchaseProfileWiring:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = _user(buyer["id"])
-        order = order_service.create(buyer_obj, {"product_id": product.id})
+        order = order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
         order_service.pay_intent(buyer_obj, order.id, None)
         order_service.pay_status(buyer_obj, order.id)
         order_service.pay_status(buyer_obj, order.id)  # 幂等复访
@@ -80,7 +82,7 @@ class TestPurchaseProfileWiring:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = _user(buyer["id"])
-        order = order_service.create(buyer_obj, {"product_id": product.id})
+        order = order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
         order_service.pay_intent(buyer_obj, order.id, None)
         order_service.pay_status(buyer_obj, order.id)
         db.session.expire_all()
@@ -104,10 +106,10 @@ class TestPurchaseProfileWiring:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = _user(buyer["id"])
         p1 = product_factory(seller, category_fixtures.items[0].id)
-        order = order_service.create(buyer_obj, {"product_id": p1.id})
+        order = order_service.create(buyer_obj, {"product_id": p1.id}, Decimal(p1.price))
         order_service.cancel(buyer_obj, order.id)  # 下单 + 取消：零触发
         p2 = product_factory(seller, category_fixtures.items[1].id)
-        expired = order_service.create(buyer_obj, {"product_id": p2.id})
+        expired = order_service.create(buyer_obj, {"product_id": p2.id}, Decimal(p2.price))
         order_service.close_expired(now=expired.created_at + timedelta(minutes=31))
         assert fake_mongo["user_behaviors"].docs == []
         assert fake_mongo["user_profiles"].find_one({"user_id": buyer["id"]}) is None
@@ -121,7 +123,7 @@ class TestPurchaseProfileWiring:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = _user(buyer["id"])
-        order = order_service.create(buyer_obj, {"product_id": product.id})
+        order = order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
         order_service.pay_intent(buyer_obj, order.id, None)
         order_service.pay_status(buyer_obj, order.id)
         order_service.complete(buyer_obj, order.id)
@@ -139,7 +141,7 @@ class TestPurchaseProfileWiring:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = _user(buyer["id"])
-        order = order_service.create(buyer_obj, {"product_id": product.id})
+        order = order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
         order_service.pay_intent(buyer_obj, order.id, None)
         order_service.pay_status(buyer_obj, order.id)
         order_service.cancel(buyer_obj, order.id)

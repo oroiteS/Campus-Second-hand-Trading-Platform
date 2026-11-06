@@ -14,6 +14,8 @@ from src.services import user_service
 
 bp = Blueprint("users", __name__)
 
+_REVIEWS_PREFIX = "/api/users/"
+
 
 def _json_payload() -> dict:
     """解析 JSON 请求体；缺失或非对象统一 9001。"""
@@ -74,10 +76,19 @@ def user_profile(user_id: int):
 @bp.get("/<int:user_id>/reviews")
 @verified_required
 def user_reviews(user_id: int):
-    """GET /api/users/{id}/reviews —— 收到的评价（分页，created_at 倒序）。"""
+    """GET /api/users/{id}/reviews —— 收到的评价（v2.3 匿名投影分页）。"""
     pagination = parse_pagination()
     return responses.success(
         user_service.list_received_reviews(
             g.current_user, user_id, pagination.page, pagination.page_size
         )
     )
+
+
+@bp.after_request
+def _reviews_no_store(response):
+    """v2.3 A.7：主页评价响应 ``private, no-store``（旧 JSON 缓存已停读，
+    聚合统计缓存保留）。"""
+    if request.path.startswith(_REVIEWS_PREFIX) and request.path.endswith("/reviews"):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response

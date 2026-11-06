@@ -272,6 +272,178 @@ def check_membership(user: User, conversation_id: int) -> Conversation:
     return conversation
 
 
+# ---- 四态门控（R8/裁定 2 + R9/be-2 按角色分码；按序短路，禁止合并）----
+
+
+# pending 会话写拒绝的通用无隐私文案（REST 409/9003 与 WS message:error
+# 9003 同文；不得暴露对方学校、认证状态、审核进度）
+PENDING_WRITE_MESSAGE = "会话当前不可操作，请稍后刷新重试"
+
+
+def derive_conversation_state(
+    conversation: Conversation, user_a: User, user_b: User
+) -> str:
+    """四态派生（唯一实现口径，按序短路）：① invalidated → ② suspended →
+    ③ pending → ④ verified。
+
+    ① ``invalidated_at`` 非空（单向永久墓碑）；② 任一方
+    ``auth_status != approved``（撤销期暂停，无列、派生态）；③
+    ``history_audit_state == "pending"``（只读待核）；④ 其余正常。
+    """
+    if conversation.invalidated_at is not None:
+        return "invalidated"
+    if user_a.auth_status != "approved" or user_b.auth_status != "approved":
+        return "suspended"
+    if conversation.history_audit_state == "pending":
+        return "pending"
+    return "verified"
+
+
+def conversation_readable_for_viewer(conversation: Conversation, viewer: User) -> bool:
+    """图片读取面的会话可读判定（复用 ``derive_conversation_state`` 四态）。
+
+    viewer 须为会话双方之一；invalidated / suspended（任一方非 approved）
+    不可读；pending（只读待核）**可读**；verified 可读。不抛错——供
+    image_service 对多会话引用并集遍历使用（v2.3 A.5/A.6）。
+    """
+    if viewer.id not in (conversation.user_a_id, conversation.user_b_id):
+        return False
+    peer_id = (
+        conversation.user_b_id
+        if viewer.id == conversation.user_a_id
+        else conversation.user_a_id
+    )
+    peer = db.session.get(User, peer_id)
+    return derive_conversation_state(conversation, viewer, peer) in ("pending", "verified")
+
+
+def check_membership_gated(
+    user: User, conversation_id: int, *, write: bool = False
+) -> tuple[Conversation, str]:
+    """成员校验 + 四态门控（REST 三端点与 WS send 共用同一权威口径）。
+
+    - invalidated / suspended：**对端（仍 approved 一方）** 读写一律
+      ``404/9002``「会话不存在」；被撤销方本人由 ``@verified_required``
+      （路由）/ 握手第⑤步先拦 ``1004``，到不了本判定（不得在此为其造 404）；
+    - pending：读放行（列表/历史照常）；**写拒绝**（REST ``409/9003``，
+      WS ``message:error 9003``——文案通用无隐私）；
+    - verified：全能力。
+    """
+    conversation = check_membership(user, conversation_id)
+    peer_id = (
+        conversation.user_b_id
+        if user.id == conversation.user_a_id
+        else conversation.user_a_id
+    )
+    peer = db.session.get(User, peer_id)
+    state = derive_conversation_state(conversation, user, peer)
+    if state in ("invalidated", "suspended"):
+        raise conversation_not_found()
+    if write and state == "pending":
+        raise ApiError(ErrorCode.CONFLICT, message=PENDING_WRITE_MESSAGE)
+    return conversation, state
+
+
+# ---- WS 出站门控权威读（第 10 步；对账方案 ③/D2/D3）----
+
+
+def _ws_rc_session():
+    """WS 权威读专用**独立短连接**会话（对账方案 D2）。
+
+    每语句新快照的 READ COMMITTED 当前读（非 SQLite 方言显式设置隔离级别），
+    **禁用 ``FOR UPDATE``**——当前读不锁行、不等行锁，锁外阶段耗时可控且
+    不违反 R7「锁外不等 DB 行锁」；RR 旧快照歧义由关门 ``closed_users`` +
+    epoch 双防线兜底（对账方案 ③.2）。模式与 ``product_service``
+    ``_fresh_authoritative_detail`` 的独立会话先例一致；SQLite（测试库）
+    无服务器端隔离级别（跳过 SET TRANSACTION），语义由「调用方已 commit +
+    独立会话当前读」承担，真实 MySQL RC 移交 int5。
+    """
+    from sqlalchemy.orm import Session
+
+    engine = db.engine
+    session = Session(bind=engine, expire_on_commit=False)
+    if engine.dialect.name != "sqlite":
+        session.connection(
+            execution_options={"isolation_level": "READ COMMITTED"}
+        )
+    return session
+
+
+def ws_conversation_members_hint(conversation_id: int) -> tuple[int, int] | None:
+    """候选提示（P2.4 ①）：RR 会话行标量读，仅取双方 user_id。
+
+    只作候选枚举输入，不是授权——权威判定一律在 ``ws_conversation_authority``
+    （独立 RC 当前读）+ 门控 phase③ 重验。会话不存在返回 ``None``（零候选）。
+    """
+    row = (
+        db.session.query(Conversation.user_a_id, Conversation.user_b_id)
+        .filter(Conversation.id == conversation_id)
+        .first()
+    )
+    return (row[0], row[1]) if row else None
+
+
+def ws_conversation_authority(
+    conversation_id: int, member_ids: tuple[int, ...]
+) -> str:
+    """WS 出站门控 phase② 权威读（P2.4：核双方身份、会话成员及 ID、学校、
+    状态、墓碑及 audit_state；D2 独立 RC 当前读、禁 FOR UPDATE）。
+
+    返回 ``"active"`` 仅当：会话存在且未墓碑、成员与提示完全一致、双方
+    用户存在且 ``status=active``、``auth_status=approved``、学校一致，且
+    四态派生为 ``verified``（pending 只读会话的业务推送不可新授权提交）。
+    其余返回具体受限态（≠ ``"active"`` → 门控 ``REJECTED_STATE``）；查询
+    异常**上抛**（门控转 ``REJECTED_AUTH_FAILED``）——D3：失败/不确定一律
+    拒绝、单次尝试、无补发。
+    """
+    with _ws_rc_session() as session:
+        conversation = session.get(Conversation, conversation_id)
+        if conversation is None:
+            return "invalidated"
+        conv_members = (conversation.user_a_id, conversation.user_b_id)
+        if set(conv_members) != set(member_ids):
+            return "invalidated"  # 成员与候选提示不一致：fail-closed 拒绝
+        user_a = session.get(User, conversation.user_a_id)
+        user_b = session.get(User, conversation.user_b_id)
+        if user_a is None or user_b is None:
+            return "invalidated"
+        for user in (user_a, user_b):
+            if user.status != "active":
+                return "banned"
+            if user.auth_status != "approved":
+                return "suspended"
+        if (
+            user_a.school_id is not None
+            and user_b.school_id is not None
+            and user_a.school_id != user_b.school_id
+        ):
+            return "suspended"  # 学校一致性复核（迁校/审核窗口 fail-closed）
+        state = derive_conversation_state(conversation, user_a, user_b)
+        # 四态语义映射到门控权威裁定：仅 verified 可新授权推送；
+        # pending（只读）/suspended/invalidated 均为拒绝态（≠ "active"）
+        return "active" if state == "verified" else state
+
+
+def ws_self_authority(user_id: int) -> str:
+    """自回执（``message:ack``/``message:error``）phase② 权威读。
+
+    独立 RC 连接用户行当前读：仅 ``status=active`` 且 ``role=student`` 且
+    ``auth_status=approved`` 返回 ``"active"``（握手五步链同口径）；其余
+    （含用户消失）返回 ``"inactive"`` → 门控拒绝——已关闭或不具备接收条件
+    的 SID 不因回执复活（契约 message:error 行）。
+    """
+    with _ws_rc_session() as session:
+        user = session.get(User, user_id)
+        if (
+            user is None
+            or user.status != "active"
+            or user.role != "student"
+            or user.auth_status != "approved"
+        ):
+            return "inactive"
+        return "active"
+
+
 # ---- 创建 / 复用（幂等，FR-CHT-03）----
 
 
@@ -317,6 +489,10 @@ def get_or_create(user: User, payload: dict) -> dict:
         raise _fields_error({"peer_id": "不能与自己发起会话"})
     user_a_id, user_b_id = min(user.id, peer.id), max(user.id, peer.id)
     conversation = _find_pair(user_a_id, user_b_id)
+    if conversation is not None and conversation.invalidated_at is not None:
+        # §3.9-1 墓碑拒绝复用：不新建、不复用、不返回 200——与对端不存在/
+        # 异校/未认证等可比较分支同一完整 404 体（防探测同族）
+        raise peer_not_found()
     if conversation is None:
         conversation = Conversation(
             user_a_id=user_a_id,
@@ -330,6 +506,8 @@ def get_or_create(user: User, payload: dict) -> dict:
             # uk_user_pair 并发双开撞库：整体回滚后按同一规范化口径转复用
             db.session.rollback()
             conversation = _find_pair(user_a_id, user_b_id)
+            if conversation is not None and conversation.invalidated_at is not None:
+                raise peer_not_found() from None  # 撞唯一重查路径同口径
             if conversation is None:
                 raise
     _attach_room_to_online(conversation.id, (user.id, peer.id))
@@ -364,9 +542,20 @@ def list_conversations(user: User, page: int, page_size: int) -> dict:
     """
     if user.role == "admin":
         raise admin_rejected("查看会话列表")
+    # 「当前可用会话」（§3.9-1/8）：排除 invalidated 墓碑与撤销期暂停
+    # suspended——列表是过滤（不返 404）；pending 会话照常出现（读放行）
+    user_a_alias = db.aliased(User)
+    user_b_alias = db.aliased(User)
     query = (
         scoped_query(Conversation)
         .filter(*_own_conversation_filter(user.id, user.school_id))
+        .join(user_a_alias, Conversation.user_a_id == user_a_alias.id)
+        .join(user_b_alias, Conversation.user_b_id == user_b_alias.id)
+        .filter(
+            Conversation.invalidated_at.is_(None),
+            user_a_alias.auth_status == "approved",
+            user_b_alias.auth_status == "approved",
+        )
         .order_by(
             Conversation.last_message_at.is_(None),  # ASC：NULL（空会话）恒排最后
             Conversation.last_message_at.desc(),
@@ -470,7 +659,9 @@ def list_messages(user: User, conversation_id: int, page: int, page_size: int) -
     """
     if user.role == "admin":
         raise admin_rejected("查看聊天记录")
-    conversation = check_membership(user, conversation_id)
+    # 四态门控（读）：invalidated/suspended → 404/9002；pending 只读放行。
+    # can_write 是可过期 UI 提示（每次权威重算、fail-closed），不是授权。
+    conversation, state = check_membership_gated(user, conversation_id)
     base = (
         db.session.query(ChatMessage)
         .filter(ChatMessage.conversation_id == conversation.id)
@@ -489,7 +680,7 @@ def list_messages(user: User, conversation_id: int, page: int, page_size: int) -
                 }
             )
             items = [_recent_to_item(e, conversation.id, refs) for e in page_entries]
-            return _page(items, page, page_size, total)
+            return {**_page(items, page, page_size, total), "can_write": state == "verified"}
     rows = base.offset((page - 1) * page_size).limit(page_size).all()
     refs = _image_refs_for_image_ids(
         {int(m.content) for m in rows if m.content_type == "image" and m.content}
@@ -500,7 +691,8 @@ def list_messages(user: User, conversation_id: int, page: int, page_size: int) -
         )
         for m in rows
     ]
-    return _page(items, page, page_size, total)
+    # pending → can_write=false（通用能力信号，不返回原因或对端状态）
+    return {**_page(items, page, page_size, total), "can_write": state == "verified"}
 
 
 # ---- 已读上报（FR-CHT-05）----
@@ -520,7 +712,8 @@ def mark_read(user: User, conversation_id: int, payload: dict) -> tuple[dict, Co
     """
     if user.role == "admin":
         raise admin_rejected("上报已读")
-    conversation = check_membership(user, conversation_id)
+    # 四态门控（写）：pending → 409/9003 通用文案；invalidated/suspended → 404/9002
+    conversation, _state = check_membership_gated(user, conversation_id, write=True)
     if payload is None:
         payload = {}
     if not isinstance(payload, dict):
@@ -639,6 +832,21 @@ def send_message(user_id: int, conversation_id: int, payload: dict) -> dict:
     conversation = db.session.get(Conversation, conversation_id)
     if conversation is None or user_id not in (conversation.user_a_id, conversation.user_b_id):
         raise conversation_not_found()
+    # 四态门控（写）：pending → 9003（WS message:error 同文）；
+    # invalidated/suspended → 9002，入口即拒，不落库、不推对端
+    sender = db.session.get(User, user_id)
+    peer_id = (
+        conversation.user_b_id
+        if user_id == conversation.user_a_id
+        else conversation.user_a_id
+    )
+    state = derive_conversation_state(
+        conversation, sender, db.session.get(User, peer_id)
+    )
+    if state in ("invalidated", "suspended"):
+        raise conversation_not_found()
+    if state == "pending":
+        raise ApiError(ErrorCode.CONFLICT, message=PENDING_WRITE_MESSAGE)
     client_msg_id = payload.get("client_msg_id")
     content_type = payload.get("content_type")
     content = payload.get("content")
@@ -669,6 +877,9 @@ def send_message(user_id: int, conversation_id: int, payload: dict) -> dict:
         image = db.session.get(Image, image_id)
         if image is None or image.owner_id != user_id or image.purpose != "image_message":
             raise _fields_error({"image_id": "图片引用无效或不属于本人"})
+        # v2.3 A.6：合法绑定事务内置 consumed（unused/unknown → consumed；
+        # 失败随事务回滚、解绑不回退）；只控制独立预览，不是绑定资格
+        image.preview_state = "consumed"
         stored_content = str(image_id)
     receiver_id = (
         conversation.user_b_id if user_id == conversation.user_a_id else conversation.user_a_id

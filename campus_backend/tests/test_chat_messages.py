@@ -98,7 +98,7 @@ class TestListConversationsAPI:
         from src.common import security
 
         with client.application.app_context():
-            token, _ = security.issue_token(SimpleNamespace(id=unverified["id"]))
+            token, _ = security.issue_token(SimpleNamespace(id=unverified["id"], token_version=0))
         res = client.get("/api/conversations", headers={"Authorization": f"Bearer {token}"})
         assert res.status_code == 403 and res.get_json()["code"] == 1004
 

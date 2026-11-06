@@ -1,19 +1,23 @@
 """评价域服务（b3be）：订单评价 + 卖家信誉分重算 + 评价库缓存。
 
-事务与缓存口径（任务卡「内部行为契约」）：
+事务与缓存口径（任务卡「内部行为契约」+ v2.3）：
 
 - **单事务**：写评价 + ``AVG(rating)`` 两位小数回写 ``users.credit_score``
   （决策点 18：全量重算、增量触发）；Redis 评价库 stats HASH 重写与列表
   缓存失效在 commit 后（缓存非事务资源，失败降级容忍）。
-- **信誉分行锁**：回写前 ``SELECT ... FOR UPDATE`` 锁卖家行——并发评价同
-  一卖家时后到事务阻塞至前序提交，AVG 快照不漂移（审查重点 5）。
+- **v2.3 五入口锁序**：评价入口经 ``order_service._locked_order_for_action``
+  （买卖双方用户 id 升序 → 商品 → 订单行锁 + 锁后复核双方认证/学校）；
+  信誉重算的卖家行锁（``_recalc_credit_score``）与锁序中的卖家行锁同事务
+  重复加锁无害（已持有）。
 - **一单一评**：uk_order 兜底，IntegrityError 转 9003；重复评价同语义。
 - **评价窗口**：``completed_at + REVIEW_WINDOW_DAYS``，超窗 4001
-  （``ORDER_REVIEW_WINDOW_EXPIRED``，契约 0.4.0）。
-- 评价键（评价库 ``REVIEW_DB_OFFSET``）：
-  ``review:user:{id}:page:{n}``（STRING JSON TTL 300s，维度修正备案：
-  需求键表写 product，接口落位用户主页故按 user）、
-  ``review:user:{id}:stats``（HASH count/average/1..5）。
+  （``ORDER_REVIEW_WINDOW_EXPIRED``，契约 0.4.0；非 9003 固定文案面）。
+- **投影分离（v2.3）**：订单语境返回 ``OrderReview``（reviewer 恒
+  「买家」、product_title 仅取订单快照）；主页语境 ``PublicReviewItem``
+  匿名投影见 ``list_public_reviews``。评价键（评价库 ``REVIEW_DB_OFFSET``）：
+  ``review:v2:user:{id}:page:{n}``（STRING JSON TTL 300s——v2 键版本隔离
+  旧 ``review:user:{id}:page:{n}`` ReviewItem 缓存，停读不回填）、
+  ``review:user:{id}:stats``（HASH count/average/1..5，聚合缓存保留）。
 """
 
 import json
@@ -24,14 +28,16 @@ from decimal import ROUND_HALF_UP, Decimal
 from flask import current_app
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
 
 from src.common import redis_client
 from src.common.auth import scoped_key
 from src.common.errors import ApiError, ErrorCode
 from src.common.redis_client import REVIEW_DB_OFFSET
-from src.model import Review, User, as_cst, cst_now, db
-from src.services.order_service import admin_rejected, get_buyer_order
+from src.model import Review, User, as_cst, cst_now, db, iso8
+from src.services.order_service import (
+    _locked_order_for_action,
+    _order_action_unavailable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,16 +48,23 @@ LIST_CACHE_TTL = 300
 # 平均分两位小数
 _AVERAGE_QUANT = Decimal("0.01")
 
-REVIEW_ITEM_LOADS = (
-    selectinload(Review.reviewer).selectinload(User.avatar),
-    selectinload(Review.product),
-)
+# v2.3 键版本（PublicReviewItem 匿名投影）：旧 review:user:{id}:page:{n}
+# 缓存含 ReviewItem 实时身份，**停读不迁移**（版本隔离；TTL 300s 自然过期）
+LIST_CACHE_KEY_VERSION = "v2"
 
 
 # ---- 缓存键（评价库）----
 
 
 def review_list_cache_key(user_id: int, page: int) -> str:
+    """v2 匿名条目缓存键（旧键不再读写）。"""
+    return scoped_key(
+        f"review:{LIST_CACHE_KEY_VERSION}:user", user_id, f"page:{page}"
+    )
+
+
+def legacy_review_list_cache_key(user_id: int, page: int) -> str:
+    """旧 ReviewItem 缓存键（仅测试断言隔离面用；生产零读写）。"""
     return scoped_key("review:user", user_id, f"page:{page}")
 
 
@@ -120,7 +133,7 @@ def _write_stats_cache(user_id: int, stats: dict) -> None:
 
 
 def _invalidate_list_cache(user_id: int) -> None:
-    """失效该用户评价列表分页缓存（page:* 全部；评价库键空间小，KEYS 可接受）。"""
+    """失效该用户评价列表分页缓存（v2 键 page:* 全部；评价库键空间小）。"""
     try:
         client = redis_client.get_redis(REVIEW_DB_OFFSET)
         prefix = f"{review_list_cache_key(user_id, '')}*"
@@ -133,26 +146,30 @@ def _invalidate_list_cache(user_id: int) -> None:
         )
 
 
-# ---- 评价创建 ----
+# ---- 评价创建（v2.3 五入口：OrderReview 投影）----
 
 
 def create(buyer: User, order_id: int, payload: dict) -> dict:
     """提交评价（买家评卖家）：校验链 → 单事务（评价 + 信誉分）→ 缓存维护。
 
-    校验链（契约顺序）：管理员 9003 → 订单存在且买家本人 404/9002 → 仅
-    completed 可评 9003 → 字段 9001 → 一单一评 9003 → 窗口 4001。
-    返回契约 ReviewItem（无事件——评价不触发画像/向量）。
+    校验链（契约顺序 + v2.3 五入口锁序）：管理员/订单成员/双方认证学校
+    由 ``_locked_order_for_action``（用户升序→商品→订单锁后复核）承担，
+    状态冲突统一五入口固定 9003 文案 → 仅 completed 可评 → 字段 9001 →
+    一单一评 9003（固定文案）→ 窗口 4001（独立码保留）。
+    返回契约 ``OrderReview``（reviewer 恒「买家」；product_title 仅取本
+    订单快照标题，旧单 null；无事件——评价不触发画像/向量）。
     """
     if buyer.role == "admin":
-        raise admin_rejected("评价")
+        raise _order_action_unavailable()
     if not isinstance(payload, dict):
         raise ApiError(
             ErrorCode.VALIDATION_ERROR,
             data={"fields": {"body": "请求体必须为 JSON 对象"}},
         )
-    order = get_buyer_order(buyer, order_id)
+    order, _product = _locked_order_for_action(buyer, order_id, buyer_only=True)
     if order.status != "completed":
-        raise ApiError(ErrorCode.CONFLICT, message="订单完成后才能评价")
+        db.session.rollback()
+        raise _order_action_unavailable()
 
     # 字段校验前置于「一单一评」：非法参数错误码不随订单评价状态漂移
     # （G2 方案A·联调-L1/beB1-S1），completed 之前的状态检查语义不变。
@@ -168,14 +185,17 @@ def create(buyer: User, order_id: int, payload: dict) -> dict:
     ):
         fields["content"] = f"评价内容不得超过 {CONTENT_MAX} 字符"
     if fields:
+        db.session.rollback()
         raise ApiError(ErrorCode.VALIDATION_ERROR, data={"fields": fields})
 
     existing = db.session.query(Review.id).filter(Review.order_id == order.id).first()
     if existing is not None:
-        raise ApiError(ErrorCode.CONFLICT, message="该订单已评价过")
+        db.session.rollback()
+        raise _order_action_unavailable()
     window_days = current_app.config["REVIEW_WINDOW_DAYS"]
     deadline = as_cst(order.completed_at) + timedelta(days=window_days)
     if cst_now() > deadline:
+        db.session.rollback()
         raise ApiError(ErrorCode.ORDER_REVIEW_WINDOW_EXPIRED)
 
     review = Review(
@@ -193,12 +213,21 @@ def create(buyer: User, order_id: int, payload: dict) -> dict:
         db.session.commit()
     except IntegrityError:  # uk_order 兜底（并发重复评价）
         db.session.rollback()
-        raise ApiError(ErrorCode.CONFLICT, message="该订单已评价过") from None
+        raise _order_action_unavailable() from None
 
     stats = _compute_stats(order.seller_id)
     _write_stats_cache(order.seller_id, stats)
     _invalidate_list_cache(order.seller_id)
-    return review.to_item_dict()
+    # v2.3 OrderReview 投影（product_title 取订单快照标题；旧单 null）
+    return {
+        "id": review.id,
+        "order_id": order.id,
+        "rating": review.rating,
+        "content": review.content,
+        "reviewer": {"label": "买家"},
+        "created_at": iso8(review.created_at),
+        "product_title": order.snapshot_title,
+    }
 
 
 def _recalc_credit_score(seller_id: int) -> None:
@@ -243,10 +272,14 @@ def count_reviews(user_id: int) -> int:
     )
 
 
-def list_review_items(user_id: int, page: int, page_size: int) -> list[dict]:
-    """评价列表条目（缓存优先 TTL 300s；评价提交时失效）。
+def list_public_reviews(user_id: int, page: int, page_size: int) -> list[dict]:
+    """主页评价匿名投影（v2.3 A.7 PublicReviewItem；缓存优先 TTL 300s）。
 
-    缓存只存条目 JSON（分页容器 total/pages 恒查库组装），键含 user 段。
+    条目仅 ``rating/content/created_at/reviewer``（reviewer 恒字符串
+    「买家」）——不输出评价/订单/商品 ID、标题、评价者身份或链接；
+    ``(created_at DESC, id DESC)`` 稳定排序（id 仅数据库内部打散）。
+    旧 ``review:user:{id}:page:{n}`` ReviewItem 缓存**停读不迁移**
+    （v2 键版本隔离，TTL 自然过期）；评价提交时失效 v2 键。
     """
     cache_key = review_list_cache_key(user_id, page)
     try:
@@ -260,15 +293,22 @@ def list_review_items(user_id: int, page: int, page_size: int) -> list[dict]:
         except (TypeError, ValueError):
             logger.warning("评价列表缓存反序列化失败，按未命中处理 key=%s", cache_key)
     rows = (
-        db.session.query(Review)
-        .options(*REVIEW_ITEM_LOADS)
+        db.session.query(Review.rating, Review.content, Review.created_at, Review.id)
         .filter(Review.reviewee_id == user_id)
         .order_by(Review.created_at.desc(), Review.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
-    items = [r.to_item_dict() for r in rows]
+    items = [
+        {
+            "rating": rating,
+            "content": content,
+            "created_at": iso8(created_at),
+            "reviewer": "买家",
+        }
+        for rating, content, created_at, _row_id in rows
+    ]
     try:
         redis_client.get_redis(REVIEW_DB_OFFSET).setex(
             cache_key, LIST_CACHE_TTL, json.dumps(items, ensure_ascii=False)

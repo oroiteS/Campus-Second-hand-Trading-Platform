@@ -23,7 +23,9 @@ def _completed_order(
     seller = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
     product = product_factory(seller, category_fixtures.items[0].id)
     buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
-    order = order_service.create(_user(buyer["id"]), {"product_id": product.id})
+    order = order_service.create(
+     _user(buyer["id"]), {"product_id": product.id}, Decimal(product.price)
+ )
     order_service.pay_intent(_user(buyer["id"]), order.id, None)
     order_service.pay_status(_user(buyer["id"]), order.id)
     order_service.complete(_user(buyer["id"]), order.id)
@@ -50,11 +52,14 @@ class TestReviewCreate:
         item = review_service.create(
             _user(buyer["id"]), order.id, {"rating": 4, "content": "不错"}
         )
-        assert item["order_id"] == order.id
-        assert item["product_id"] == product.id
-        assert item["product_title"] == product.title
+        # v2.3 OrderReview 精确七键（无 product_id；reviewer 恒「买家」）
+        assert set(item) == {
+            "id", "order_id", "rating", "content", "reviewer",
+            "created_at", "product_title",
+        }
+        assert item["product_title"] == order.snapshot_title  # 仅取订单快照
         assert item["rating"] == 4 and item["content"] == "不错"
-        assert item["reviewer"]["id"] == buyer["id"]
+        assert item["reviewer"] == {"label": "买家"}
         # 信誉分 = 全部评价 AVG 两位小数，事务内回写
         db.session.expire_all()
         assert db.session.get(User, seller["id"]).credit_score == Decimal("4.00")
@@ -68,11 +73,13 @@ class TestReviewCreate:
         seller = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
-        order = order_service.create(_user(buyer["id"]), {"product_id": product.id})
+        order = order_service.create(
+     _user(buyer["id"]), {"product_id": product.id}, Decimal(product.price)
+ )
         with pytest.raises(Exception) as exc_info:
             review_service.create(_user(buyer["id"]), order.id, {"rating": 5})
         assert exc_info.value.error.code == 9003
-        assert exc_info.value.message == "订单完成后才能评价"
+        assert exc_info.value.message == "订单当前不可操作，请稍后刷新重试"
 
     def test_duplicate_review_9003_uk_backstop(
         self, db_create_all, school_fixtures, user_factory, category_fixtures,
@@ -86,7 +93,7 @@ class TestReviewCreate:
             review_service.create(_user(buyer["id"]), order.id, {"rating": 4})
         assert (exc_info.value.error.code, exc_info.value.message) == (
             9003,
-            "该订单已评价过",
+            "订单当前不可操作，请稍后刷新重试",
         )
         assert db.session.query(Review).count() == 1
         # 直插撞 uk_order 兜底（模拟并发绕过前置查询）
@@ -191,7 +198,7 @@ class TestReviewCreate:
             review_service.create(_user(admin["id"]), order.id, {"rating": 5})
         assert (admin_err.value.error.code, admin_err.value.message) == (
             9003,
-            "管理员无交易能力，不能评价",
+            "订单当前不可操作，请稍后刷新重试",
         )
 
     def test_credit_score_average_two_decimals_half_up(
@@ -205,7 +212,9 @@ class TestReviewCreate:
         review_service.create(_user(buyer["id"]), order1.id, {"rating": 4})
         # 第二件商品再走全链路
         product2 = product_factory(seller, category_fixtures.items[1].id)
-        order2 = order_service.create(_user(buyer["id"]), {"product_id": product2.id})
+        order2 = order_service.create(
+     _user(buyer["id"]), {"product_id": product2.id}, Decimal(product2.price)
+ )
         order_service.pay_intent(_user(buyer["id"]), order2.id, None)
         order_service.pay_status(_user(buyer["id"]), order2.id)
         order_service.complete(_user(buyer["id"]), order2.id)
@@ -284,11 +293,11 @@ class TestReviewCache:
             db_create_all, school_fixtures, user_factory, category_fixtures, product_factory
         )
         page_key = review_list_cache_key(seller["id"], 1)
-        review_service.list_review_items(seller["id"], 1, 20)
+        review_service.list_public_reviews(seller["id"], 1, 20)
         assert page_key in fake_redis.store  # 预热命中
         review_service.create(_user(buyer["id"]), order.id, {"rating": 5})
         assert page_key not in fake_redis.store  # 提交后失效
-        items = review_service.list_review_items(seller["id"], 1, 20)
+        items = review_service.list_public_reviews(seller["id"], 1, 20)
         assert len(items) == 1 and items[0]["rating"] == 5
 
     def test_stats_cache_failure_degrades_to_db(

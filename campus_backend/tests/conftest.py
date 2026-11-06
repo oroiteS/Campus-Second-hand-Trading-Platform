@@ -65,8 +65,17 @@ class TestConfig(Config):
 
 
 @pytest.fixture()
-def app():
-    return create_app(TestConfig)
+def app(tmp_path):
+    """应用实例；UPLOAD_DIR 统一指向用例级临时目录。
+
+    v2.3 下单封面复制（A.3）按 Image 记录读真实磁盘源字节——任何造数
+    工厂/服务层直调都会触达 ``app.config["UPLOAD_DIR"]``，因此全部用例
+    （不再仅上传类）都指向 tmp，避免写仓库 uploads/。既有 ``upload_app``
+    夹具保留同值重复设置（向后兼容显式引用）。
+    """
+    application = create_app(TestConfig)
+    application.config["UPLOAD_DIR"] = str(tmp_path / "uploads")
+    return application
 
 
 @pytest.fixture(autouse=True)
@@ -81,6 +90,22 @@ def _reset_behavior_breaker():
     behavior_service._reset_circuit_for_tests()
     yield
     behavior_service._reset_circuit_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _reset_ws_gate():
+    """隔离进程级 WS 出站门控状态（第 10 步）。
+
+    门控单例与注册表是进程级全局量：注册表/世代/dead_marks/关门集合/统计
+    跨用例残留会污染候选枚举与 epoch 断言。``reset_for_tests`` 仅 pytest
+    隔离调用（生产生命周期内世代绝不回退，R7）；收尾挂钩为覆盖式注册，
+    不在此清除。前后各复位一次（对齐 ``_reset_behavior_breaker`` 先例）。
+    """
+    from src.common.socketio import gate as ws_gate
+
+    ws_gate.reset_for_tests()
+    yield
+    ws_gate.reset_for_tests()
 
 
 @pytest.fixture()
@@ -118,6 +143,8 @@ class FakeRedis:
         self.store: dict[str, str] = {}
         self.lists: dict[str, list[str]] = {}
         self.hashes: dict[str, dict[str, str]] = {}
+        # 有序集合（b5be jti 登记簿：member → float score）
+        self.zsets: dict[str, dict[str, float]] = {}
         # TTL 记录（b4 F2：meta 键自愈 TTL 断言用；键 → 最近一次 EXPIRE 秒数）
         self.ttls: dict[str, int] = {}
         self.fail = False
@@ -142,12 +169,15 @@ class FakeRedis:
     def setex(self, key: str, seconds: int, value: str) -> None:
         self._maybe_fail()
         self.store[key] = str(value)
+        # SETEX = SET + EXPIRE：记录 TTL（b5be revoke_all 黑名单 TTL 断言用）
+        self.ttls[key] = int(seconds)
 
     def delete(self, *keys: str) -> int:
-        """DEL 任意类型键（string/list/hash 三键空间，与 redis-py 同构）。
+        """DEL 任意类型键（string/list/hash/zset 四键空间，与 redis-py 同构）。
 
         b4be 修正：既有实现只清 store——recent LIST 重写（delete + rpush）
         会因 list 未删而翻倍。返回删除键数（一键跨空间只计一次）。
+        b5be 增量：纳入 zset 键空间（jti 登记簿 revoke_all 的 DEL）。
         """
         self._maybe_fail()
         removed = 0
@@ -156,6 +186,7 @@ class FakeRedis:
                 self.store.pop(key, None) is not None
                 or self.lists.pop(key, None) is not None
                 or self.hashes.pop(key, None) is not None
+                or self.zsets.pop(key, None) is not None
             )
             if existed:
                 removed += 1
@@ -279,6 +310,84 @@ class FakeRedis:
         self._maybe_fail()
         return self._list_window(self.lists.get(key, []), start, end)
 
+    # ---- 有序集合操作（b5be jti 登记簿：ZADD/ZREM/ZREMRANGEBYSCORE/
+    #      ZRANGEBYSCORE/ZRANGE；score 一律 float，与 redis-py withscores
+    #      语义同构；'-inf'/'+inf' 边界支持）----
+
+    def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        """新增成员数（已存在成员仅更新 score，不重复计数，redis-py 语义）。"""
+        self._maybe_fail()
+        bucket = self.zsets.setdefault(key, {})
+        added = 0
+        for member, score in mapping.items():
+            if member not in bucket:
+                added += 1
+            bucket[member] = float(score)
+        return added
+
+    def zrem(self, key: str, *members: str) -> int:
+        return self._zdrop(key, list(members))
+
+    def zremrangebyscore(
+        self, key: str, min_score: str | float, max_score: str | float
+    ) -> int:
+        """按 score 区间移除（'-inf' 含端点语义由闭区间表达）。"""
+        removed = self._zrangebyscore(
+            key, min_score, max_score, withscores=False
+        )
+        return self._zdrop(key, removed)
+
+    def zrangebyscore(
+        self,
+        key: str,
+        min_score: str | float,
+        max_score: str | float,
+        *,
+        withscores: bool = False,
+    ):
+        return self._zrangebyscore(key, min_score, max_score, withscores=withscores)
+
+    def zrange(self, key: str, start: int, stop: int, *, withscores: bool = False):
+        """按 score 升序闭区间切片（负索引自尾数，redis-py zrange 同构）。"""
+        self._maybe_fail()
+        bucket = self.zsets.get(key, {})
+        ordered = sorted(bucket.items(), key=lambda pair: (pair[1], pair[0]))
+        n = len(ordered)
+        lo = start if start >= 0 else max(n + start, 0)
+        hi = stop if stop >= 0 else n + stop  # 闭区间含 stop
+        window = ordered[lo : hi + 1] if lo <= hi else []
+        if withscores:
+            return list(window)
+        return [m for m, _ in window]
+
+    def _zrangebyscore(self, key, min_score, max_score, *, withscores: bool):
+        """score 区间过滤（支持 '-inf'/'+inf'/数值；升序、闭区间端点）。"""
+        self._maybe_fail()
+        bucket = self.zsets.get(key, {})
+        lo = None if min_score in ("-inf",) else float(min_score)
+        hi = None if max_score in ("+inf",) else float(max_score)
+        rows = sorted(
+            (
+                (m, s)
+                for m, s in bucket.items()
+                if (lo is None or s >= lo) and (hi is None or s <= hi)
+            ),
+            key=lambda pair: (pair[1], pair[0]),
+        )
+        return rows if withscores else [m for m, _ in rows]
+
+    def _zdrop(self, key: str, members: list[str]) -> int:
+        self._maybe_fail()
+        bucket = self.zsets.get(key)
+        if bucket is None:
+            return 0
+        removed = 0
+        for member in members:
+            if member in bucket:
+                del bucket[member]
+                removed += 1
+        return removed
+
 
 @pytest.fixture(autouse=True)
 def fake_redis(monkeypatch):
@@ -390,11 +499,17 @@ def approved_user(user_factory, school_fixtures):
 
 @pytest.fixture()
 def make_auth_header(app):
-    """按用户 id 签发 JWT 并返回 Authorization 头。"""
+    """按用户 id 签发 JWT 并返回 Authorization 头。
+
+    b5（R5/B7）：签发侧携带 ``tv`` 声明——存根用户显式 ``token_version=0``
+    （与库内默认一致），签发/比对链路在生产代码上无桩分支。
+    """
 
     def _make(user_id: int) -> dict[str, str]:
         with app.app_context():
-            token, _ = security.issue_token(SimpleNamespace(id=user_id))
+            token, _ = security.issue_token(
+                SimpleNamespace(id=user_id, token_version=0)
+            )
         return {"Authorization": f"Bearer {token}"}
 
     return _make
@@ -426,7 +541,16 @@ def product_factory(db_create_all):
 
     参数化 status/school/campus/price/condition/forced_off/image_count；
     默认卖家本人的学校与校区、1 张图、在售。
+
+    v2.3 下单封面复制（A.3）按 Image 记录读真实源字节并核验 hash/魔数/
+    长度——本工厂为每张图落真实 PNG 字节到 ``UPLOAD_DIR``（逐图尾字节
+    区分内容，sha256/size 与记录一致）。
     """
+    import hashlib as _hashlib
+    from pathlib import Path as _Path
+
+    from flask import current_app as _current_app
+
     from src.model import Product, ProductImage
 
     _img_seq = count(1)
@@ -445,17 +569,25 @@ def product_factory(db_create_all):
         image_count: int = 1,
         forced_off: bool = False,
     ) -> Product:
-        images = [
-            Image(
-                owner_id=seller["id"],
-                path=f"product/2026-10/{next(_img_seq):04d}.png",
-                mime="image/png",
-                size_bytes=100,
-                sha256=f"{next(_img_seq):064x}",
-                purpose="product",
+        upload_dir = _Path(_current_app.config["UPLOAD_DIR"])
+        images = []
+        for _ in range(image_count):
+            seq = next(_img_seq)
+            rel = f"product/2026-10/{seq:04d}.png"
+            data = PNG_1PX + bytes([seq % 256])  # 尾字节区分内容（PNG 头不破坏）
+            abs_path = upload_dir / rel
+            abs_path.parent.mkdir(parents=True, exist_ok=True)
+            abs_path.write_bytes(data)
+            images.append(
+                Image(
+                    owner_id=seller["id"],
+                    path=rel,
+                    mime="image/png",
+                    size_bytes=len(data),
+                    sha256=_hashlib.sha256(data).hexdigest(),
+                    purpose="product",
+                )
             )
-            for _ in range(image_count)
-        ]
         product = Product(
             seller_id=seller["id"],
             school_id=school_id if school_id is not None else seller["school_id"],

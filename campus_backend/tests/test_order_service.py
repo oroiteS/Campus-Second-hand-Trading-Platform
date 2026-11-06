@@ -1,6 +1,8 @@
 """订单域测试（b3be）：创建校验链 / AC-10 锁与条件更新双保险 / 状态机全边 /
 取消分叉 / 支付幂等与严格前置 / 防探测与准入 / 列表与详情。"""
 
+from decimal import Decimal
+
 import pytest
 
 from src.common.errors import ApiError
@@ -9,6 +11,14 @@ from src.services import order_service
 from tests.test_products import _verified
 
 ORDERS_URL = "/api/orders"
+
+def _buy_payload(product, **extra):
+    """v2.3 下单必带 expected_price（取商品当前价；变价负例显式传 expected）。"""
+    payload = {"product_id": product.id, "expected_price": float(product.price)}
+    payload.update(extra)
+    return payload
+
+
 QR_CONTENT = "校园二手交易平台模拟支付：本二维码不具备真实支付能力"
 
 
@@ -49,20 +59,32 @@ class TestCreateOrder:
         res = client.post(
             ORDERS_URL,
             headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id, "deal_place": "北门", "buyer_remark": "周末"},
+            json=_buy_payload(product, deal_place="北门", buyer_remark="周末"),
         )
         assert res.status_code == 200
         data = res.get_json()["data"]
         assert data["status"] == "pending_payment"
         assert data["amount"] == 199.0
         assert data["order_no"].startswith("ORD") and len(data["order_no"]) == 3 + 14 + 6
-        assert data["product"]["status"] == "trading"  # 快照实时关联（绕过可见性矩阵）
-        assert data["product"]["id"] == product.id
-        assert data["buyer"]["id"] == buyer["id"] and data["seller"]["id"] == seller["id"]
+        # v2.3 快照投影：product 仅 snapshot_state/title/condition/cover
+        assert data["product"] == {
+            "snapshot_state": "available",
+            "title": product.title,
+            "condition": product.condition,
+            "cover": {"url": f"/api/images/order-covers/{data['id']}"},
+        }
+        assert data["viewer_role"] == "buyer"
+        assert "buyer" not in data and "seller" not in data  # 零实时对端身份
+        assert set(data) == {
+            "id", "order_no", "status", "amount", "created_at", "viewer_role",
+            "product", "deal_place", "buyer_remark", "pay_deadline",
+            "timeline", "payment", "review",
+        }  # OrderDetail 精确十三键
         assert len(data["timeline"]) == 1
         assert data["timeline"][0]["from_status"] is None
         assert data["timeline"][0]["to_status"] == "pending_payment"
-        assert data["timeline"][0]["note"] == "创建订单，锁定商品"
+        assert data["timeline"][0]["operator"] == {"label": "操作方不可确定"}
+        assert data["timeline"][0]["note"] == "订单状态已更新"  # 投影固定文案（原始 note 留库）
         assert data["payment"] is None and data["review"] is None
         # pay_deadline = created_at + 30 分钟（配置默认）
         from datetime import datetime, timedelta
@@ -87,7 +109,7 @@ class TestCreateOrder:
         product = product_factory(seller, category_fixtures.items[0].id)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(seller["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
         assert res.get_json()["message"] == "不能购买自己发布的商品"
@@ -103,7 +125,7 @@ class TestCreateOrder:
         )
         res = client.post(
             ORDERS_URL, headers=make_auth_header(seller["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 3001)
 
@@ -124,7 +146,7 @@ class TestCreateOrder:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 3001)
         assert res.get_json()["message"] == message
@@ -138,7 +160,7 @@ class TestCreateOrder:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (404, 9002)
 
@@ -153,7 +175,7 @@ class TestCreateOrder:
         )
         res = client.post(
             ORDERS_URL, headers=make_auth_header(outsider["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (404, 9002)
         res = client.post(
@@ -192,7 +214,7 @@ class TestCreateOrder:
         product = product_factory(seller, category_fixtures.items[0].id)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(_admin(user_factory, school_fixtures)["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
         assert res.get_json()["message"] == "管理员无交易能力，不能下单"
@@ -206,10 +228,10 @@ class TestCreateOrder:
         unverified = user_factory(username="unv01", school_id=school_fixtures.multi.id)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(unverified["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (403, 1004)
-        res = client.post(ORDERS_URL, json={"product_id": product.id})
+        res = client.post(ORDERS_URL, json=_buy_payload(product))
         assert res.status_code == 401
 
     def test_create_missing_product_id_9001(
@@ -234,7 +256,7 @@ class TestLockDoubleInsurance:
         fake_redis.set(f"lock:product:{product.id}", "1", nx=True, ex=10)
         res = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 3001)
         assert res.get_json()["message"] == "商品已被锁定，请稍后重试"
@@ -269,11 +291,11 @@ class TestLockDoubleInsurance:
         buyer_b = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
         first = client.post(
             ORDERS_URL, headers=make_auth_header(buyer_a["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         second = client.post(
             ORDERS_URL, headers=make_auth_header(buyer_b["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         )
         assert first.status_code == 200
         assert (second.status_code, second.get_json()["code"]) == (409, 3001)
@@ -288,7 +310,7 @@ class TestLockDoubleInsurance:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         buyer_obj = db.session.get(User, buyer["id"])
-        order_service.create(buyer_obj, {"product_id": product.id})
+        order_service.create(buyer_obj, {"product_id": product.id}, Decimal(product.price))
         assert fake_redis.get(f"lock:product:{product.id}") is None  # commit 后释放
 
         product2 = product_factory(seller, category_fixtures.items[0].id)
@@ -298,7 +320,7 @@ class TestLockDoubleInsurance:
 
         monkeypatch.setattr(order_service, "_write_log", _boom)
         with pytest.raises(RuntimeError):
-            order_service.create(buyer_obj, {"product_id": product2.id})
+            order_service.create(buyer_obj, {"product_id": product2.id}, Decimal(product2.price))
         assert fake_redis.get(f"lock:product:{product2.id}") is None
         db.session.rollback()
 
@@ -313,7 +335,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         res = client.post(
             f"{ORDERS_URL}/{order['id']}/pay-intent",
@@ -343,7 +365,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         res = client.post(
             f"{ORDERS_URL}/{order['id']}/pay-intent",
@@ -362,14 +384,14 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         url = f"{ORDERS_URL}/{order['id']}/pay-intent"
         client.post(url, headers=make_auth_header(buyer["id"]))
         client.get(f"{ORDERS_URL}/{order['id']}/pay-status", headers=make_auth_header(buyer["id"]))
         res = client.post(url, headers=make_auth_header(buyer["id"]))
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
-        assert res.get_json()["message"] == "订单当前状态为已支付，不允许重复发起支付"
+        assert res.get_json()["message"] == "订单当前不可操作，请稍后刷新重试"
 
     def test_pay_status_strict_precondition_9003(
         self, client, db_create_all, school_fixtures, user_factory, category_fixtures,
@@ -381,13 +403,13 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         res = client.get(
             f"{ORDERS_URL}/{order['id']}/pay-status", headers=make_auth_header(buyer["id"])
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
-        assert res.get_json()["message"] == "请先发起支付"
+        assert res.get_json()["message"] == "订单当前不可操作，请稍后刷新重试"
         assert db.session.query(Payment).count() == 0  # 未补建
         assert order["status"] == "pending_payment"
 
@@ -401,7 +423,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         client.post(
             f"{ORDERS_URL}/{order['id']}/pay-intent", headers=make_auth_header(buyer["id"])
@@ -444,7 +466,7 @@ class TestPayFlow:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         client.post(f"{ORDERS_URL}/{order['id']}/cancel", headers=make_auth_header(buyer["id"]))
         res = client.get(
@@ -463,7 +485,7 @@ class TestPayFlow:
         third = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         seller_headers = make_auth_header(seller["id"])
         third_headers = make_auth_header(third["id"])
@@ -487,7 +509,7 @@ class TestCompleteAndCancel:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         headers = make_auth_header(buyer["id"])
         order = client.post(
-            ORDERS_URL, headers=headers, json={"product_id": product.id}
+            ORDERS_URL, headers=headers, json=_buy_payload(product)
         ).get_json()["data"]
         if status == "paid":
             client.post(f"{ORDERS_URL}/{order['id']}/pay-intent", headers=headers)
@@ -509,7 +531,8 @@ class TestCompleteAndCancel:
         assert res.status_code == 200
         data = res.get_json()["data"]
         assert data["status"] == "completed"
-        assert data["product"]["status"] == "sold"  # 订单语境快照：sold 可见
+        # v2.3：订单响应不再输出实时商品状态（sold 由库态断言）
+        assert data["product"]["snapshot_state"] == "available"
         assert [entry["to_status"] for entry in data["timeline"]] == [
             "pending_payment", "paid", "completed",
         ]
@@ -524,7 +547,7 @@ class TestCompleteAndCancel:
         _, order, _, _, headers = self._prepare(client, bundle, status="pending_payment")
         res = client.post(f"{ORDERS_URL}/{order['id']}/complete", headers=headers)
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
-        assert res.get_json()["message"] == "订单当前状态为待支付，确认完成前须先完成支付"
+        assert res.get_json()["message"] == "订单当前不可操作，请稍后刷新重试"
 
     def test_complete_twice_9003(self, client, db_create_all, bundle):
         _, order, _, _, headers = self._prepare(client, bundle, status="paid")
@@ -548,7 +571,7 @@ class TestCompleteAndCancel:
         assert res.status_code == 200
         data = res.get_json()["data"]
         assert data["status"] == "cancelled"
-        assert data["product"]["status"] == "on_sale"
+        assert data["viewer_role"] == "buyer"
         assert data["payment"] is None  # 未支付取消无支付记录语义
         db.session.expire_all()
         assert db.session.get(Product, product.id).status == "on_sale"
@@ -566,7 +589,6 @@ class TestCompleteAndCancel:
         data = res.get_json()["data"]
         assert data["status"] == "cancelled"
         assert data["payment"]["status"] == "refunded"
-        assert data["product"]["status"] == "on_sale"
         db.session.expire_all()
         assert db.session.get(Product, product.id).status == "on_sale"
 
@@ -581,7 +603,7 @@ class TestCompleteAndCancel:
             client.post(f"{ORDERS_URL}/{order['id']}/cancel", headers=headers)
         res = client.post(f"{ORDERS_URL}/{order['id']}/cancel", headers=headers)
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
-        assert "无法" in res.get_json()["message"]
+        assert res.get_json()["message"] == "订单当前不可操作，请稍后刷新重试"
 
     def test_cancel_by_seller_404(self, client, db_create_all, bundle):
         _, order, _, seller, _ = self._prepare(client, bundle, status="pending_payment")
@@ -603,7 +625,7 @@ class TestOrderListAndDetail:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         headers = make_auth_header(buyer["id"])
         for p in (p1, p2):
-            client.post(ORDERS_URL, headers=headers, json={"product_id": p.id})
+            client.post(ORDERS_URL, headers=headers, json=_buy_payload(p))
         bought = client.get(
             ORDERS_URL, headers=headers, query_string={"role": "bought"}
         ).get_json()["data"]
@@ -629,7 +651,7 @@ class TestOrderListAndDetail:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         headers = make_auth_header(buyer["id"])
         for p in (p1, p2):
-            client.post(ORDERS_URL, headers=headers, json={"product_id": p.id})
+            client.post(ORDERS_URL, headers=headers, json=_buy_payload(p))
         client.post(f"{ORDERS_URL}/1/pay-intent", headers=headers)
         client.get(f"{ORDERS_URL}/1/pay-status", headers=headers)
         paid_only = client.get(
@@ -670,7 +692,7 @@ class TestOrderListAndDetail:
         third = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         for viewer, expected in ((buyer["id"], 200), (seller["id"], 200), (third["id"], 404)):
             res = client.get(
@@ -682,8 +704,11 @@ class TestOrderListAndDetail:
         detail = client.get(
             f"{ORDERS_URL}/{order['id']}", headers=make_auth_header(buyer["id"])
         ).get_json()["data"]
-        assert detail["product"]["id"] == product.id  # trading 态订单语境可见
-        assert detail["timeline"][0]["operator"]["id"] == buyer["id"]
+        # v2.3：快照投影（不含商品 ID/实时状态）；operator 不含实时身份
+        assert detail["product"]["snapshot_state"] == "available"
+        assert detail["product"]["title"] == product.title
+        assert "id" not in detail["product"]
+        assert detail["timeline"][0]["operator"] == {"label": "操作方不可确定"}
 
     def test_detail_nonexistent_404(
         self, client, db_create_all, school_fixtures, user_factory, make_auth_header,
@@ -701,7 +726,7 @@ class TestOrderListAndDetail:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         res = client.get(
             f"{ORDERS_URL}/{order['id']}",
@@ -713,13 +738,14 @@ class TestOrderListAndDetail:
         self, client, db_create_all, school_fixtures, user_factory, category_fixtures,
         product_factory, make_auth_header,
     ):
-        """决策点 15：deleted 商品在订单语境 product: null（绕过可见性矩阵）。"""
+        """v2.3：快照与商品实时状态解耦——商品 deleted 不影响已保存快照
+        （available 的 title/condition/cover 按下单版本保留，不回填不置空）。"""
         seller = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = client.post(
             ORDERS_URL, headers=make_auth_header(buyer["id"]),
-            json={"product_id": product.id},
+            json=_buy_payload(product),
         ).get_json()["data"]
         client.post(f"{ORDERS_URL}/{order['id']}/cancel", headers=make_auth_header(buyer["id"]))
         db.session.expire_all()
@@ -729,7 +755,8 @@ class TestOrderListAndDetail:
         detail = client.get(
             f"{ORDERS_URL}/{order['id']}", headers=make_auth_header(buyer["id"])
         ).get_json()["data"]
-        assert detail["product"] is None
+        assert detail["product"]["snapshot_state"] == "available"
+        assert detail["product"]["title"] == product.title
 
 
 class TestPayStatusInterleavedAdvance:
@@ -841,6 +868,8 @@ class TestPayStatusInterleavedAdvance:
         def _record_emit(name, *args) -> None:
             emitted.append(name)
 
+        from src.model import db as real_db  # 锁定 select 复用真实模型注册表
+
         engine = create_engine(f"sqlite:///{tmp_path / 'b1_race.sqlite3'}")
         db.metadata.create_all(engine)
         request_a = sessionmaker(bind=engine)()
@@ -856,7 +885,7 @@ class TestPayStatusInterleavedAdvance:
 
                 # 请求 B：另一独立会话完整推进并提交（真实 service 代码）
                 monkeypatch.setattr(
-                    order_service, "db", SimpleNamespace(session=request_b)
+                    order_service, "db", SimpleNamespace(session=request_b, select=real_db.select)
                 )
                 monkeypatch.setattr(
                     order_service,
@@ -870,7 +899,7 @@ class TestPayStatusInterleavedAdvance:
 
                 # 请求 A：持旧快照续行——修复前在此重复推进（B-1 阻断点）
                 monkeypatch.setattr(
-                    order_service, "db", SimpleNamespace(session=request_a)
+                    order_service, "db", SimpleNamespace(session=request_a, select=real_db.select)
                 )
                 payload_a = order_service.pay_status(user_a, order_id)
 
@@ -930,6 +959,8 @@ class TestPayStatusInterleavedAdvance:
         def _record_emit(name, *args) -> None:
             emitted.append(name)
 
+        from src.model import db as real_db  # 锁定 select 复用真实模型注册表
+
         engine = create_engine(f"sqlite:///{tmp_path / 'b2_race.sqlite3'}")
         db.metadata.create_all(engine)
         request_a = sessionmaker(bind=engine)()
@@ -944,7 +975,7 @@ class TestPayStatusInterleavedAdvance:
 
                 # 请求 B：另一独立会话真实取消并提交（pending→cancelled）
                 monkeypatch.setattr(
-                    order_service, "db", SimpleNamespace(session=request_b)
+                    order_service, "db", SimpleNamespace(session=request_b, select=real_db.select)
                 )
                 monkeypatch.setattr(
                     order_service,
@@ -960,13 +991,13 @@ class TestPayStatusInterleavedAdvance:
                 # 请求 A：持旧快照续行——rowcount=0 回退分支复核终态转
                 # 9003（B-2 阻断点），不得对 cancelled 订单错报 paid。
                 monkeypatch.setattr(
-                    order_service, "db", SimpleNamespace(session=request_a)
+                    order_service, "db", SimpleNamespace(session=request_a, select=real_db.select)
                 )
                 with pytest.raises(ApiError) as exc_info:
                     order_service.pay_status(user_a, order_id)
                 assert (exc_info.value.error.code, exc_info.value.message) == (
                     9003,
-                    "订单当前状态不允许查询支付",
+                    "订单当前不可操作，请稍后刷新重试",
                 )
 
                 # 1) 订单终态 cancelled（库态无污染）
