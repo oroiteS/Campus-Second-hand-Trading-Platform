@@ -1,17 +1,19 @@
 import { Button, Modal, Result } from 'antd'
-import { useEffect, useState } from 'react'
-import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { cancelOrder, completeOrder, getOrder } from '../../api/orders'
+import { useEffect, useMemo, useState } from 'react'
+import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { cancelOrder, completeOrder, getOrder, useOrderCover } from '../../api/orders'
 import { ApiError } from '../../api/http'
 import { OrderStatusTag } from '../../components/OrderStatusTag'
 import { OrderTimeline } from '../../components/OrderTimeline'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
-import { useAuthPhase, useAuthStore } from '../../stores/authStore'
+import { useAuthPhase, useAuthStore, usePrivacyReadAllowed } from '../../stores/authStore'
 import type { OrderDetail } from '../../types'
 import { errorMessage, isTokenInvalidError } from '../../utils/apiError'
+import { errorText } from '../../utils/errors'
 import { formatDateTime, formatPrice } from '../../utils/format'
 import {
+  CONDITION_TEXT,
   PAYMENT_CHANNEL_TEXT,
   PAYMENT_STATUS_TEXT,
 } from '../../utils/statusText'
@@ -27,6 +29,8 @@ import './order.css'
  */
 export function OrderDetailPage() {
   const phase = useAuthPhase()
+  const privacyAllowed = usePrivacyReadAllowed()
+  const identityVersion = useAuthStore((state) => state.identityVersion)
   const location = useLocation()
   const { id } = useParams()
 
@@ -50,15 +54,41 @@ export function OrderDetailPage() {
     )
   }
 
+  if (!privacyAllowed) return <Result status="warning" title="浏览器缓存控制器未验证" subTitle="请停止读取并关闭此页面，在安全环境重开。" />
+
   // key = orderId：路由内切换订单时整组件重挂载，状态零残留
-  return <OrderDetail key={orderId} orderId={orderId} />
+  return <OrderDetail key={`${identityVersion}-${orderId}`} orderId={orderId} />
+}
+
+// 将首次读取和重试共用同一请求世代；结果不得跨身份或失效的组件提交。
+function createOrderDetailLoader<T>(load: () => Promise<T>, identity: () => number, start: () => void, success: (data: T) => void, failure: (error: unknown) => void, finish: () => void) {
+  let sequence = 0
+  const owner = identity()
+  return {
+    invalidate: () => { sequence += 1 },
+    ticket: () => { const request = sequence; return () => request === sequence && identity() === owner },
+    reload: async () => {
+      const request = ++sequence
+      const current = () => request === sequence && identity() === owner
+      start()
+      try {
+        const data = await load()
+        if (current()) success(data)
+      } catch (error) {
+        if (current()) failure(error)
+      } finally {
+        if (current()) finish()
+      }
+    },
+  }
 }
 
 function OrderDetail({ orderId }: { orderId: number }) {
   const navigate = useNavigate()
-  const currentUser = useAuthStore((s) => s.user)
 
   const [order, setOrder] = useState<OrderDetail | null>(null)
+  const [coverFailed, setCoverFailed] = useState(false)
+  const cover = useOrderCover(orderId, order?.product.cover?.url ?? null)
   const [loading, setLoading] = useState(true)
   const [notFound, setNotFound] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -70,40 +100,25 @@ function OrderDetail({ orderId }: { orderId: number }) {
   const [actionBusy, setActionBusy] = useState<'cancel' | 'complete' | null>(null)
   const [confirmAction, setConfirmAction] = useState<'cancel' | 'complete' | null>(null)
 
-  useEffect(() => {
-    let cancelled = false
-    getOrder(orderId)
-      .then((data) => {
-        if (cancelled) return
-        setOrder(data)
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return
-        if (err instanceof ApiError && err.code === 9002) {
-          setNotFound(true)
-        } else if (!isTokenInvalidError(err)) {
-          setError(errorMessage(err, '订单加载失败，请稍后重试'))
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false)
-        }
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [orderId])
+  const loader = useMemo(() => createOrderDetailLoader(
+    () => getOrder(orderId),
+    () => useAuthStore.getState().identityVersion,
+    () => { setLoading(true); setError(null); setNotFound(false) },
+    (data) => { setOrder(data); setError(null); setNotFound(false) },
+    (err) => {
+      setOrder(null)
+      if (err instanceof ApiError && err.code === 9002) setNotFound(true)
+      else if (!isTokenInvalidError(err)) setError(errorMessage(err, '订单加载失败，请稍后重试'))
+    },
+    () => setLoading(false),
+  ), [orderId])
 
-  function reload(): void {
-    getOrder(orderId)
-      .then((data) => {
-        setOrder(data)
-      })
-      .catch(() => {
-        // 重载失败保留原数据与提示，不打断当前视图
-      })
-  }
+  useEffect(() => {
+    void loader.reload()
+    return () => loader.invalidate()
+  }, [loader])
+
+  function reload(): void { void loader.reload() }
 
   /** 通用动作执行：成功回执 + 重载详情；错误 role="alert" 消费（9003/4001 文案区分） */
   function runAction(kind: 'cancel' | 'complete'): void {
@@ -112,23 +127,30 @@ function OrderDetail({ orderId }: { orderId: number }) {
     setActionError(null)
     setActionNotice(null)
     setActionBusy(kind)
+    loader.invalidate()
+    const current = loader.ticket()
     const request = kind === 'cancel' ? cancelOrder(orderId) : completeOrder(orderId)
     request
       .then((next) => {
+        if (!current()) return
         setOrder(next)
         setActionNotice(
           kind === 'cancel'
-            ? '订单已取消，商品已重新上架'
+            ? '订单已取消'
             : '交易已完成，商品已标记为已售',
         )
       })
       .catch((err: unknown) => {
+        if (!current()) return
+        if (err instanceof ApiError && err.status === 409 && err.code === 9003) { setActionBusy(null); reload() }
         if (!isTokenInvalidError(err)) {
-          setActionError(errorMessage(err, '操作失败，请稍后重试'))
+          setActionError(err instanceof ApiError ? errorText({ operation: kind === 'cancel' ? 'cancelOrder' : 'completeOrder',
+            status: err.status, code: err.code, message: err.message, role: useAuthStore.getState().user?.role })
+            : errorMessage(err, '操作失败，请稍后重试'))
         }
       })
       .finally(() => {
-        setActionBusy(null)
+        if (current()) setActionBusy(null)
       })
   }
 
@@ -149,8 +171,8 @@ function OrderDetail({ orderId }: { orderId: number }) {
     )
   }
 
-  const isBuyer = order?.buyer != null && currentUser != null && order.buyer.id === currentUser.id
-  const isSeller = order?.seller != null && currentUser != null && order.seller.id === currentUser.id
+  const isBuyer = order?.viewer_role === 'buyer'
+  const isSeller = order?.viewer_role === 'seller'
 
   // ---- 动作矩阵（role × status）：买家可操作，卖家只读 ----
   const showPayEntry = isBuyer && order?.status === 'pending_payment'
@@ -175,6 +197,7 @@ function OrderDetail({ orderId }: { orderId: number }) {
   return (
     <div className="page-container">
       <PageHeader title="订单详情" />
+      <p>订单操作需双方满足订单所属学校的认证条件；条件满足且订单状态允许时可重试</p>
 
       <StateView
         loading={loading}
@@ -247,46 +270,26 @@ function OrderDetail({ orderId }: { orderId: number }) {
 
             <section className="order-detail__card" aria-label="商品快照">
               <h2>商品信息</h2>
-              {order.product ? (
-                <Link to={`/products/${order.product.id}`} className="order-detail__product-link">
-                  {order.product.cover ? (
-                    <img
-                      className="order-detail__cover"
-                      src={order.product.cover.url}
-                      alt={order.product.title}
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  ) : (
-                    <span className="order-detail__cover" aria-hidden="true" />
-                  )}
+              {order.product.snapshot_state === 'available' ? (
+                <div className="order-detail__product-link">
+                  {cover.status === 'loading'
+                    ? <span role="status">封面加载中…</span>
+                    : cover.status === 'ready' && !coverFailed
+                      ? <img className="order-detail__cover" src={cover.url} alt={order.product.title ?? '订单封面'} loading="lazy" decoding="async" onError={() => setCoverFailed(true)} />
+                      : <span>历史封面不可用</span>}
                   <div className="order-detail__product-info">
                     <p className="order-detail__product-title">{order.product.title}</p>
-                    <p className="order-detail__product-price">
-                      {formatPrice(order.product.price)}
-                    </p>
+                    {order.product.condition && <p>{CONDITION_TEXT[order.product.condition]}</p>}
+                    <p className="order-detail__product-price">{formatPrice(order.amount)}</p>
                   </div>
-                </Link>
-              ) : (
-                <p className="order-detail__product-deleted">商品信息已删除</p>
-              )}
+                </div>
+              ) : <p className="order-detail__product-deleted">历史快照不可用</p>}
             </section>
 
             <section className="order-detail__card" aria-label="交易信息">
               <h2>交易信息</h2>
               <dl className="product-detail__facts">
-                <div>
-                  <dt>买家</dt>
-                  <dd>
-                    <Link to={`/users/${order.buyer.id}`}>{order.buyer.display_name}</Link>
-                  </dd>
-                </div>
-                <div>
-                  <dt>卖家</dt>
-                  <dd>
-                    <Link to={`/users/${order.seller.id}`}>{order.seller.display_name}</Link>
-                  </dd>
-                </div>
+                <div><dt>本人角色</dt><dd>{isBuyer ? '买家' : '卖家'}</dd></div>
                 <div>
                   <dt>交易地点</dt>
                   <dd>{order.deal_place ?? '—'}</dd>
@@ -356,8 +359,8 @@ function OrderDetail({ orderId }: { orderId: number }) {
         onCancel={() => setConfirmAction(null)}
       >
         {order?.status === 'paid'
-          ? '已支付订单取消需与卖家协商，支付款项将按已退款处理，商品重新上架。'
-          : '取消后订单关闭，商品将重新上架。'}
+          ? '已支付订单取消需与卖家协商，支付款项将按已退款处理。'
+          : '确认取消此订单？'}
       </Modal>
 
       <Modal

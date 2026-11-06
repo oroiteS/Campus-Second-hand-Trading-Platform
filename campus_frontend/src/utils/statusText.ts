@@ -1,3 +1,4 @@
+import type { components } from '../api/types'
 import type {
   AuthStatus,
   EmbeddingHealth,
@@ -45,6 +46,25 @@ export const PRODUCT_STATUS_TEXT: Record<ProductStatus, string> = {
   sold: '已售',
   off_sale: '已下架',
   deleted: '已删除',
+}
+
+export const MODERATION_STATUS_TEXT: Record<components['schemas']['ModerationStatus'], string> = {
+  normal: '正常', pending_review: '待复核', handled: '已处置',
+}
+
+export const USER_ACCOUNT_STATUS_TEXT: Record<components['schemas']['UserAccountStatus'], string> = {
+  active: '正常', banned: '已封禁',
+}
+
+export const ADMIN_LOG_TARGET_TEXT: Record<components['schemas']['AdminLogItem']['target_type'], string> = {
+  certification: '认证', user: '用户', product: '商品', school: '学校', category: '分类', import: '学校导入',
+}
+
+export const ADMIN_LOG_ACTION_TEXT: Record<components['schemas']['AdminLogItem']['action'], string> = {
+  approve: '通过', reject: '驳回', ban: '封禁', unban: '解封', revoke_cert: '撤销认证',
+  force_off: '强制下架', restore: '恢复', dismiss: '误报放行', delete_product: '删除商品',
+  school_create: '新建学校', school_update: '更新学校', category_create: '新建分类',
+  category_update: '更新分类', import_schools: '导入学校',
 }
 
 // ---- 交易域（b3 · 契约 0.4.0；中文仅展示映射，不得改写枚举值） ----

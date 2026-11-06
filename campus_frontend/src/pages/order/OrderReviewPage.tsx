@@ -1,19 +1,27 @@
 import { Button, Input, Rate, Result } from 'antd'
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { getOrder, reviewOrder } from '../../api/orders'
 import { ApiError } from '../../api/http'
 import { OrderStatusTag } from '../../components/OrderStatusTag'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
-import { useAuthPhase, useAuthStore } from '../../stores/authStore'
+import { useAuthPhase, useAuthStore, usePrivacyReadAllowed } from '../../stores/authStore'
 import type { OrderDetail } from '../../types'
 import { errorMessage, extractFieldErrors, isTokenInvalidError } from '../../utils/apiError'
+import { errorText } from '../../utils/errors'
 import { formatDateTime, formatPrice } from '../../utils/format'
 import { validateReviewContentOptional } from '../../utils/validators'
 import './order.css'
 
 const CONTENT_MAX = 500
+
+function needsReviewValidationNotice(fields: Record<string, string>): boolean {
+  const keys = Object.keys(fields)
+  return keys.length === 0 || keys.some((key) =>
+    !['rating', 'content'].includes(key) || !fields[key].trim(),
+  )
+}
 
 /**
  * 订单评价页（/orders/:id/review）：
@@ -22,6 +30,8 @@ const CONTENT_MAX = 500
  */
 export function OrderReviewPage() {
   const phase = useAuthPhase()
+  const privacyAllowed = usePrivacyReadAllowed()
+  const identityVersion = useAuthStore((state) => state.identityVersion)
   const location = useLocation()
   const { id } = useParams()
 
@@ -45,12 +55,13 @@ export function OrderReviewPage() {
     )
   }
 
-  return <OrderReview key={orderId} orderId={orderId} />
+  if (!privacyAllowed) return <Result status="warning" title="浏览器缓存控制器未验证" subTitle="请停止读取并关闭此页面，在安全环境重开。" />
+  return <OrderReview key={`${identityVersion}-${orderId}`} orderId={orderId} />
 }
 
 /** 评价窗口态：completed+未评 可评；其余分别文案 */
-function reviewBlockReason(order: OrderDetail, currentUserId: number | null): string | null {
-  if (order.buyer.id !== currentUserId) {
+function reviewBlockReason(order: OrderDetail): string | null {
+  if (order.viewer_role !== 'buyer') {
     return 'NOT_BUYER'
   }
   if (order.review != null) {
@@ -62,14 +73,37 @@ function reviewBlockReason(order: OrderDetail, currentUserId: number | null): st
   return null
 }
 
+type ReviewLoadState = { order: OrderDetail | null; loading: boolean; notFound: boolean; error: string | null }
+type ReviewLoadAction = { type: 'start' | 'notFound' | 'invalidIdentity' } | { type: 'success'; order: OrderDetail } | { type: 'failure'; error: string }
+function reviewLoadReducer(state: ReviewLoadState, action: ReviewLoadAction): ReviewLoadState {
+  switch (action.type) {
+    case 'start': return { ...state, loading: true, notFound: false, error: null }
+    case 'success': return { order: action.order, loading: false, notFound: false, error: null }
+    case 'notFound': return { order: null, loading: false, notFound: true, error: null }
+    case 'invalidIdentity': return { order: null, loading: false, notFound: false, error: null }
+    case 'failure': return { order: null, loading: false, notFound: false, error: action.error }
+  }
+}
+
+// 同一页面的读取与提交共用世代；切号、路由卸载或新请求都会使旧回包失效。
+function createReviewRequestScope(identity: () => number) {
+  const owner = identity()
+  let generation = 0
+  return {
+    invalidate: () => { generation += 1 },
+    next: () => {
+      const request = ++generation
+      return () => generation === request && identity() === owner
+    },
+  }
+}
+
 function OrderReview({ orderId }: { orderId: number }) {
   const navigate = useNavigate()
-  const currentUser = useAuthStore((s) => s.user)
 
-  const [order, setOrder] = useState<OrderDetail | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [notFound, setNotFound] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [{ order, loading, notFound, error }, dispatchLoad] = useReducer(reviewLoadReducer, {
+    order: null, loading: true, notFound: false, error: null,
+  })
 
   const [rating, setRating] = useState(0)
   const [content, setContent] = useState('')
@@ -77,31 +111,36 @@ function OrderReview({ orderId }: { orderId: number }) {
   const [contentError, setContentError] = useState<string | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const submitLock = useRef(false)
+  const [scope] = useState(() => createReviewRequestScope(() => useAuthStore.getState().identityVersion))
 
   const load = useCallback((): void => {
+    const current = scope.next()
+    dispatchLoad({ type: 'start' })
     getOrder(orderId)
       .then((data) => {
-        setOrder(data)
+        if (current()) dispatchLoad({ type: 'success', order: data })
       })
       .catch((err: unknown) => {
+        if (!current()) return
         if (err instanceof ApiError && err.code === 9002) {
-          setNotFound(true)
-        } else if (!isTokenInvalidError(err)) {
-          setError(errorMessage(err, '订单加载失败，请稍后重试'))
+          dispatchLoad({ type: 'notFound' })
+        } else if (isTokenInvalidError(err)) {
+          dispatchLoad({ type: 'invalidIdentity' })
+        } else {
+          dispatchLoad({ type: 'failure', error: errorMessage(err, '订单加载失败，请稍后重试') })
         }
       })
-      .finally(() => {
-        setLoading(false)
-      })
-  }, [orderId])
+  }, [orderId, scope])
 
   useEffect(() => {
     load()
-  }, [load])
+    return () => scope.invalidate()
+  }, [load, scope])
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault()
-    if (submitting) return
+    if (submitLock.current || submitting || loading || !order || reviewBlockReason(order) != null) return
     // rating 1–5 必填（客户端预检）；content ≤500
     if (rating < 1 || rating > 5) {
       setRatingError('请先选择 1–5 星评分')
@@ -115,30 +154,36 @@ function OrderReview({ orderId }: { orderId: number }) {
     setRatingError(null)
     setContentError(null)
     setFormError(null)
+    submitLock.current = true
+    const current = scope.next()
     setSubmitting(true)
     reviewOrder(orderId, {
       rating,
-      ...(content.trim() !== '' ? { content: content } : {}),
+      ...(content !== '' ? { content } : {}),
     })
       .then(() => {
-        navigate(`/orders/${orderId}`, { replace: true })
+        if (current()) navigate(`/orders/${orderId}`, { replace: true })
       })
       .catch((err: unknown) => {
-        if (err instanceof ApiError && err.code === 9001) {
+        if (!current()) return
+        if (err instanceof ApiError && err.code === 9001 && (err.status == null || err.status < 500)) {
           const fields = extractFieldErrors(err) ?? {}
           if (fields.rating != null) setRatingError(fields.rating)
           if (fields.content != null) setContentError(fields.content)
+          if (needsReviewValidationNotice(fields)) setFormError('提交信息有误，请检查后重试')
         } else if (err instanceof ApiError && err.code === 4001) {
           // 评价期已过：终态提示（区分于状态冲突）
           setFormError('评价期已过：订单完成已超过 30 天，无法再提交评价')
         } else if (err instanceof ApiError && err.code === 9003) {
-          setFormError(err.message || '该订单已评价过，或当前状态不允许评价')
+          setFormError(errorText({ operation: 'reviewOrder', status: err.status, code: err.code,
+            message: err.message, role: useAuthStore.getState().user?.role }))
+          if (err.status === 409) { submitLock.current = false; setSubmitting(false); load() }
         } else if (!isTokenInvalidError(err)) {
           setFormError(errorMessage(err, '评价提交失败，请稍后重试'))
         }
       })
       .finally(() => {
-        setSubmitting(false)
+        if (current()) { submitLock.current = false; setSubmitting(false) }
       })
   }
 
@@ -159,11 +204,12 @@ function OrderReview({ orderId }: { orderId: number }) {
     )
   }
 
-  const blockReason = order ? reviewBlockReason(order, currentUser?.id ?? null) : null
+  const blockReason = order ? reviewBlockReason(order) : null
 
   return (
     <div className="page-container">
       <PageHeader title="评价订单" description="评价卖家本次交易；一单一评，提交后不可修改" />
+      <p>订单操作需双方满足订单所属学校的认证条件；条件满足且订单状态允许时可重试</p>
 
       <StateView
         loading={loading}
@@ -200,9 +246,9 @@ function OrderReview({ orderId }: { orderId: number }) {
                 <span className="order-detail__no">{formatDateTime(order.created_at)}</span>
               </div>
               <p className="order-detail__product-title">
-                {order.product?.title ?? '商品信息已删除'} · {formatPrice(order.amount)}
+                {order.product.title ?? '历史快照不可用'} · {formatPrice(order.amount)}
               </p>
-              <p className="product-detail__seller-sub">评价对象（卖家）：{order.seller.display_name}</p>
+              <p className="product-detail__seller-sub">评价对象：卖家</p>
             </section>
 
             <form className="order-review__form" onSubmit={handleSubmit} noValidate>
@@ -236,23 +282,19 @@ function OrderReview({ orderId }: { orderId: number }) {
                   id="review-content"
                   rows={4}
                   value={content}
-                  maxLength={CONTENT_MAX}
-                  showCount
                   onChange={(e) => {
                     setContent(e.target.value)
                     setContentError(null)
                   }}
                   aria-invalid={contentError ? true : undefined}
                   aria-describedby={
-                    contentError ? 'review-content-error' : 'review-content-hint'
+                    contentError ? 'review-content-hint review-content-error' : 'review-content-hint'
                   }
                   status={contentError ? 'error' : undefined}
                 />
-                {!contentError && (
-                  <p id="review-content-hint" className="form-field__hint">
-                    0–{CONTENT_MAX} 字符，可描述商品成色与交易体验
-                  </p>
-                )}
+                <p id="review-content-hint" className="form-field__hint">
+                  0–{CONTENT_MAX} 字符（{Array.from(content).length}/{CONTENT_MAX}），可描述商品成色与交易体验。请勿填写个人敏感信息。
+                </p>
                 {contentError && (
                   <p id="review-content-error" className="form-field__error" role="alert">
                     {contentError}

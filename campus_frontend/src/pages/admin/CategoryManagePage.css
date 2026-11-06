@@ -1,0 +1,3 @@
+.category-manage { display: grid; gap: var(--space-4); min-width: 0; }
+.category-manage > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.category-manage button:focus-visible, .category-manage .ant-table-content:focus-visible { outline: var(--focus-outline); outline-offset: var(--focus-offset); }

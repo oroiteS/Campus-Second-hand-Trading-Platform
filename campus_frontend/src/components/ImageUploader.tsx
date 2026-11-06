@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { uploadImage } from '../api/uploads'
 import { errorMessage, isTokenInvalidError } from '../utils/apiError'
 import { UPLOAD_MAX_MB, validateUploadFile } from '../utils/validators'
@@ -21,6 +21,12 @@ interface ImageUploaderProps {
 /** 图片张数上限（契约 image_ids minItems 1 / maxItems 9） */
 export const MAX_PRODUCT_IMAGES = 9
 
+function ImagePreview({ image, index }: { image: UploadedImage; index: number }) {
+  const [failed, setFailed] = useState(false)
+  if (failed) return <span className="image-uploader__placeholder">图片暂不可用</span>
+  return <img src={image.url} alt={`商品图 ${index + 1}`} loading="lazy" decoding="async" onError={() => setFailed(true)} />
+}
+
 /**
  * 发布/编辑共用多图上传器：
  * - 预览网格 + 删除 + 上限 9 禁加 + 张数计数（x/9，aria-live）；
@@ -38,25 +44,35 @@ export function ImageUploader({
   const [error, setError] = useState<string | null>(null)
   const [retryFile, setRetryFile] = useState<File | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const epochRef = useRef(0)
+  useEffect(() => {
+    epochRef.current += 1
+    return () => { epochRef.current += 1 }
+  }, [])
 
   const atLimit = images.length >= MAX_PRODUCT_IMAGES
   const lockAll = disabled || uploading
 
   async function upload(file: File): Promise<void> {
+    const epoch = epochRef.current
     setUploading(true)
     onUploadingChange?.(true)
     setError(null)
     try {
       const imageRef = await uploadImage(file, 'product')
+      if (epoch !== epochRef.current) return
       onChange([...images, { id: imageRef.id, url: imageRef.url }])
       setRetryFile(null)
     } catch (err) {
+      if (epoch !== epochRef.current) return
       if (!isTokenInvalidError(err)) {
         setError(errorMessage(err, '图片上传失败，请重试'))
       }
     } finally {
-      setUploading(false)
-      onUploadingChange?.(false)
+      if (epoch === epochRef.current) {
+        setUploading(false)
+        onUploadingChange?.(false)
+      }
     }
   }
 
@@ -90,12 +106,7 @@ export function ImageUploader({
         <ul className="image-uploader__grid" aria-label="已上传图片列表（序号即展示顺序）">
           {images.map((image, index) => (
             <li key={image.id} className="image-uploader__item">
-              <img
-                src={image.url}
-                alt={`商品图 ${index + 1}`}
-                loading="lazy"
-                decoding="async"
-              />
+              <ImagePreview key={image.url} image={image} index={index} />
               <span className="image-uploader__order" aria-hidden="true">
                 {index + 1}
               </span>

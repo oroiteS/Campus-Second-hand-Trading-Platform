@@ -1,8 +1,10 @@
 import dayjs from 'dayjs'
+import { useAuthStore } from '../../stores/authStore'
 import type {
   OrderCreateInput,
   OrderDetail,
   OrderListQuery,
+  OrderReview,
   OrderStatus,
   OrderStatusLogItem,
   OrderSummary,
@@ -16,7 +18,6 @@ import type {
   UserSummary,
 } from '../../types'
 import { delay } from '../../utils/delay'
-import { ORDER_STATUS_TEXT } from '../../utils/statusText'
 import { ApiError } from '../http'
 import { paginate } from './paginate'
 import {
@@ -25,25 +26,27 @@ import {
   findProductByTitle,
   requireVerifiedStudentFor,
   setTradingBuyer,
-  toProductSummary,
 } from './products'
 import {
   MOCK_ACCOUNTS,
   MOCK_SELLERS,
   creditScoreOf,
+  requireMockCurrentUser,
+  requireVerifiedSession,
+  lookupProfileForPublic,
   reviewsByUser,
   toUserSummary,
 } from './users'
 
 /**
- * 交易域 mock（orders tag 8 接口，契约 0.4.0 字段级同构）。
+ * 交易域 mock（orders tag 8 接口，消费冻结契约 0.6.0）。
  *
  * 订单池种子覆盖五状态 × 买卖两视角（演示账号 student02 / id 1002）：
  * - 买家视角：pending_payment / paid / completed（未评 / 已评 / 超窗）/ cancelled / closed；
  * - 卖家视角：pending_payment / paid / completed（等待买家评价）/ cancelled / closed。
  *
- * 订单内商品快照为**实时关联查询**（契约口径）：响应时经 toProductSummary 生成，
- * 商品删除 → product: null；下单锁定 / 取消回架 / 完成转售均直接联动商品池。
+ * 新订单保存不可变匿名商品快照；旧种子不可用时不从当前商品回填。
+ * 下单锁定 / 取消回架 / 完成转售仍联动商品权威池。
  *
  * 支付链路（AC-11 口径）：pay-intent 创建 pending 支付记录 → pay-status **查询即推进**
  * （首查置 paid、订单转 paid、写流水；已 paid 幂等；未发起支付 → 9003 不自动补建）。
@@ -53,21 +56,31 @@ import {
 
 const QR_CONTENT = '校园二手交易平台模拟支付：本二维码不具备真实支付能力'
 
+/** 延时 mock 在执行时不得借用切换后的账号。 */
+function captureIdentity(): () => void {
+  const version = useAuthStore.getState().identityVersion
+  return () => {
+    if (useAuthStore.getState().identityVersion !== version) throw new ApiError(-1, '请求已失效', null)
+  }
+}
+
 /** 支付超时窗口（分钟；契约 OrderDetail.pay_deadline = created_at + 30 分钟） */
 const PAY_TIMEOUT_MINUTES = 30
 
 /** 评价窗口（天；REVIEW_WINDOW_DAYS 联调默认 30） */
 const REVIEW_WINDOW_DAYS = 30
 
-const SCHOOL_ID = 1
+const ORDER_CONFLICT_MESSAGE = '订单当前不可操作，请稍后刷新重试'
 
 /** 订单池内部形态（响应时逐字段映射为契约 OrderSummary / OrderDetail） */
-interface MockOrder {
+export interface MockOrder {
   id: number
   orderNo: string
   status: OrderStatus
   amount: number
   productId: number
+  schoolId: number
+  snapshot: OrderSummary['product']
   buyerId: number
   sellerId: number
   dealPlace: string | null
@@ -88,6 +101,44 @@ interface MockOrder {
 }
 
 const ORDERS: MockOrder[] = []
+// 模拟的每单独立字节副本；绝不在订单 JSON 中交付 data URI。
+const ORDER_COVERS = new Map<number, string>()
+const coverPath = (id: number) => `/api/images/order-covers/${id}`
+function copyCover(id: number, source: string): boolean {
+  // 只接受本地 mock 图，绝不跟随商品 URL 发网络请求。
+  if (!/^data:image\/(?:png|jpeg|gif|webp|svg\+xml)[;,]/i.test(source)) return false
+  ORDER_COVERS.set(id, source)
+  return true
+}
+
+/** 仅模拟展示桥：已交付的 data URI 无法撤回，不代表真实源站鉴权。 */
+export function mockReadOrderCover(path: string): Promise<string> {
+  const checkIdentity = captureIdentity()
+  return delay(100).then(() => {
+    checkIdentity()
+    const user = requireVerifiedSession()
+    const match = /^\/api\/images\/order-covers\/([1-9][0-9]*)$/.exec(path)
+    const id = match ? Number(match[1]) : NaN
+    if (user.role !== 'student' || !Number.isSafeInteger(id)) throw new ApiError(9002, '图片不存在', null, 404)
+    const order = ORDERS.find((item) => item.id === id && (item.buyerId === user.id || item.sellerId === user.id))
+    const bytes = order && ORDER_COVERS.get(id)
+    if (!bytes) throw new ApiError(9002, '图片不存在', null, 404)
+    return bytes
+  })
+}
+
+/** 仅供缺图场景测试，模拟已保存文件丢失。 */
+export function removeMockOrderCoverForTest(id: number): void { ORDER_COVERS.delete(id) }
+export function allMockOrders(): readonly MockOrder[] { return ORDERS }
+
+/** 管理统计直接读取订单权威池。 */
+export function orderCountOf(userId: number): number {
+  return ORDERS.filter((order) => order.buyerId === userId || order.sellerId === userId).length
+}
+export function activeOrderCountOf(productId: number): number {
+  return ORDERS.filter((order) => order.productId === productId &&
+    (order.status === 'pending_payment' || order.status === 'paid')).length
+}
 
 let orderSeed = 1100
 
@@ -139,27 +190,27 @@ function logItem(
   note: string,
   at: dayjs.Dayjs,
 ): OrderStatusLogItem {
+  void operatorId
+  void note
   return {
     from_status: fromStatus,
     to_status: toStatus,
-    operator: userSummaryById(operatorId),
-    note,
+    operator: { label: '操作方不可确定' },
+    note: '订单状态已更新',
     created_at: at.format('YYYY-MM-DDTHH:mm:ssZ'),
   }
 }
 
 /** 订单概要（契约 OrderSummary：商品快照实时关联，deleted → null） */
 function toOrderSummary(order: MockOrder): OrderSummary {
-  const product = findProduct(order.productId)
+  const viewer = requireMockCurrentUser()
   return {
     id: order.id,
     order_no: order.orderNo,
     status: order.status,
     amount: order.amount,
-    product:
-      product && product.status !== 'deleted' ? toProductSummary(product) : null,
-    buyer: userSummaryById(order.buyerId),
-    seller: userSummaryById(order.sellerId),
+    product: structuredClone(order.snapshot),
+    viewer_role: viewer.id === order.buyerId ? 'buyer' : 'seller',
     created_at: order.createdAt,
   }
 }
@@ -180,7 +231,15 @@ function toOrderDetail(order: MockOrder): OrderDetail {
           paid_at: order.payment.paidAt,
         }
       : null,
-    review: order.review ? { ...order.review } : null,
+    review: order.review ? {
+      id: order.review.id,
+      order_id: order.id,
+      rating: order.review.rating,
+      content: order.review.content ?? null,
+      reviewer: { label: '买家' },
+      created_at: order.review.created_at,
+      product_title: order.snapshot.title,
+    } : null,
   }
 }
 
@@ -278,9 +337,9 @@ const SEEDS: SeedSpec[] = [
 ]
 
 /**
- * 订单种子装配：按标题定位商品池商品并联动其状态（快照实时查询口径下，
+ * 订单种子装配：按标题定位商品池商品并联动其状态；指定新单保存快照，旧单不可用。
  * 商品状态即订单生命周期的商品侧投影：pending/paid → trading、completed → sold、
- * cancelled/closed → on_sale）。
+ * cancelled/closed → on_sale。
  */
 function initOrders(): void {
   const now = dayjs()
@@ -359,12 +418,17 @@ function initOrders(): void {
       }
     }
 
+    const hasSeedCover = seed.id === 1001 && !!product.images[0] && copyCover(seed.id, product.images[0].url)
     ORDERS.push({
       id: seed.id,
       orderNo: generateOrderNo(createdAt),
       status: seed.status,
       amount: product.price,
       productId: product.id,
+      schoolId: product.schoolId,
+      snapshot: hasSeedCover
+        ? { snapshot_state: 'available', title: product.title, condition: product.condition, cover: { url: coverPath(seed.id) } }
+        : { snapshot_state: 'unavailable', title: null, condition: null, cover: null },
       buyerId: seed.buyerId,
       sellerId: seed.sellerId,
       dealPlace: seed.dealPlace,
@@ -400,14 +464,28 @@ initOrders()
 
 /** 交易域准入：认证学生（管理员无交易能力 → 9003，与契约复用矩阵一致） */
 function requireTrader(action: string) {
-  return requireVerifiedStudentFor(action)
+  try { return requireVerifiedStudentFor(action) } catch (error) {
+    if (error instanceof ApiError && error.code === 9003 &&
+        ['发起支付', '查询支付', '确认完成', '取消订单', '评价'].includes(action)) {
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
+    }
+    throw error
+  }
+}
+
+function requireOrderWritable(order: MockOrder, payment = false): void {
+  const participants = [lookupProfileForPublic(order.buyerId), lookupProfileForPublic(order.sellerId)]
+  if (participants.some((profile) => !profile || profile.auth_status !== 'approved' || profile.school?.id !== order.schoolId)) {
+    throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
+  }
+  if (payment && findProduct(order.productId)?.forcedOff) throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
 }
 
 /** 订单解析：仅买卖双方可见；不存在 / 非双方 → 404/9002（防探测，不区分） */
 function findOrderForViewer(id: number, userId: number): MockOrder {
   const order = ORDERS.find((item) => item.id === id)
   if (!order || (order.buyerId !== userId && order.sellerId !== userId)) {
-    throw new ApiError(9002, '订单不存在', null)
+    throw new ApiError(9002, '订单不存在', null, 404)
   }
   return order
 }
@@ -416,36 +494,54 @@ function findOrderForViewer(id: number, userId: number): MockOrder {
 function findOrderForBuyer(id: number, userId: number): MockOrder {
   const order = ORDERS.find((item) => item.id === id)
   if (!order || order.buyerId !== userId) {
-    throw new ApiError(9002, '订单不存在', null)
+    throw new ApiError(9002, '订单不存在', null, 404)
   }
   return order
+}
+
+/** 使用序列化后十进制数字判断是否为整数分，不经二进制浮点舍入。 */
+function isWholeCent(value: number): boolean {
+  const match = /^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(String(value))
+  if (!match) return false
+  const digits = BigInt(`${match[1]}${match[2] ?? ''}`)
+  const scale = (match[2]?.length ?? 0) - Number(match[3] ?? 0) - 2
+  return scale <= 0 || digits % (10n ** BigInt(scale)) === 0n
 }
 
 /** 校验创建订单请求体（契约 3.0 字段校验对照表；9001 data.fields 字段级） */
 function validateOrderInput(body: OrderCreateInput): void {
   const fields: Record<string, string> = {}
-  if (body.deal_place != null && body.deal_place.length > 50) {
+  const price = body.expected_price
+  if (typeof price !== 'number' || !Number.isFinite(price) || price < 0.01 || price > 99999.99 || !isWholeCent(price)) {
+    fields.expected_price = '请提供有效的确认价格'
+  }
+  if (body.deal_place != null && (typeof body.deal_place !== 'string' || Array.from(body.deal_place).length > 50)) {
     fields.deal_place = '交易地点不得超过 50 字符'
   }
-  if (body.buyer_remark != null && body.buyer_remark.length > 200) {
+  if (body.buyer_remark != null && (typeof body.buyer_remark !== 'string' || Array.from(body.buyer_remark).length > 200)) {
     fields.buyer_remark = '买家备注不得超过 200 字符'
   }
   if (Object.keys(fields).length > 0) {
-    throw new ApiError(9001, '参数校验失败', { fields })
+    throw new ApiError(9001, '参数校验失败', { fields }, 422)
   }
 }
 
 /** 校验评价请求体（rating 1–5 必填、content ≤500；9001 data.fields） */
 function validateReviewInput(body: ReviewCreateInput): void {
+  if (body == null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ApiError(9001, '参数校验失败', { fields: { body: '请提供有效的请求体' } }, 422)
+  }
   const fields: Record<string, string> = {}
   if (!Number.isInteger(body.rating) || body.rating < 1 || body.rating > 5) {
     fields.rating = '评分须为 1–5 的整数'
   }
-  if (body.content != null && body.content.length > 500) {
+  if (body.content != null && typeof body.content !== 'string') {
+    fields.content = '评价内容须为字符串'
+  } else if (body.content != null && Array.from(body.content).length > 500) {
     fields.content = '评价内容不得超过 500 字符'
   }
   if (Object.keys(fields).length > 0) {
-    throw new ApiError(9001, '参数校验失败', { fields })
+    throw new ApiError(9001, '参数校验失败', { fields }, 422)
   }
 }
 
@@ -457,27 +553,45 @@ function validateReviewInput(body: ReviewCreateInput): void {
  * 已被锁定 / 已售 / 已下架）→ 自家商品 9003 → 字段 9001。
  */
 export function mockCreateOrder(body: OrderCreateInput): Promise<OrderDetail> {
+  const checkIdentity = captureIdentity()
   return delay(500).then(() => {
+    checkIdentity()
     const user = requireTrader('下单')
+    let request: unknown
+    try { request = JSON.parse(JSON.stringify(body)) } catch { request = null }
+    if (!request || typeof request !== 'object' || Array.isArray(request)) {
+      throw new ApiError(9001, '参数校验失败', { fields: { body: '请提供有效的请求体' } }, 422)
+    }
+    body = request as OrderCreateInput
+    if (!Number.isInteger(body.product_id)) {
+      throw new ApiError(9001, '参数校验失败', { fields: { product_id: '请提供有效的商品 ID' } }, 422)
+    }
     const product = findProduct(body.product_id)
-    if (!product || product.status === 'deleted' || user.school?.id !== SCHOOL_ID) {
-      throw new ApiError(9002, '商品不存在', null)
+    if (!product || product.status === 'deleted' || user.school?.id !== product.schoolId) {
+      throw new ApiError(9002, '商品不存在', null, 404)
     }
     if (product.status === 'trading') {
-      throw new ApiError(3001, '商品已被锁定，请稍后重试', null)
+      throw new ApiError(3001, '商品已被锁定，请稍后重试', null, 409)
     }
     if (product.status === 'sold') {
-      throw new ApiError(3001, '商品已售出，无法下单', null)
+      throw new ApiError(3001, '商品已售出，无法下单', null, 409)
     }
     if (product.status === 'off_sale') {
-      throw new ApiError(3001, '商品已下架，无法下单', null)
+      throw new ApiError(3001, '商品已下架，无法下单', null, 409)
     }
     if (product.sellerId === user.id) {
-      throw new ApiError(9003, '不能购买自己发布的商品', null)
+      throw new ApiError(9003, '不能购买自己发布的商品', null, 409)
     }
     // 字段校验在状态检查之后（对齐后端 order_service.create 校验链顺序，
     // b2 收藏先例：自家商品 + 非法字段 → 9003 而非 9001）
     validateOrderInput(body)
+    if (body.expected_price !== product.price) {
+      throw new ApiError(9003, '商品价格已变化，请刷新后重新确认', null, 409)
+    }
+    const cover = product.images[0]
+    if (!cover) throw new ApiError(9004, '商品封面暂不可用', null, 503)
+    const id = orderSeed + 1
+    if (!copyCover(id, cover.url)) throw new ApiError(9004, '商品封面暂不可用', null, 503)
     const now = dayjs()
     const order: MockOrder = {
       id: nextOrderId(),
@@ -485,6 +599,8 @@ export function mockCreateOrder(body: OrderCreateInput): Promise<OrderDetail> {
       status: 'pending_payment',
       amount: product.price,
       productId: product.id,
+      schoolId: product.schoolId,
+      snapshot: { snapshot_state: 'available', title: product.title, condition: product.condition, cover: { url: coverPath(id) } },
       buyerId: user.id,
       sellerId: product.sellerId,
       dealPlace: body.deal_place ?? null,
@@ -506,7 +622,9 @@ export function mockCreateOrder(body: OrderCreateInput): Promise<OrderDetail> {
 
 /** GET /api/orders：订单列表（role 视角 + status 筛选，created_at 倒序分页） */
 export function mockListOrders(query: OrderListQuery): Promise<Paginated<OrderSummary>> {
+  const checkIdentity = captureIdentity()
   return delay(350).then(() => {
+    checkIdentity()
     const user = requireTrader('查看订单')
     const role = query.role ?? 'bought'
     let items = ORDERS.filter((order) =>
@@ -523,7 +641,9 @@ export function mockListOrders(query: OrderListQuery): Promise<Paginated<OrderSu
 
 /** GET /api/orders/{id}：订单详情与状态时间线（买卖双方） */
 export function mockGetOrder(id: number): Promise<OrderDetail> {
+  const checkIdentity = captureIdentity()
   return delay(400).then(() => {
+    checkIdentity()
     const user = requireTrader('查看订单')
     const order = findOrderForViewer(id, user.id)
     return toOrderDetail(order)
@@ -535,15 +655,14 @@ export function mockGetOrder(id: number): Promise<OrderDetail> {
  * 创建（或复用）pending 支付记录并返回固定文案二维码内容）。
  */
 export function mockPayIntent(id: number, channel: PaymentChannel = 'wechat'): Promise<PayIntentData> {
+  const checkIdentity = captureIdentity()
   return delay(400).then(() => {
+    checkIdentity()
     const user = requireTrader('发起支付')
     const order = findOrderForBuyer(id, user.id)
+    requireOrderWritable(order, true)
     if (order.status !== 'pending_payment') {
-      throw new ApiError(
-        9003,
-        `订单当前状态为${ORDER_STATUS_TEXT[order.status]}，不允许重复发起支付`,
-        null,
-      )
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
     }
     if (order.payment == null) {
       order.payment = {
@@ -570,14 +689,17 @@ export function mockPayIntent(id: number, channel: PaymentChannel = 'wechat'): P
  * pending_payment 查询即推进（支付记录置 paid、订单转 paid、写流水）；已 paid 幂等返回。
  */
 export function mockPayStatus(id: number): Promise<PayStatusData> {
+  const checkIdentity = captureIdentity()
   return delay(200).then(() => {
+    checkIdentity()
     const user = requireTrader('查询支付')
     const order = findOrderForBuyer(id, user.id)
+    requireOrderWritable(order, true)
     if (order.status === 'cancelled' || order.status === 'closed') {
-      throw new ApiError(9003, '订单当前状态不允许查询支付', null)
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
     }
     if (order.payment == null) {
-      throw new ApiError(9003, '请先发起支付', null)
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
     }
     if (order.status === 'pending_payment') {
       // 查询即推进（同一事务语义在 mock 中表现为同步连续变更）
@@ -598,20 +720,17 @@ export function mockPayStatus(id: number): Promise<PayStatusData> {
 
 /** POST /api/orders/{id}/complete：确认交易完成（仅买家、仅 paid；商品转 sold） */
 export function mockCompleteOrder(id: number): Promise<OrderDetail> {
+  const checkIdentity = captureIdentity()
   return delay(450).then(() => {
+    checkIdentity()
     const user = requireTrader('确认完成')
     const order = findOrderForBuyer(id, user.id)
+    requireOrderWritable(order)
     if (order.status === 'completed') {
-      throw new ApiError(9003, '订单已完成，请勿重复确认', null)
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
     }
     if (order.status !== 'paid') {
-      throw new ApiError(
-        9003,
-        order.status === 'pending_payment'
-          ? `订单当前状态为${ORDER_STATUS_TEXT[order.status]}，确认完成前须先完成支付`
-          : `订单当前状态为${ORDER_STATUS_TEXT[order.status]}，不允许确认完成`,
-        null,
-      )
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
     }
     const now = dayjs()
     order.status = 'completed'
@@ -632,14 +751,17 @@ export function mockCompleteOrder(id: number): Promise<OrderDetail> {
  * 商品均回 on_sale。
  */
 export function mockCancelOrder(id: number): Promise<OrderDetail> {
+  const checkIdentity = captureIdentity()
   return delay(450).then(() => {
+    checkIdentity()
     const user = requireTrader('取消订单')
     const order = findOrderForBuyer(id, user.id)
+    requireOrderWritable(order)
     if (order.status === 'completed') {
-      throw new ApiError(9003, '订单已完成，无法取消', null)
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
     }
     if (order.status === 'cancelled' || order.status === 'closed') {
-      throw new ApiError(9003, '订单已取消或已关闭，无法重复取消', null)
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
     }
     const now = dayjs()
     const wasPaid = order.status === 'paid'
@@ -654,7 +776,7 @@ export function mockCancelOrder(id: number): Promise<OrderDetail> {
     }
     const product = findProduct(order.productId)
     if (product) {
-      product.status = 'on_sale'
+      product.status = product.forcedOff ? 'off_sale' : 'on_sale'
       setTradingBuyer(product.id, null)
     }
     return toOrderDetail(order)
@@ -667,21 +789,24 @@ export function mockCancelOrder(id: number): Promise<OrderDetail> {
  * （9001 data.fields）→ 一单一评（9003）→ 完成超窗（4001）；
  * 写评价 + 重算卖家信誉分（AVG 两位小数）联动评价存储与静态底值。
  */
-export function mockReviewOrder(id: number, body: ReviewCreateInput): Promise<ReviewItem> {
+export function mockReviewOrder(id: number, body: ReviewCreateInput): Promise<OrderReview> {
+  const checkIdentity = captureIdentity()
   return delay(450).then(() => {
+    checkIdentity()
     const user = requireTrader('评价')
     const order = findOrderForBuyer(id, user.id)
+    requireOrderWritable(order)
     if (order.status !== 'completed') {
-      throw new ApiError(9003, '订单完成后才能评价', null)
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
     }
     validateReviewInput(body)
     if (order.review != null) {
-      throw new ApiError(9003, '该订单已评价过', null)
+      throw new ApiError(9003, ORDER_CONFLICT_MESSAGE, null, 409)
     }
     if (order.completedAt != null) {
       const deadline = dayjs(order.completedAt).add(REVIEW_WINDOW_DAYS, 'day')
       if (dayjs().isAfter(deadline)) {
-        throw new ApiError(4001, '评价期已过', null)
+        throw new ApiError(4001, '评价期已过', null, 409)
       }
     }
     const product = findProduct(order.productId)
@@ -708,6 +833,7 @@ export function mockReviewOrder(id: number, body: ReviewCreateInput): Promise<Re
     if (seller) {
       seller.credit_score = creditScoreOf(seller)
     }
-    return { ...review }
+    return { id: review.id, order_id: order.id, rating: review.rating, content: review.content ?? null,
+      reviewer: { label: '买家' }, created_at: review.created_at, product_title: order.snapshot.title }
   })
 }

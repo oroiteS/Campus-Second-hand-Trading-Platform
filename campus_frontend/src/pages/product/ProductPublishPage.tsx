@@ -215,7 +215,7 @@ function PublishForm({ editId }: PublishFormProps) {
     if (categoryId == null || condition == null) return // 预检已覆盖，此处仅为类型收窄
 
     const body: ProductCreateInput = {
-      title: title.trim(),
+      title,
       description,
       price: Number(price),
       original_price: originalPrice.trim() === '' ? null : Number(originalPrice),
@@ -443,15 +443,13 @@ function PublishFormBody(props: PublishFormBodyProps) {
             required
             aria-required="true"
             aria-invalid={errors.title ? true : undefined}
-            aria-describedby={errors.title ? 'publish-title-error' : 'publish-title-hint'}
+            aria-describedby={errors.title ? 'publish-title-hint publish-title-error' : 'publish-title-hint'}
             status={errors.title ? 'error' : undefined}
             autoComplete="off"
           />
-          {!errors.title && (
-            <p id="publish-title-hint" className="form-field__hint">
-              1–50 个字符
-            </p>
-          )}
+          <p id="publish-title-hint" className="form-field__hint">
+            1–50 个 Unicode 码点；请勿填写个人敏感信息。
+          </p>
           {errors.title && (
             <p id="publish-title-error" className="form-field__error" role="alert">
               {errors.title}
@@ -631,11 +629,12 @@ function PublishFormBody(props: PublishFormBodyProps) {
           className="form-field"
           role="group"
           aria-labelledby="publish-images-label"
-          aria-describedby={errors.image_ids ? 'publish-images-error' : undefined}
+          aria-describedby={errors.image_ids ? 'publish-images-hint publish-images-error' : 'publish-images-hint'}
         >
           <span className="form-field__label" id="publish-images-label">
             商品图片
           </span>
+          <p id="publish-images-hint" className="form-field__hint">原图及 EXIF 可能包含个人敏感信息，请检查后再上传。</p>
           <ImageUploader
             images={props.images}
             onChange={props.onImages}
