@@ -566,6 +566,7 @@ class TestConnectEstablishGuard:
         def _boom(user_id):
             raise RuntimeError("注入异常：自动 join 查询失败")
 
+        original_conversation_ids_of = cs.conversation_ids_of
         monkeypatch.setattr(cs, "conversation_ids_of", _boom)
         client = ws(alice)
         # 安全断开（拒连）：连接未建立，get_received 不可用，直读 queue
@@ -577,7 +578,10 @@ class TestConnectEstablishGuard:
         assert not any(ctx["user_id"] == alice["id"] for ctx in chat_ws._SID_CTX.values())
         assert fake_redis.get(f"chat:online:{alice['id']}") is None
         # 进程不崩：异常仅断当前连接，服务与同用户重连均正常
-        monkeypatch.undo()
+        # b5be 隔离卫生修正（a699ebf9 同理残留）：改回**只恢复 conversation_ids_of**
+        # ——monkeypatch.undo() 会连 autouse fake_redis 桩一并拆掉，其后重连的
+        # presence 路径触真实 Redis db4/7；只精确还原本用例注入的目标。
+        monkeypatch.setattr(cs, "conversation_ids_of", original_conversation_ids_of)
         assert ws(bob).is_connected()
         assert ws(alice).is_connected()
 
