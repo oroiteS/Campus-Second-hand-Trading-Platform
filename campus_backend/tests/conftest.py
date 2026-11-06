@@ -92,6 +92,22 @@ def _reset_behavior_breaker():
     behavior_service._reset_circuit_for_tests()
 
 
+@pytest.fixture(autouse=True)
+def _reset_ws_gate():
+    """隔离进程级 WS 出站门控状态（第 10 步）。
+
+    门控单例与注册表是进程级全局量：注册表/世代/dead_marks/关门集合/统计
+    跨用例残留会污染候选枚举与 epoch 断言。``reset_for_tests`` 仅 pytest
+    隔离调用（生产生命周期内世代绝不回退，R7）；收尾挂钩为覆盖式注册，
+    不在此清除。前后各复位一次（对齐 ``_reset_behavior_breaker`` 先例）。
+    """
+    from src.common.socketio import gate as ws_gate
+
+    ws_gate.reset_for_tests()
+    yield
+    ws_gate.reset_for_tests()
+
+
 @pytest.fixture()
 def client(app):
     return app.test_client()
