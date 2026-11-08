@@ -34,8 +34,14 @@ uv sync        # 仅恢复已声明依赖
 
 ## 启动
 
+XLSX 安全前提：应用进程首次导入解析器前必须注入精确字面
+`OPENPYXL_DEFUSEDXML=True`（[配置模板](<.env.example>)已列出）。缺省、其他值、
+依赖缺失或提前不安全导入均会使真实工厂拒绝启动；不能在请求中改环境补救。
+`TESTING` 与 `MIGRATION_WINDOW` 不绕过此检查，独立 shell 自检也不能替代应用进程门禁。
+下列启动、测试与迁移命令直接使用本树已就绪的虚拟环境，不触发依赖安装或同步。
+
 ```bash
-uv run python main.py          # host/port 来自 .env（HOST 固定 127.0.0.1）
+OPENPYXL_DEFUSEDXML=True .venv/bin/python -m main  # host/port 来自 .env（HOST 固定 127.0.0.1）
 ```
 
 骨架接口（契约 `docs/api/openapi.yaml` 0.1.0）：
@@ -144,16 +150,20 @@ EMBEDDING_LOCAL_ENABLED=true                              # 仅 auto 模式生�
 
 ```bash
 uv run ruff check .
-uv run pytest
+OPENPYXL_DEFUSEDXML=True .venv/bin/python -m pytest
 ```
 
 ## 数据库迁移（flask-migrate / Alembic）
 
+CLI 同样创建应用，必须在启动 CLI 的环境中提供精确开关；迁移窗口也不会跳过门禁。
+以下仅补充启动前提，不替代既有的迁移授权、停写与隔离核验。
+
 ```bash
-uv run flask --app main db upgrade              # 升级到最新版本
-uv run flask --app main db current              # 查看当前版本
-uv run flask --app main db revision -m "描述"   # 新增手写迁移
-uv run flask --app main db revision --autogenerate -m "描述"  # 自动比对模型
+export OPENPYXL_DEFUSEDXML=True
+.venv/bin/python -m flask --app main db upgrade              # 升级到最新版本
+.venv/bin/python -m flask --app main db current              # 查看当前版本
+.venv/bin/python -m flask --app main db revision -m "描述"   # 新增手写迁移
+.venv/bin/python -m flask --app main db revision --autogenerate -m "描述"  # 自动比对模型
 ```
 
 说明：
