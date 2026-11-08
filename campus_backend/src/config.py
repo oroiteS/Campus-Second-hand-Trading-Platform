@@ -154,6 +154,10 @@ class Config:
     DEBUG = False
     TESTING = False
 
+    # ---- XLSX 进程安全（精确字面；不容错、不在请求中更改第三方环境）----
+    # 缺失/非 "True" 由真实 app factory 门禁拒绝，不能假设 shell 自检已生效。
+    OPENPYXL_DEFUSEDXML = _env_str("OPENPYXL_DEFUSEDXML")
+
     # ---- MySQL（SQLAlchemy / Alembic）----
     MYSQL_HOST = _env_str("MYSQL_HOST", "127.0.0.1")
     MYSQL_PORT = _env_int("MYSQL_PORT", 3306)
