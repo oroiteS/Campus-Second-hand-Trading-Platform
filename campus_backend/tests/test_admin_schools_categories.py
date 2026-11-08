@@ -96,6 +96,38 @@ class TestSchoolCreate:
         assert (log.target_type, log.action) == ("school", "school_create")
 
 
+class TestSchoolNameConflict:
+    def test_only_exact_name_unique_key_is_classified(self):
+        from sqlalchemy.exc import IntegrityError
+
+        def error(*args):
+            return IntegrityError("statement", {}, Exception(*args))
+
+        table = School.__tablename__
+        assert school_service._is_school_name_conflict(
+            error(1062, f"Duplicate entry 'x' for key '{table}.name'")
+        )
+        assert school_service._is_school_name_conflict(
+            error(1062, "Duplicate entry 'x' for key 'name'")
+        )
+        assert not school_service._is_school_name_conflict(
+            error(1062, "Duplicate entry 'x' for key 'other.name'")
+        )
+        assert not school_service._is_school_name_conflict(
+            error(1452, "foreign key constraint fails")
+        )
+
+    def test_bad_campus_ownership_precedes_name_conflict(self, admin, school_fixtures):
+        with pytest.raises(ApiError) as exc:
+            school_service.admin_update_school(
+                AdminStub(admin["id"]), school_fixtures.multi.id,
+                {"name": school_fixtures.single.name, "multi_campus": True,
+                 "campuses": [{"id": school_fixtures.main_campus.id, "name": "主校区"}]},
+            )
+        assert exc.value.error.code == 9001
+        assert "campuses" in exc.value.data["fields"]
+
+
 class TestSchoolUpdateTransitions:
     def test_missing_school_404(self, admin):
         with pytest.raises(ApiError) as exc:

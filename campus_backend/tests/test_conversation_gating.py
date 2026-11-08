@@ -35,6 +35,66 @@ def _user(user_id: int) -> User:
     return db.session.get(User, user_id)
 
 
+def test_real_revoke_and_cross_school_recertification(
+    client, db_create_all, user_factory, school_fixtures, make_auth_header, png_upload
+):
+    """从首次认证建立历史，再撤证、异校审核及迁回；不直接伪造用户状态。"""
+    admin = user_factory(role="admin")
+    a, b = user_factory(), user_factory()
+    admin_headers = make_auth_header(admin["id"])
+
+    def approve(user, school_id, campus_id=None):
+        form = {"school_id": str(school_id), "real_name": "测试",
+                "student_no": user["student_no"], **png_upload()}
+        if campus_id is not None:
+            form["campus_id"] = str(campus_id)
+        response = client.post(
+            "/api/certification/applications", headers=make_auth_header(user["id"]),
+            data=form, content_type="multipart/form-data",
+        )
+        assert response.status_code == 200
+        application_id = response.get_json()["data"]["id"]
+        response = client.post(
+            f"/api/admin/certifications/{application_id}/review",
+            headers=admin_headers, json={"action": "approve"},
+        )
+        assert response.status_code == 200
+
+    for user in (a, b):
+        approve(user, school_fixtures.multi.id, school_fixtures.east.id)
+    response = client.post(
+        "/api/conversations", headers=make_auth_header(a["id"]), json={"peer_id": b["id"]}
+    )
+    assert response.status_code == 200
+    conversation_id = response.get_json()["data"]["id"]
+    assert client.post(
+        f"/api/admin/users/{b['id']}/certification/revoke", headers=admin_headers
+    ).status_code == 200
+    for user, expected in ((a, (404, 9002)), (b, (403, 1004))):
+        response = client.get(
+            f"/api/conversations/{conversation_id}/messages",
+            headers=make_auth_header(user["id"]),
+        )
+        assert (response.status_code, response.get_json()["code"]) == expected
+    approve(b, school_fixtures.single.id)
+    conversation = db.session.get(Conversation, conversation_id)
+    assert db.session.get(User, b["id"]).school_id == school_fixtures.single.id
+    assert conversation.invalidated_at is not None
+    timestamp = conversation.invalidated_at
+    assert client.post(
+        f"/api/admin/users/{b['id']}/certification/revoke", headers=admin_headers
+    ).status_code == 200
+    approve(b, school_fixtures.multi.id, school_fixtures.east.id)
+    db.session.expire_all()
+    assert db.session.get(Conversation, conversation_id).invalidated_at == timestamp
+    for user in (a, b):
+        response = client.get(
+            f"/api/conversations/{conversation_id}/messages",
+            headers=make_auth_header(user["id"]),
+        )
+        assert (response.status_code, response.get_json()["code"]) == (404, 9002)
+
+
 class TestPendingReadOnly:
     def test_pending_state_listed_and_readable_with_can_write_false(
         self, client, db_create_all, pair, make_auth_header
