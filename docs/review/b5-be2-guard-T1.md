@@ -218,3 +218,135 @@ flowchart TB
 2. 同源复审必须核：main及factory/Flask CLI发现链；任何真实 `Thread.start` 均在实际配置与guard成功后；缺包、精确开关失败、预导入不安全时零后台启动；成功路径Socket.IO运行参数不变、既有API不回归；重复/并发及fork限制仍如实分账。
 3. 本报告是唯一仓库写入与唯一提交内容。后台 `bash-c756df6c82204cec`（38项pytest）和 `bash-48e8dd5a313f43b2`（9探针）均结束exit0并收取；线程观察同步命令exit0，所有测试子进程已等待回收，未留运行服务器。
 4. 提交后核工作树干净，停止写入并释放owner，等待同源复审。**本块未通过；不存在 b5be2 完整T1/整批/G1/G2/G3放行结论。**
+
+---
+
+## 8. 同源 R2 追加记录（2026-11-08）
+
+**角色：接力安全门禁同源复审员。结论：第0块 guard 分项通过；B1 已关闭，新增阻断 0，待处置建议 0。S1 按用户接受限制结案，S2 已同步并核验。此结论不等于 b5be2 完整任务级通过，不放行统计/导入业务、批次或 G1/G2/G3。**
+
+本节只追加；上文 T1 历史结论、实测和限制全部保留，适用其标记的 `a39383c8` 源码版本，历史源码行号不因本次变动改写。当前定位以下文为准。
+
+### 8.1 被审增量与授权
+
+- R2 被审 HEAD：`e72ccddb2cd13d2dc77c1f119c3e00bb95b3b37d`，相对 T1 报告提交 `2b2ad3285817d4b73dc7212680745664bc06ee4b`，恰为两个独立提交、五文件。
+- `8c24f562fe538e0966fa6413e063da3f03b07039`：仅 [main](<../../campus_backend/main.py>) / [app](<../../campus_backend/src/app.py>) / [导入测试](<../../campus_backend/tests/test_school_import.py>)，228+/3-；其中测试新增224行。`e72ccddb2cd13d2dc77c1f119c3e00bb95b3b37d`：仅[配置模板](<../../campus_backend/.env.example>) / [README](<../../campus_backend/README.md>)，21+/6-。
+- 已读取五文件全部增量、新测试完整代码及开发证据；主仓[正式卡:161–168](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L161-L168>)明确授权入口重排、S1限制接受和S2两文件同步。未借建议扩大修复范围。
+- `git diff --exit-code` 核明 guard、Gate、配置代码、router/model/routes/services、公共测试夹具、依赖与契约均无此次改动。未修改 Socket.IO 运行参数或 Gate 算法/生命周期。
+
+### 8.2 B1 关闭证据与测试判别力
+
+修后 [app:39–44](<../../campus_backend/src/app.py#L39-L44>)按 **实际 Flask 配置→原 guard 成功→Socket.IO 模块→router** 执行；[main:8–14](<../../campus_backend/main.py#L8-L14>)保留模块级应用创建，将自己的 Socket.IO import 放到 `main()` 内。只有这两个入口时序改动，没有给异常开关加默认放行。
+
+```mermaid
+flowchart LR
+    accTitle: R2 修复后的启动门禁
+    accDescr: 入口首先创建应用加载实际配置，真实门禁通过后才导入并启动 Gate 线程及装配路由；失败不导入 Socket.IO，成功的 main 再使用已有实例运行。
+    entry[入口或 Flask 应用发现] --> config[实际应用配置]
+    config --> guard{真实 guard}
+    guard -->|拒绝| stop[零线程拒启]
+    guard -->|通过| sio[导入 Socket.IO 并启动 Gate]
+    sio --> routes[路由与扩展装配]
+    routes --> main[main 使用已有实例运行]
+```
+
+| B1关闭条件 | R2回执与证据 |
+| --- | --- |
+| 观察先于项目导入，线程不伪造 | ✅ [测试:353–378](<../../campus_backend/tests/test_school_import.py#L353-L378>)在任何 `src` 导入前安装观察器，执行原 `Thread.start`；成功路径还查线程真实存活，不是 no-op。 |
+| 真实 guard 与实际配置 | ✅ [测试:409–420](<../../campus_backend/tests/test_school_import.py#L409-L420>)校验入参为 Flask Config，调用原初始化函数，只有正常返回才置成功；观察到线程时再查 ready。环境True/实际配置False必须拒绝。 |
+| main 自己的提前导入也会被发现 | ✅ [测试:445–461](<../../campus_backend/tests/test_school_import.py#L445-L461>)每个独立子进程入口前确认 app/socketio/router/services 未加载；直接 import main 及 CLI发现main都走真实模块。即使 app 已修，若 main 又在 factory 前导入 Socket.IO，失败矩阵仍会记录线程而失败，不会被父pytest缓存遮蔽。 |
+| main 内第二次导入和 run 参数 | ✅ [测试:469–485](<../../campus_backend/tests/test_school_import.py#L469-L485>)成功装配后调用真实 `module.main()`，只替换最终 `socketio.run` 边界以禁监听，断言同一app、host/5020/debug/allow_unsafe_werkzeug原参数。此时局部import复用已初始化模块；不宣称实际服务已启动。 |
+| Flask CLI 确为真实发现机制 | ✅ [测试:458–461](<../../campus_backend/tests/test_school_import.py#L458-L461>)使用实际 `ScriptInfo.load_app()`；已读安装库 [load_app:333–349](<../../campus_backend/.venv/lib/python3.12/site-packages/flask/cli.py#L333-L349>) / [locate_app:241–264](<../../campus_backend/.venv/lib/python3.12/site-packages/flask/cli.py#L241-L264>)，不是伪factory。仅证明应用发现/装配，不是执行迁移命令、CLI完整命令栈或外部服务连通。 |
+| 不提前缓存业务链 | ✅ [测试:422–447](<../../campus_backend/tests/test_school_import.py#L422-L447>)用真实loader执行模块后，仅替换 `ensure_indexes()`；没有事先导入业务服务。迁移窗口=1关闭三个已有任务入口，原25例仍验证其非迁移窗口下的装配次序。 |
+| 四入口×五场景断言 | ✅ [测试:500–554](<../../campus_backend/tests/test_school_import.py#L500-L554>)：4正常、16异常。正常恰有两条真实Gate线程且均在guard后；异常为具体原因、零线程、零索引/运行调用。缺包是import finder模拟，不是卸包。 |
+| 线程清理没有抹掉早启证据 | ✅ [测试:486–494](<../../campus_backend/tests/test_school_import.py#L486-L494>)先保留启动记录，再Gate.stop/join，断言回收；不能用“已停止”伪装“从未早启”。旧25例新增 [atexit:24–31](<../../campus_backend/tests/test_school_import.py#L24-L31>)，失败回收退出71，避免Python忽略atexit异常造成假绿。 |
+| 原独立缺陷探针复演 | ✅ [R2原始结果](</tmp/b5be2-guard-r2-review.w9fn8dE9/order_probe.json>)：`thread_starts=[]`，拒绝原因不变，仅MainThread存活，socketio/router均未导入。沿用T1观测点，改为要求修后零早启；未改生产源码。 |
+
+开发[red日志的20项失败摘要](</tmp/b5be2-guard-b1.nQHS99Q0/red.log#L1170-L1191>)及全部失败断言已核：4正常因 `guard_passed=False`，16异常因线程非空，而非隔离/清理失败；[green日志](</tmp/b5be2-guard-b1.nQHS99Q0/green.log>)为231passed/124.31s。以上是**开发红绿证据**，不冒称独立复跑231或独立做了源码变异。
+
+### 8.3 原 guard 分项逐条复核
+
+| 原分项 | R2状态与定位 |
+| --- | --- |
+| 实际配置先行 | ✅ [app:39–41](<../../campus_backend/src/app.py#L39-L41>)；新四入口实际False矩阵均拒绝。 |
+| 路由/扩展/三个任务后置 | ✅ [app:43–103](<../../campus_backend/src/app.py#L43-L103>)顺序不倒退；原25例重跑。 |
+| 所有受审入口后台线程后置 | ✅ B1关闭，见§8.2；仅指受支持入口，不含任意外部程序直接导入横切件。 |
+| 配置唯一入口/精确字符串 | ✅ [config:157–159](<../../campus_backend/src/config.py#L157-L159>)、[guard:88–90](<../../campus_backend/src/common/xlsx_guard.py#L88-L90>)不变；原6开关反例和新实际False矩阵通过。 |
+| 不洗白不安全预导入 | ✅ [新矩阵:387–391、506](<../../campus_backend/tests/test_school_import.py#L387-L391>)及旧用例通过。 |
+| 缺包/实现身份异常拒启 | ✅ [旧负测:295–309](<../../campus_backend/tests/test_school_import.py#L295-L309>)及新两类缺包×4入口通过。 |
+| 每worker/preload限制 | ✅ 限定模式内；[fresh exec:330–339](<../../campus_backend/tests/test_school_import.py#L330-L339>)与已注册fork拒绝通过；S1接受不放宽部署边界。 |
+| CSV一次设置/锁/幂等 | ✅ [guard:85–101](<../../campus_backend/src/common/xlsx_guard.py#L85-L101>)零diff；旧并发/边界用例重跑。 |
+| CSV篡改停止/毒化/不修复 | ✅ [测试:171–198](<../../campus_backend/tests/test_school_import.py#L171-L198>)重跑通过。 |
+| ready真实校验 | ✅ [guard:104–109](<../../campus_backend/src/common/xlsx_guard.py#L104-L109>)不变；新真实线程开始前调用、旧未初始化反例通过。T1额外XML恢复仍毒化探针本轮未另重复，不更改原证据属性。 |
+| 不同配置/重复/并发 | ✅ 原重复factory和helper并发用例重跑；[测试:199–210](<../../campus_backend/tests/test_school_import.py#L199-L210>)仍不可表述为并发完整factory装配。 |
+| 既有配置前提一致性 | ✅ S2关闭；精确开关继续适用于TESTING/迁移，见§8.5。 |
+| 真实XML语义及LXML | ✅ 原[XML函数级测试:232–248](<../../campus_backend/tests/test_school_import.py#L232-L248>)重跑；LXML=True仍保守拒启，未增加实际LXML/XLSX/ZIP样本验证承诺。 |
+
+### 8.4 原任务级清单逐项增量回执
+
+本轮只重核五文件修复及接缝，未变更项沿用T1证据，不把“无diff”写成“全仓再测”。
+
+| 原清单项 | R2回执 |
+| --- | --- |
+| 视图写SQL/业务 | ➖ 不涉及，仍无视图改动；[app:39–44](<../../campus_backend/src/app.py#L39-L44>)仅装配。 |
+| service返回Response | ➖ 不涉及；[main:13–26](<../../campus_backend/main.py#L13-L26>)无服务/响应新逻辑。 |
+| db实例位置 | ✅ [app:20、50](<../../campus_backend/src/app.py#L20-L50>)继续导入原model实例，无新增。 |
+| model反向依赖 | ✅ [model](<../../campus_backend/src/model.py>)零diff，无新增反向边。 |
+| 路由堆单文件 | ➖ 不涉及；[router](<../../campus_backend/src/router.py>)零diff。 |
+| routes import app | ✅ 仅[app局部导入router:44](<../../campus_backend/src/app.py#L44>)，没有反向边。 |
+| 散落os.getenv | ✅ [配置唯一读取:159](<../../campus_backend/src/config.py#L159>)不变；入口修复不读新环境。 |
+| 环境文件入git | ✅ 仅授权[模板:18–21](<../../campus_backend/.env.example#L18-L21>)，未跟踪真实环境配置；未加入凭据。 |
+| API路径 | ✅ [既有13path精确断言:201–231](<../../campus_backend/tests/test_admin_routes.py#L201-L231>)独立重跑。 |
+| API方法 | ✅ 同一[15operation集合断言](<../../campus_backend/tests/test_admin_routes.py#L201-L231>)通过；三接力端点仍不涉及。 |
+| HTTP/业务状态码 | ✅ 既有[admin权限反例:31–48](<../../campus_backend/tests/test_admin_routes.py#L31-L48>)与[异常映射抽样:100–176](<../../campus_backend/tests/test_admin_routes.py#L100-L176>)通过；未扩称全错误套件独立复验。 |
+| 响应结构 | ✅ 既有[HTTP冒烟:59–80](<../../campus_backend/tests/test_admin_routes.py#L59-L80>)通过，响应生产代码零diff。 |
+| 分页 | ✅ 既有[队列分页:66–68](<../../campus_backend/tests/test_admin_routes.py#L66-L68>)抽样通过，无新分页。 |
+| 403/404语义 | ✅ 增量无改变；上述403测试重跑，404全域仍未新增认证；[auth](<../../campus_backend/src/common/auth.py>)零diff。 |
+| school缓存作用域 | ➖ 不涉及；[auth](<../../campus_backend/src/common/auth.py>)、各服务零diff。 |
+| bcrypt密码 | ➖ 不涉及；[原造数hash入口](<../../campus_backend/tests/conftest.py#L454-L456>)未改。 |
+| 上传类型/后缀 | ➖ 不涉及业务；[正式卡:118](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L118>)后续执行。 |
+| 上传MIME | ➖ 不涉及，未套用图片要求；同[正式卡:118](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L118>)。 |
+| 上传大小 | ✅ [CSV字段上限](<../../campus_backend/src/common/xlsx_guard.py#L19>)不变、边界用例通过；不是文件流2MiB业务验证，图片5MB未改。 |
+| 上传哈希/落盘 | ➖ 不涉及；[正式卡:118](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L118>)内存导入约束保留。 |
+| ORM参数化 | ➖ 不涉及；[新入口:39–44](<../../campus_backend/src/app.py#L39-L44>)无SQL。 |
+| admin角色 | ✅ 既有[权限矩阵](<../../campus_backend/tests/test_admin_routes.py#L31-L48>)通过；新三端点角色检验待业务交付。 |
+| 测试主/异常路径 | ✅ B1缺口已补；[20例矩阵](<../../campus_backend/tests/test_school_import.py#L500-L554>)及原25例均独立通过。 |
+| 断言判别力 | ✅ [真实启动记录及具体原因断言](<../../campus_backend/tests/test_school_import.py#L538-L554>)、开发red和独立旧探针复演共同支持关闭，非只验退出码。 |
+| 真实库签名同构 | ✅ guard/Thread.start/ScriptInfo均真实调用；仅[Mongo索引无参桩](<../../campus_backend/tests/test_school_import.py#L431-L435>)与[最终run边界桩](<../../campus_backend/tests/test_school_import.py#L474-L485>)有意隔离，不冒称外部服务连通。 |
+| 测试隔离无副作用 | ✅ [新环境白名单](<../../campus_backend/tests/test_school_import.py#L509-L536>)、SQLite、临时路径；独立runner补全启动期禁网并回收父Gate，见§8.6；未接真实库。 |
+
+| 原正式卡重点 | R2回执 |
+| --- | --- |
+| 0 迁移/契约 | ➖ 未执行迁移，契约零diff；T1所列开发迁移证据属性不变。[README:158–166](<../../campus_backend/README.md#L158-L166>)只是说明。 |
+| 1 聚合性能 | ➖ [卡:152](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L152>)仍待统计业务，不因guard通过勾选。 |
+| 2 统计口径 | ➖ [卡:153](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L153>)仍待实现。 |
+| 3 导入健壮性 | ✅ 启动安全B1关闭；[卡:154](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L154>)其余ZIP/巨型表/业务解析仍待整体测试。 |
+| 4 部分成功事务 | ➖ [卡:155](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L155>)未涉及，未认证SAVEPOINT或日志事务。 |
+| 5 接力基线 | ✅ 两提交在原T1后，五文件均授权；[卡:161–168](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L161-L168>)例外留痕完备，原业务服务零改动。 |
+| 6 6001/9001 | ➖ [卡:157](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L157>)仍待业务实现；拒启异常不算HTTP错误码验收。 |
+| 7 契约对齐 | ✅ 旧15op/13path回归；[卡:158](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L158>)新接口字段/days仍待实现，旧挂账测试保持原样。 |
+| 8 测试质量 | ✅ 本块新增矩阵与旧负控通过；[卡:159](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L159>)真正XLSX字节包/HTTP导入矩阵仍属后续。 |
+
+### 8.5 S1/S2处置与保留边界
+
+- **S1：用户接受现有限制，关闭建议，不改变技术结论。** [正式卡:167](</Users/syn/my/projects/Campus-Second-hand-Trading-Platform/docs/plan/backend/05-统计与导入.md#L167>)接受初始化后所有Python `os.fork()` 子进程退出78；本轮原fork/stderr关闭/fresh exec用例再次通过。T1初始化hook前fork继承锁停滞证据仍保留为不受支持模式，**没有改写成已安全通过**；本轮未重复该竞态探针。C层绕过、任意WSGI/preload/reloader/多worker仍不获支持，fresh exec能校验不等于多应用进程获准并发运行。
+- **S2：已修并关闭。** [模板:18–21](<../../campus_backend/.env.example#L18-L21>)精确 `OPENPYXL_DEFUSEDXML=True`，独立用已装dotenv解析得[字符串True](</tmp/b5be2-guard-r2-review.w9fn8dE9/template.json>)，非bool或容错值。[README:37–44](<../../campus_backend/README.md#L37-L44>)明确拒绝缺省/错值/缺包/不安全预导入，TESTING与迁移窗口不绕过；[测试/迁移说明:149–166](<../../campus_backend/README.md#L149-L166>)均注入精确开关、直接调用已就绪本树Python；迁移说明明确不替代授权/隔离核验。保留的既有环境准备/ruff指令不属于此次启动前提改动，本轮没有执行它们。
+- README的主入口命令与受审main路径一致；迁移命令走main的应用发现链已被测试覆盖，但**未执行任何README迁移或完整服务启动命令**。原模板运行模式和main的既有debug/run参数未被此次修复更改，也不能据文档命令获得此前禁止模式的授权。
+- XML/CSV/进程守卫不是业务导入完成证明；LXML保守拒启的T1裁定继续有效，本轮未安装依赖、未新增LXML实证。
+
+### 8.6 独立结果、隔离与交接
+
+**独立结果：58 passed，105.58s**，见[日志](</tmp/b5be2-guard-r2-review.w9fn8dE9/pytest.log>)；构成为新增20+原guard25+相关admin路由13。45个guard case中44个涉及真实factory、1个只测未初始化ready；helper并发不算完整factory并发。全部46个fresh测试子进程返回已捕获于[children结果](</tmp/b5be2-guard-r2-review.w9fn8dE9/children.json>)，其中原25例产生26子进程、新20例产生20子进程。正常4入口线程均guard后，16异常入口零线程，所有新入口报告回收为真；[runner结果](</tmp/b5be2-guard-r2-review.w9fn8dE9/runner.json>)确认父pytest Gate也已stop并检查不存活。
+
+独立[runner](</tmp/b5be2-guard-r2-review.w9fn8dE9/run_review.py>)调用未修改的58个pytest case；[执行前缀](</tmp/b5be2-guard-r2-review.w9fn8dE9/execute.sh>)使用 `env -i`、显式四库标识/5020、生产配置、禁dotenv、SQLite测试配置、回环9端口占位及唯一临时上传目录，直接调用本树虚拟环境。新20例自身白名单环境会丢弃父PYTHONPATH，因此runner只对测试Python子进程补入本次[sitecustomize](</tmp/b5be2-guard-r2-review.w9fn8dE9/sitecustomize.py>)路径与临时HOME/TMPDIR，使connect/DNS/send/bind从Python启动期都被拒绝；没有替换factory、guard、解析器、Thread.start或ScriptInfo，也没有修改传入子进程的测试代码。用例内既有隔离/观察逻辑仍实际执行。
+
+核心执行（后端工作目录；脚本包含完整隔离前缀）：
+
+```bash
+bash /tmp/b5be2-guard-r2-review.w9fn8dE9/execute.sh /tmp/b5be2-guard-r2-review.w9fn8dE9/run_review.py
+bash /tmp/b5be2-guard-r2-review.w9fn8dE9/execute.sh /tmp/b5be2-guard-r2-review.w9fn8dE9/order_probe.py
+```
+
+独立[旧观测点复演脚本](</tmp/b5be2-guard-r2-review.w9fn8dE9/order_probe.py>)只更换了修后期待和清理，原T1证据未覆盖。模板解析只读取模板指定键。**未做源码变异，未跑完整pytest、独立ruff、开发231项全套、真实库/迁移/清数据、任何监听服务、安装或同步依赖，也未执行Docker/ps。** 开发[results](</tmp/b5be2-guard-b1.nQHS99Q0/results.json>)的231passed/ruff仅列为开发证据。
+
+验证job `bash-ffdfa7467dea4656` 已完成exit0并由 `job_output` 收取；探针/模板同步命令exit0。所有测试子进程已等待回收，父Gate已收尾，没有启动残留服务。唯一仓库写入为本报告本节追加；提交后核历史前220行逐字保留、工作树干净，停止写入并释放owner。**仅第0块 guard 同源R2零阻断；后续统计和CSV/XLSX业务须另行开发、自检和完整任务级审阅。**
