@@ -97,6 +97,84 @@ class TestAdminHttpSmoke:
         res = client.get("/api/admin/categories", headers=headers)
         assert any(c["name"] == "HTTP分类" for c in res.get_json()["data"])
 
+    def test_school_rename_duplicate_rolls_back(self, admin_client, school_fixtures):
+        from src.model import AdminLog, Campus, School, db
+
+        client, headers = admin_client
+        school_id = school_fixtures.multi.id
+        east_id = school_fixtures.east.id
+        before_name = school_fixtures.multi.name
+        response = client.put(
+            f"/api/admin/schools/{school_id}", headers=headers,
+            json={"name": school_fixtures.single.name, "multi_campus": True,
+                  "campuses": [{"id": east_id, "name": "改名校区"}]},
+        )
+        assert (response.status_code, response.get_json()["code"]) == (409, 9003)
+        db.session.expire_all()
+        assert db.session.get(School, school_id).name == before_name
+        assert db.session.get(Campus, east_id).name == "东校区"
+        assert db.session.query(AdminLog).count() == 0
+
+    def test_school_rename_unique_key_race(self, admin_client, school_fixtures, monkeypatch):
+        from src.model import AdminLog, Campus, School, db
+        from src.services import school_service
+
+        client, headers = admin_client
+        school_id = school_fixtures.multi.id
+        east_id = school_fixtures.east.id
+        original_name = school_fixtures.multi.name
+        # 模拟预检后并发提交了同名：让数据库唯一键作为最终裁判。
+        monkeypatch.setattr(school_service, "_school_name_taken", lambda *_: False)
+        response = client.put(
+            f"/api/admin/schools/{school_id}", headers=headers,
+            json={"name": school_fixtures.single.name, "multi_campus": True,
+                  "campuses": [{"id": east_id, "name": "改名校区"}]},
+        )
+        assert (response.status_code, response.get_json()["code"]) == (409, 9003)
+        db.session.expire_all()
+        assert db.session.get(School, school_id).name == original_name
+        assert db.session.get(Campus, east_id).name == "东校区"
+        assert db.session.query(AdminLog).count() == 0
+
+    @pytest.mark.parametrize("key,expected", [("name", (409, 9003)), ("other", (500, 9005))])
+    def test_school_rename_mysql_integrity_error_injected(
+        self, admin_client, school_fixtures, key, expected
+    ):
+        from pymysql.err import IntegrityError as MySQLIntegrityError
+        from sqlalchemy import event
+        from sqlalchemy.exc import IntegrityError
+
+        from src.model import AdminLog, School, db
+
+        client, headers = admin_client
+        school_id = school_fixtures.multi.id
+        original_name = school_fixtures.multi.name
+        injected = []
+
+        def before_execute(_conn, _cursor, statement, _params, _context, _many):
+            if (
+                statement.lstrip().upper().startswith("UPDATE")
+                and School.__tablename__ in statement
+            ):
+                injected.append(True)
+                raise IntegrityError(
+                    statement, {}, MySQLIntegrityError(1062, f"Duplicate entry 'x' for key '{key}'")
+                )
+
+        event.listen(db.engine, "before_cursor_execute", before_execute)
+        try:
+            response = client.put(
+                f"/api/admin/schools/{school_id}", headers=headers,
+                json={"name": "独立新名称", "multi_campus": True},
+            )
+        finally:
+            event.remove(db.engine, "before_cursor_execute", before_execute)
+        assert injected
+        assert (response.status_code, response.get_json()["code"]) == expected
+        db.session.expire_all()
+        assert db.session.get(School, school_id).name == original_name
+        assert db.session.query(AdminLog).count() == 0
+
     def test_logs_http(self, admin_client):
         client, headers = admin_client
         client.post(

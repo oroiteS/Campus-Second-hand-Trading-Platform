@@ -105,6 +105,24 @@ def _unique_school_conflict(exc: Exception) -> ApiError:
     return ApiError(ErrorCode.CONFLICT)
 
 
+def _school_name_taken(name: str, school_id: int) -> bool:
+    return db.session.query(School.id).filter(
+        School.name == name, School.id != school_id
+    ).first() is not None
+
+
+def _is_school_name_conflict(exc: IntegrityError) -> bool:
+    """只识别学校名称唯一键，其他完整性错误不能伪装成重名。"""
+    orig = exc.orig
+    args = getattr(orig, "args", ())
+    text = str(orig)
+    table = prefix("schools")
+    if len(args) >= 2 and args[0] == 1062:
+        match = re.search(r"for key '([^']+)'\s*$", str(args[1]))
+        return bool(match and match.group(1) in {"name", f"{table}.name"})
+    return text.lower() == f"unique constraint failed: {table}.name".lower()
+
+
 def _validate_campus_items(items, *, allow_ids: bool, fields: dict) -> list[dict]:
     """campuses[] 结构复验：name 1–64、status 枚举、id 归属与集合内唯一。"""
     if not isinstance(items, list) or not items:
@@ -364,6 +382,15 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
     if fields:
         raise _fields_error(fields)
 
+    # 校区归属属于字段校验，必须先于名称冲突；避免先修改学校触发 autoflush。
+    if campuses_submitted:
+        existing_ids = {campus.id for campus in school.campuses}
+        if any(item.get("id") not in existing_ids for item in campus_items if "id" in item):
+            raise _fields_error({"campuses": "校区 id 须属于该校"})
+
+    if name_changed and _school_name_taken(base["name"], school.id):
+        raise ApiError(ErrorCode.CONFLICT)
+
     # ---- 重复停用判定：仅重复停用且无其他变化 → 9003 ----
     other_changes = name_changed or old_multi != new_multi or campuses_submitted
     if (
@@ -376,6 +403,15 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
     # ---- 落库（同一事务：学校/校区/迁移/重算/日志）----
     keep_campus_id = merge_campus_id if new_multi is False and old_multi is True else None
     school.name = base["name"]
+    if name_changed:
+        # 唯一键是并发竞争的最终裁判；在其他变更之前 flush，覆盖 autoflush。
+        try:
+            db.session.flush()
+        except IntegrityError as exc:
+            db.session.rollback()
+            if _is_school_name_conflict(exc):
+                raise ApiError(ErrorCode.CONFLICT) from None
+            raise
     school.multi_campus = new_multi
     if base["status"] is not None:
         school.status = base["status"]
@@ -443,5 +479,7 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
         db.session.commit()
     except IntegrityError as exc:
         db.session.rollback()
-        raise _unique_school_conflict(exc) from None
+        if _is_school_name_conflict(exc):
+            raise ApiError(ErrorCode.CONFLICT) from None
+        raise
     return _school_manage_item(school)
