@@ -15,7 +15,6 @@ from werkzeug.exceptions import HTTPException, MethodNotAllowed
 from src.common import responses
 from src.common.auth import inject_scope, register_jwt_hooks
 from src.common.errors import ApiError, ErrorCode, map_http_status
-from src.common.socketio import socketio
 from src.common.xlsx_guard import initialize_import_runtime
 from src.config import get_config_class
 from src.model import db
@@ -40,7 +39,8 @@ def create_app(config_object: object = None) -> Flask:
     app = Flask(__name__)
     app.config.from_object(config_object or get_config_class())
     initialize_import_runtime(app.config)
-    # 路由链可能导入解析器；必须晚于实际配置与进程安全门禁。
+    # Socket.IO 模块会启动 Gate 线程，路由链可能导入解析器；两者均须后置。
+    from src.common.socketio import socketio
     from src.router import register_routes
 
     app.json.ensure_ascii = False  # 中文 message 原样输出

@@ -14,12 +14,21 @@ import pytest
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _CHILD = r'''
+import atexit
 import csv
 import json
 import os
 import sys
 from pathlib import Path
 
+def stop_gate_at_exit():
+    module = sys.modules.get("src.common.socketio")
+    if module is not None:
+        module.gate.stop()
+        if module.gate._reaper.is_alive() or module.gate._watchdog.is_alive():
+            os._exit(71)  # atexit异常会被忽略；回收失败必须让父测试看到非零退出。
+
+atexit.register(stop_gate_at_exit)
 scenario = sys.argv[1]
 effects = []
 network = []
@@ -328,3 +337,218 @@ def test_each_fresh_worker_runs_real_factory_guard(app, tmp_path):
     assert first[0] == second[0] == 0
     assert first[1]["pid"] != second[1]["pid"]
     assert first[1]["effects"] == second[1]["effects"]
+
+
+# B1：不预导入 app/socketio/router/services，观察器先于任何项目模块。
+_ENTRY_CHILD = r'''
+import importlib
+import json
+import os
+import sys
+import threading
+from importlib.abc import Loader, MetaPathFinder
+from importlib.machinery import PathFinder
+from pathlib import Path
+
+entry, scenario, temp = sys.argv[1:]
+report = {"entry": entry, "scenario": scenario, "threads": [], "network": [],
+          "guard_passed": False, "index_calls": 0, "run_calls": 0}
+started_threads = []
+original_start = threading.Thread.start
+
+def observe_start(thread, *args, **kwargs):
+    ready = False
+    if report["guard_passed"]:
+        sys.modules["src.common.xlsx_guard"].assert_import_runtime_ready()
+        ready = True
+    report["threads"].append({"name": thread.name, "guard_passed": ready})
+    started_threads.append(thread)
+    # 不能用 no-op 掩盖导入副作用；每次观察后均启动真实线程。
+    return original_start(thread, *args, **kwargs)
+
+threading.Thread.start = observe_start
+
+def deny_network(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto",
+                 "socket.sendmsg", "socket.bind"):
+        report["network"].append(event)
+        raise RuntimeError("network forbidden in entry test")
+
+sys.addaudithook(deny_network)
+assert not any(name == "src" or name.startswith("src.") for name in sys.modules)
+
+if scenario.startswith("missing_"):
+    missing = scenario.removeprefix("missing_")
+    class BlockDependency(MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == missing or fullname.startswith(missing + "."):
+                raise ModuleNotFoundError("dependency blocked by entry test")
+    sys.meta_path.insert(0, BlockDependency())
+elif scenario == "early_unsafe_import":
+    os.environ["OPENPYXL_DEFUSEDXML"] = "False"
+    import openpyxl
+    assert openpyxl.DEFUSEDXML is False
+    os.environ["OPENPYXL_DEFUSEDXML"] = "True"
+
+# 只加载无业务链的配置/guard，给真实默认配置设SQLite；不替换factory。
+from src.config import Config
+from src.common import xlsx_guard as guard
+Config.SQLALCHEMY_DATABASE_URI = "sqlite:///:memory:"
+Config.SQLALCHEMY_ENGINE_OPTIONS = {}
+assert Config.TESTING is False
+assert Config.MIGRATION_WINDOW == 1
+assert Config.VECTOR_RETRY_WORKER is False and Config.ORDER_TIMEOUT_SWEEPER is False
+assert Config.DB_TABLE_PREFIX == "b5be2-" and Config.REDIS_DB_BASE == 8
+assert Config.MONGO_DB == "campus_market_b5be2"
+assert Config.CHROMA_COLLECTION_SUFFIX == "b5be2" and Config.PORT == 5020
+assert Path(Config.UPLOAD_DIR).is_relative_to(Path(temp))
+if scenario == "actual_config_disabled":
+    assert os.environ["OPENPYXL_DEFUSEDXML"] == "True"
+    Config.OPENPYXL_DEFUSEDXML = "False"
+
+original_initialize = guard.initialize_import_runtime
+def observe_initialize(config):
+    # 此处收到的是工厂已加载的实际Flask配置，而非仅环境/Config类。
+    from flask.config import Config as FlaskConfig
+    assert isinstance(config, FlaskConfig)
+    assert config["SQLALCHEMY_DATABASE_URI"] == "sqlite:///:memory:"
+    assert config["DB_TABLE_PREFIX"] == "b5be2-" and config["REDIS_DB_BASE"] == 8
+    report["actual_flag"] = config["OPENPYXL_DEFUSEDXML"]
+    original_initialize(config)
+    report["guard_passed"] = True
+
+guard.initialize_import_runtime = observe_initialize
+
+# 按真实导入时序执行整个业务模块，仅在其执行完后替换外部Mongo索引操作。
+# 不提前import服务，避免缓存业务链遮蔽入口问题。
+class IndexLoader(Loader):
+    def __init__(self, original):
+        self.original = original
+    def create_module(self, spec):
+        return self.original.create_module(spec)
+    def exec_module(self, module):
+        self.original.exec_module(module)
+        def isolated_indexes():
+            guard.assert_import_runtime_ready()
+            report["index_calls"] += 1
+            return True
+        module.ensure_indexes = isolated_indexes
+
+class IsolateIndexes(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "src.services.events_subscribers":
+            spec = PathFinder.find_spec(fullname, path)
+            spec.loader = IndexLoader(spec.loader)
+            return spec
+
+sys.meta_path.insert(0, IsolateIndexes())
+assert "src.app" not in sys.modules and "src.common.socketio" not in sys.modules
+assert "src.router" not in sys.modules
+assert not any(name.startswith("src.services") for name in sys.modules)
+
+try:
+    try:
+        if entry == "factory":
+            from src.app import create_app
+            app = create_app()
+        elif entry == "main":
+            module = importlib.import_module("main")
+            app = module.app
+        else:
+            # Flask自身应用发现机制：真正import main，或寻找并调用真实factory。
+            from flask.cli import ScriptInfo
+            path = "main" if entry == "cli_main" else "src.app:create_app"
+            app = ScriptInfo(app_import_path=path).load_app()
+        report["rejected"] = False
+    except guard.ImportRuntimeError as error:
+        report.update(rejected=True, reason=str(error))
+    if not report["rejected"]:
+        assert app.config["SQLALCHEMY_DATABASE_URI"] == "sqlite:///:memory:"
+        assert app.extensions.get("single_instance_lock") is not None
+        assert "/api/admin/schools" in {rule.rule for rule in app.url_map.iter_rules()}
+        sio = sys.modules["src.common.socketio"].socketio
+        assert sio.server.async_mode == "threading"
+        assert all(thread.is_alive() for thread in started_threads)
+        if entry == "main":
+            # 不起监听服务：只替换最终run边界，检查入口仍传同一app及原参数。
+            original_run = sio.run
+            def observe_run(application, **kwargs):
+                assert application is app
+                assert kwargs == {"host": app.config["HOST"], "port": 5020,
+                                  "debug": app.config["DEBUG"],
+                                  "allow_unsafe_werkzeug": True}
+                report["run_calls"] += 1
+            sio.run = observe_run
+            try:
+                module.main()
+            finally:
+                sio.run = original_run
+finally:
+    socket_module = sys.modules.get("src.common.socketio")
+    if socket_module is not None:
+        socket_module.gate.stop()  # 既有停止接口，不改生产生命周期
+    for thread in started_threads:
+        thread.join(timeout=2)
+    report["threads_reclaimed"] = all(not thread.is_alive() for thread in started_threads)
+    threading.Thread.start = original_start
+    guard.initialize_import_runtime = original_initialize
+
+print(json.dumps(report))
+'''
+
+
+@pytest.mark.parametrize("entry", ["factory", "main", "cli_main", "cli_factory"])
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("normal", None),
+    ("actual_config_disabled", "defusedxml_flag_must_be_literal_True"),
+    ("missing_openpyxl", "xml_dependency_unavailable"),
+    ("missing_defusedxml", "xml_dependency_unavailable"),
+    ("early_unsafe_import", "defusedxml_inactive"),
+])
+def test_entry_guard_precedes_real_threads(tmp_path, entry, scenario, reason):
+    # 白名单环境，避免从本机/父测试进程继承真实凭据；不读取.env。
+    env = {
+        "PATH": os.defpath,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "OPENPYXL_DEFUSEDXML": "True",
+        "FLASK_ENV": "production",
+        "DB_TABLE_PREFIX": "b5be2-",
+        "REDIS_DB_BASE": "8",
+        "PORT": "5020",
+        "MONGO_DB": "campus_market_b5be2",
+        "MONGO_URI": "mongodb://127.0.0.1:9/campus_market_b5be2",
+        "CHROMA_COLLECTION_SUFFIX": "b5be2",
+        "MYSQL_HOST": "127.0.0.1", "MYSQL_PORT": "9",
+        "MYSQL_PASSWORD": "test-unused",
+        "REDIS_HOST": "127.0.0.1", "REDIS_PORT": "9",
+        "REDIS_PASSWORD": "test-unused",
+        "CHROMA_HOST": "127.0.0.1", "CHROMA_PORT": "9",
+        "EMBEDDING_BASE_URL": "", "EMBEDDING_API_KEY": "",
+        "EMBEDDING_LOCAL_BASE_URL": "http://127.0.0.1:9/v1",
+        "SECRET_KEY": "entry-test-secret-0123456789abcdef-0123456789abcdef",
+        "UPLOAD_DIR": str(tmp_path / "uploads"),
+        "VECTOR_RETRY_WORKER": "0", "ORDER_TIMEOUT_SWEEPER": "0",
+        "MIGRATION_WINDOW": "1",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", _ENTRY_CHILD, entry, scenario, str(tmp_path)],
+        cwd=_BACKEND, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, f"entry child exit={result.returncode}"
+    report = json.loads(result.stdout.splitlines()[-1])
+    assert report["network"] == [] and report["threads_reclaimed"] is True
+    if reason is not None:
+        assert report["rejected"] is True and report["guard_passed"] is False
+        assert report["reason"] == f"import runtime guard rejected: {reason}"
+        assert report["threads"] == []
+        assert report["index_calls"] == report["run_calls"] == 0
+    else:
+        assert report["rejected"] is False and report["guard_passed"] is True
+        assert report["actual_flag"] == "True"
+        assert report["threads"] == [
+            {"name": "gate-reaper", "guard_passed": True},
+            {"name": "gate-watchdog", "guard_passed": True},
+        ]
+        assert report["index_calls"] == 1
+        assert report["run_calls"] == (1 if entry == "main" else 0)
