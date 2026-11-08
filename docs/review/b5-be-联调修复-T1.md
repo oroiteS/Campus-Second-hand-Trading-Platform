@@ -76,3 +76,25 @@ _审查对象：feat/be/b5-admin-core，基线 dec8574c，修复 6f8347ef、a21d
 | 主路径 / 异常路径 | 部分通过，B1 | [新增 HTTP](../../campus_backend/tests/test_admin_routes.py#L100-L174)、[字段先序](../../campus_backend/tests/test_admin_schools_categories.py#L119-L128)、[会话链](../../campus_backend/tests/test_conversation_gating.py#L38-L95)；真实 MySQL 竞争、真实 WS/并发未在本轮执行。 |
 
 锁序补充：本次早 flush 将学校行唯一索引写提前，随后才校区、三表、展示名和日志，可能改变数据库隐式锁等待时点；代码未新增用户/会话锁，不可用 SQLite 或排序推断 MySQL 死锁自由。审核代码的用户→申请锁可静态看到，但会话审计查询本身不是逐会话 `FOR UPDATE` 的证据；该跨模块并发/门控是既有路径，非本次改动且未在本轮全面裁决，应按任务卡独立真实环境复核。
+
+## 🔁 同源复审 R2：B1 验证闭环
+
+_原 T1 审查者复审；开始时 HEAD `57b6894bb2ae88b21f09d8d6ee2681a343bffc90`，分支正确、工作树干净，生产代码未变。以上 T1 为历史记录，不改写。_
+
+**结论：B1 关闭，限于 T1 所要求的学校 PUT 预检竞态与事务回执口径；本轮 0 个剩余阻断。** S1 仍为建议，未改测试名，继续明确标注 SQLite/fake，是否改名由用户取舍。没有发现新增生产代码缺陷；POST 独立风险仍未验证、范围不变。此结论不等于证明 MySQL 锁等待或死锁处理、会话/WS 门控、R5③ 或整批通过。
+
+### 证据与仪表审计
+
+- 审查执行者提供的 [README](/tmp/b1mysql.tGpxbGij/README.md)、[run_b1.py](/tmp/b1mysql.tGpxbGij/run_b1.py)、[environment.py](/tmp/b1mysql.tGpxbGij/environment.py)、[events.jsonl](/tmp/b1mysql.tGpxbGij/events.jsonl)、[runner.log](/tmp/b1mysql.tGpxbGij/runner.log) 和 [postcheck.py](/tmp/b1mysql.tGpxbGij/postcheck.py)。事件与 runner 为同一事件流的两份输出，不算两个独立实验。脚本由执行者先前运行；本审查者未重跑有写入的迁移或测试脚本。
+- 前缀 `bvd4fd21-` 的预检表和约束数为 0，18 表迁移后保留；schema 级 ALL PRIVILEGES 及前缀检查见 [scope.log](/tmp/b1mysql.tGpxbGij/scope.log#L10-L15)、[preflight.log](/tmp/b1mysql.tGpxbGij/preflight.log#L1-L8)、[migration.log](/tmp/b1mysql.tGpxbGij/migration.log#L1-L5)。DB 权限是共享 schema 范围，并非数据库强制前缀权限；隔离依赖实际配置、受控脚本及用户授权。Redis db8–11 独占由用户明确确认，不是 `ps` 实测；`ps` 曾被策略拒绝，没有绕过。无容器生命周期、清理或删除操作。
+- [environment.py:7–8](/tmp/b1mysql.tGpxbGij/environment.py#L7-L8) 设置指定前缀、Redis 基址 8、独立 uploads、迁移窗口及关闭两个后台开关；[run_b1.py:37–39](/tmp/b1mysql.tGpxbGij/run_b1.py#L37-L39) 检查非 TESTING、迁移窗口与隔离配置；[app.py:61–99](../../campus_backend/src/app.py#L61-L99) 表明非 TESTING 取实际单实例文件锁，后台工作及启动任务被跳过。服务是真实单进程线程化 HTTP，非 Flask test client；正常 JWT、admin 和业务路由未被 monkeypatch，匿名 401/1001 的 [事件](/tmp/b1mysql.tGpxbGij/events.jsonl#L28) 证明匿名守卫，但它不单独证明所有角色矩阵。
+- [仪表](/tmp/b1mysql.tGpxbGij/run_b1.py#L45-L60) 对两请求均先调用原 `_school_name_taken`，确认 false，记录连接 ID 哈希和请求对象身份后 barrier；只放行指定赢家，败方等到赢家 HTTP 返回并记录后才继续。两轮分别 A/B 胜，见 [事件 6–13](/tmp/b1mysql.tGpxbGij/events.jsonl#L6-L13) 和 [17–24](/tmp/b1mysql.tGpxbGij/events.jsonl#L17-L24)。连接哈希和上下文不同；赢家 200/0 意味 service commit 成功返回后，败方早期 flush 才进入真实数据库并经 SQLAlchemy `handle_error` 捕获 1062，提取准确键 `bvd4fd21-schools.name`，随后返回 409/9003。此为**预检竞态**，人为延迟败方直到胜方提交，不能称为锁等待或真实 1205/1213，也未证明全部交错。仪表保留错误号与从驱动原始异常解析的键，**未保存完整脱敏 1062 原文**；本次凭源代码中从 `ctx.original_exception` 取值与精确键提取、真实引擎事件及响应时序综合采信，不声称完整原文曾被独立复核。
+- 两轮成功方的学校、保留/删除校区、用户/申请/商品指向、三类原 NULL、展示名和一条 admin log 的 before/after 见上述事件；败方对应快照完全不变。败方 1062 发生在早期 flush，后续迁移和日志压根尚未执行；这里证明零后续副作用，不将未执行的操作误称已回滚。
+- 原本既存重名 PUT 带有效多校区和校区修改载荷：真实 HTTP 409/9003，前后快照一致，见 [事件 27](/tmp/b1mysql.tGpxbGij/events.jsonl#L27)。非目标 1452 在 `before_cursor_execute` **人为注入** `IntegrityError`，响应 500/9005，快照不变，见 [脚本](/tmp/b1mysql.tGpxbGij/run_b1.py#L163-L173) 与 [事件 30](/tmp/b1mysql.tGpxbGij/events.jsonl#L30)；它不是数据库真正产生的 1452。满足 T1「注入/制造非目标完整性错误不得误报重名」最低口径，非真实非目标数据库故障覆盖。
+- 另一个用例在学校/校区/三表迁移、重算及日志添加后强制 flush，事务内实际查询已变更，再注入 `RuntimeError`，随后请求 500/9005 且重查快照恢复，见 [脚本](/tmp/b1mysql.tGpxbGij/run_b1.py#L174-L191) 与 [事件 32–33](/tmp/b1mysql.tGpxbGij/events.jsonl#L32-L33)。这是真实 MySQL 事务内的**人为运行时异常回滚**，不是非目标 IntegrityError 或数据库自身报错；也不证明 commit 过程中连接中断等未知提交结局。
+
+### 本审查者独立只读复核
+
+先读 `postcheck.py` 后在工作树执行 `PYTHONDONTWRITEBYTECODE=1 campus_backend/.venv/bin/python /tmp/b1mysql.tGpxbGij/postcheck.py`，退出 0：实际库隔离级别 RR，学校名列排序规则 `utf8mb4_unicode_ci`，18 表留存，schools/campuses/users/applications/products/logs 分别 8/14/17/16/16/2，Redis db8–11 均 0 键。此脚本使用有权写入的账户但实际 SQL 均为 SELECT、Redis 仅 DBSIZE，不表示其账户只读。
+
+另外以 PyMySQL `SET SESSION TRANSACTION READ ONLY`，仅对测试前缀表执行 SELECT，独立逐字段比较两轮双方及三个故障/既存重名用例的 **7/7 留存终态快照**（每份学校、校区、用户、申请、商品、日志六组）与事件一致。首版比对因数据库驱动返回 tuple、JSON 为 list 导致断言退出 1；统一容器类型后重试只读查询退出 0，未改数据库或证据。此校验能独立佐证留存最终状态，不能独立重建历史 precheck、异常发生瞬间或执行者脚本外其他写者是否存在。独立确认历史环境身份仍以用户授权、执行者日志及仪表审计为依据。未重跑全量 pytest、未启动服务器或执行写入，测试数据和 18 表按指令保留。
