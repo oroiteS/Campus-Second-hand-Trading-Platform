@@ -180,7 +180,8 @@ class TestOpenApiEndpoints:
 
         v2.3 第 12 步：``/images/order-covers/{order_id}`` 已实装（GET
         显式注册、HEAD 自动派生无体——非契约 operation），并入本断言
-        集合；b5be2 三 path（import/stats）仍属接力卡挂账。
+        集合；b5be2 三 path（import/stats）已接线（例外#1 同型扩展，
+        挂账清除）并入契约与实现两侧断言集合。
         """
         import re
 
@@ -188,18 +189,12 @@ class TestOpenApiEndpoints:
 
         from src.config import Config
 
-        _PENDING = {
-            "/admin/schools/import",
-            "/admin/stats/overview",
-            "/admin/stats/trend",
-        }
-
         with open(Config.OPENAPI_YAML_PATH, encoding="utf-8") as f:
             contract_paths = {
                 re.sub(r"\{[^}]+\}", "{}", path)
                 for path in yaml.safe_load(f)["paths"]
                 if path not in ("",)
-            } - _PENDING
+            }
 
         _CONVERTER = re.compile(r"<(?:int|string|path):[^>]+>")
 

@@ -452,3 +452,55 @@ def test_fixed_statement_budget_real_aggregates_and_mysql_compilation(rows, monk
                    float(Decimal(expected_count) * Decimal("0.10")))
         ]
     assert {Decimal("0.00"), Decimal("0.10"), Decimal("4.00")} <= set(amounts)
+
+
+class TestStatsEndpointHTTP:
+    """三端点接线 HTTP 面（b5be2 接线块追加）：鉴权、days 校验、契约形状。"""
+
+    @pytest.fixture()
+    def http(self, client, db_create_all, user_factory, make_auth_header):
+        admin = user_factory(role="admin")
+        student = user_factory()
+        return client, make_auth_header(admin["id"]), make_auth_header(student["id"])
+
+    def test_overview_http_contract_shape(self, http):
+        client, headers, _ = http
+        res = client.get("/api/admin/stats/overview", headers=headers)
+        assert (res.status_code, res.get_json()["code"]) == (200, 0)
+        data = res.get_json()["data"]
+        assert set(data) == set(_ZERO)
+        assert data["user_count"] == 2  # 库内仅本例管理员与学生各一名
+        assert data["category_distribution"] == [] and data["gmv_total"] == 0.0
+
+    def test_trend_http_days_default_and_range_boundary(self, http):
+        client, headers, _ = http
+        res = client.get("/api/admin/stats/trend", headers=headers)
+        assert (res.status_code, res.get_json()["code"]) == (200, 0)
+        body = res.get_json()["data"]
+        assert body["days"] == 7  # 缺省 7
+        assert body["points"] == [
+            _point(_TODAY - timedelta(days=n)) for n in reversed(range(7))
+        ]
+        assert client.get(
+            "/api/admin/stats/trend?days=1", headers=headers
+        ).get_json()["data"]["days"] == 1
+        body = client.get(
+            "/api/admin/stats/trend?days=30", headers=headers
+        ).get_json()["data"]
+        assert (body["days"], len(body["points"])) == (30, 30)
+
+    @pytest.mark.parametrize("raw", ["0", "31", "-1", "abc", "7.5", "1e0"])
+    def test_trend_http_invalid_days_is_9001_fields(self, http, raw):
+        client, headers, _ = http
+        res = client.get(f"/api/admin/stats/trend?days={raw}", headers=headers)
+        assert (res.status_code, res.get_json()["code"]) == (422, 9001)
+        assert res.get_json()["data"] == {"fields": {"days": "days 必须为 1–30 的整数"}}
+
+    def test_stats_endpoints_admin_required(self, http):
+        client, admin_headers, student_headers = http
+        for path in ("/api/admin/stats/overview", "/api/admin/stats/trend"):
+            res = client.get(path, headers=student_headers)
+            assert (res.status_code, res.get_json()["code"]) == (403, 1005)
+            res = client.get(path)
+            assert res.status_code == 401
+            assert res.get_json()["code"] in (1001, 1002, 1003)

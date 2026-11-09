@@ -1510,3 +1510,102 @@ class TestXLSXImport:
         ) == {"total_rows": 1, "success_count": 1, "failure_count": 0, "failures": []}
         self.db.session.expire_all()
         assert self.School.query.one().name == "哨兵大学"
+
+
+class TestImportEndpointHTTP:
+    """第 4 块：import 端点 HTTP 级接线（9001/6001 映射、越权、日志在册）。"""
+
+    @pytest.fixture()
+    def http(self, client, db_create_all, user_factory, make_auth_header):
+        admin = user_factory(role="admin")
+        student = user_factory()
+        return client, make_auth_header(admin["id"]), make_auth_header(student["id"])
+
+    @staticmethod
+    def _post(client, headers=None, *, raw=b"", filename=None):
+        from io import BytesIO
+
+        data = {"file": (BytesIO(raw), filename)} if filename is not None else {}
+        return client.post("/api/admin/schools/import", headers=headers or {},
+                           data=data, content_type="multipart/form-data")
+
+    @staticmethod
+    def _assert_db_clear():
+        from src.model import AdminLog, Campus, School, db
+
+        db.session.expire_all()
+        assert School.query.count() == Campus.query.count() == AdminLog.query.count() == 0
+
+    def test_import_endpoint_missing_file_is_9001_fields(self, http):
+        client, admin_headers, _ = http
+        res = self._post(client, admin_headers)
+        assert (res.status_code, res.get_json()["code"]) == (422, 9001)
+        assert res.get_json()["data"] == {"fields": {"file": "请选择 csv 或 xlsx 文件"}}
+        self._assert_db_clear()
+
+    @pytest.mark.parametrize(("case", "message"), [
+        ("suffix", "请选择 csv 或 xlsx 文件"),
+        ("oversize", "文件不能超过 2 MiB"),
+    ])
+    def test_import_endpoint_request_level_9001(self, http, case, message):
+        from src.services.school_import_service import MAX_FILE_BYTES
+
+        client, admin_headers, _ = http
+        header_line = "学校名称,是否多校区,校区名称\n".encode()
+        if case == "suffix":
+            res = self._post(client, admin_headers, raw=b"x", filename="schools.txt")
+        else:
+            res = self._post(client, admin_headers,
+                             raw=header_line + b"x" * (MAX_FILE_BYTES + 1 - len(header_line)),
+                             filename="schools.csv")
+        assert (res.status_code, res.get_json()["code"]) == (422, 9001)
+        assert res.get_json()["data"] == {"fields": {"file": message}}
+        self._assert_db_clear()
+
+    def test_import_endpoint_corrupt_xlsx_is_6001_data_null(self, http):
+        client, admin_headers, _ = http
+        res = self._post(client, admin_headers, raw=b"not a workbook", filename="a.xlsx")
+        assert (res.status_code, res.get_json()["code"]) == (422, 6001)
+        assert res.get_json()["data"] is None
+        self._assert_db_clear()
+
+    def test_import_endpoint_csv_success_and_log_in_store(self, http):
+        from src.model import AdminLog, Campus, School, db
+
+        client, admin_headers, _ = http
+        raw = "学校名称,是否多校区,校区名称\nHTTP大学,是,东区;西区\n".encode()
+        res = self._post(client, admin_headers, raw=raw, filename="schools.csv")
+        assert (res.status_code, res.get_json()["code"]) == (200, 0)
+        assert res.get_json()["data"] == {"total_rows": 1, "success_count": 1,
+                                          "failure_count": 0, "failures": []}
+        db.session.expire_all()
+        school = School.query.one()
+        assert school.name == "HTTP大学" and school.multi_campus is True
+        assert {c.name for c in Campus.query.all()} == {"东区", "西区"}
+        log = AdminLog.query.one()
+        assert (log.target_type, log.target_id, log.target_label, log.action,
+                log.reason) == ("import", 0, "学校批量导入", "import_schools",
+                                "成功 1 / 失败 0")
+
+    def test_import_endpoint_xlsx_success_http(self, http):
+        from src.model import School, db
+
+        client, admin_headers, _ = http
+        res = self._post(client, admin_headers, raw=_xlsx_bytes([["接口大学", "否", ""]]),
+                         filename="schools.xlsx")
+        assert (res.status_code, res.get_json()["code"]) == (200, 0)
+        assert res.get_json()["data"] == {"total_rows": 1, "success_count": 1,
+                                          "failure_count": 0, "failures": []}
+        db.session.expire_all()
+        assert School.query.one().name == "接口大学"
+
+    def test_import_endpoint_admin_required_envelope(self, http):
+        client, admin_headers, student_headers = http
+        for headers, expected in ((student_headers, (403, 1005)), (None, (401, None))):
+            res = self._post(client, headers, raw=b"x", filename="schools.csv")
+            assert res.status_code == expected[0]
+            if expected[1] is not None:
+                assert res.get_json()["code"] == expected[1]
+            else:
+                assert res.get_json()["code"] in (1001, 1002, 1003)
+        self._assert_db_clear()
