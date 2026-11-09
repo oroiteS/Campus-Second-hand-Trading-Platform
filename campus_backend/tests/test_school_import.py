@@ -552,3 +552,567 @@ def test_entry_guard_precedes_real_threads(tmp_path, entry, scenario, reason):
         ]
         assert report["index_calls"] == 1
         assert report["run_calls"] == (1 if entry == "main" else 0)
+
+
+# 第 2 块：CSV 请求/文件/行与真实 SQLite SAVEPOINT 事务。
+# 上方 45 个 guard 用例、子进程线程观察和回收保持原样。
+def _csv_file(rows=None, *, raw=None, filename="schools.csv", bom=False):
+    import csv
+    from io import BytesIO, StringIO
+
+    from werkzeug.datastructures import FileStorage
+
+    if raw is None:
+        output = StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\n")
+        writer.writerow(["学校名称", "是否多校区", "校区名称"])
+        writer.writerows(rows or [])
+        raw = output.getvalue().encode("utf-8-sig" if bom else "utf-8")
+    return FileStorage(stream=BytesIO(raw), filename=filename,
+                       content_type="application/octet-stream", content_length=1)
+
+
+@pytest.fixture()
+def csv_db(db_create_all, user_factory):
+    from src.model import User, db
+    from src.services import school_import_service
+
+    # 不改公共 conftest；在尚未写入的真实连接上启用并实查 FK。
+    connection = db.session.connection()
+    connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+    assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+    admin = user_factory(role="admin")
+    return db.session.get(User, admin["id"]), school_import_service
+
+
+class TestCSVImport:
+    @pytest.fixture(autouse=True)
+    def setup_csv(self, csv_db):
+        from src.common.errors import ApiError, ErrorCode
+        from src.model import AdminLog, Campus, School, db
+
+        self.admin, self.service = csv_db
+        self.db, self.School, self.Campus, self.Log = db, School, Campus, AdminLog
+        self.ApiError, self.ErrorCode = ApiError, ErrorCode
+
+    def assert_empty(self):
+        # 清除 ORM 缓存再查数据库；不是只检查 session.new。
+        self.db.session.expire_all()
+        assert self.School.query.count() == 0
+        assert self.Campus.query.count() == 0
+        assert self.Log.query.count() == 0
+
+    def assert_error(self, file, code):
+        with pytest.raises(self.ApiError) as caught:
+            self.service.import_schools(self.admin, file)
+        assert caught.value.error.code == code
+        assert caught.value.http_status == (500 if code == 9005 else 422)
+        if code == 9001:
+            assert set(caught.value.data) == {"fields"}
+            assert set(caught.value.data["fields"]) == {"file"}
+        else:
+            assert caught.value.data is None
+        self.assert_empty()
+        return caught.value
+
+    @pytest.mark.parametrize("bom", [False, True])
+    def test_csv_schema_success_boolean_enumeration_and_log(self, bom, monkeypatch):
+        flags = ["是", "true", "TrUe", "1", "否", "false", "FaLsE", "0", ""]
+        rows = [[f"中文大学{i}", flag, "东区；西区;南区" if i < 4 else ""]
+                for i, flag in enumerate(flags)]
+        commits = []
+        original_commit = self.db.session.commit
+
+        def commit():
+            self.db.session.flush()
+            assert self.School.query.count() == 9 and self.Campus.query.count() == 12
+            assert self.Log.query.count() == 1
+            commits.append(True)
+            original_commit()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(self.db.session, "commit", commit)
+            result = self.service.import_schools(self.admin, _csv_file(rows, bom=bom))
+        assert result == {"total_rows": 9, "success_count": 9,
+                          "failure_count": 0, "failures": []}
+        assert commits == [True]
+        self.db.session.expire_all()
+        schools = self.School.query.order_by(self.School.id).all()
+        assert [s.name for s in schools] == [r[0] for r in rows]
+        assert [s.multi_campus for s in schools] == [True] * 4 + [False] * 5
+        assert all(s.status == "enabled" for s in schools)
+        assert {c.name for c in self.Campus.query.all()} == {"东区", "西区", "南区"}
+        assert all(c.status == "enabled" for c in self.Campus.query.all())
+        log = self.Log.query.one()
+        assert (log.operator_id, log.target_type, log.target_id, log.target_label,
+                log.action, log.reason) == (
+            self.admin.id, "import", 0, "学校批量导入", "import_schools", "成功 9 / 失败 0")
+        assert self.ErrorCode.IMPORT_PARSE_ERROR.value == (6001, 422, "导入文件无法解析")
+
+    def test_csv_mixed_failures_physical_end_line_and_empty_records(self):
+        raw = ('学校名称,是否多校区,校区名称\n\n,,\n  ,  , \n'
+               '好大学,否,\n"坏\n大学",maybe,\n少列,否\n多列,否,,额外\n'
+               '后续大学,是,北区；南区\n').encode()
+        result = self.service.import_schools(self.admin, _csv_file(raw=raw))
+        assert result == {
+            "total_rows": 5, "success_count": 2, "failure_count": 3,
+            "failures": [
+                {"row": 7, "reason": "是否多校区取值非法"},
+                {"row": 8, "reason": "列数必须为 3"},
+                {"row": 9, "reason": "列数必须为 3"},
+            ],
+        }
+        assert {s.name for s in self.School.query.all()} == {"好大学", "后续大学"}
+        assert self.Log.query.one().reason == "成功 2 / 失败 3"
+
+    def test_csv_row_validation_unicode_boundaries_and_plain_text(self):
+        bad = [
+            ["", "否", "主区"], ["　", "否", "主区"], ["学" * 51, "否", ""],
+            ["布尔", "yes", ""], ["数字", "2", ""], ["中文", "真", ""],
+            ["单校", "否", "主区"], ["无校区", "是", ""],
+            ["前空段", "是", ";东区"], ["后空段", "是", "东区；"],
+            ["中空段", "是", "东区; ;西区"], ["校区超长", "是", "区" * 65],
+            ["重复校区", "是", "东区;东区"],
+            [" " + "学" * 49 + " ", "否", ""], ["😀" * 51, "否", ""],
+            ["校区原文65", "是", " " + "区" * 63 + " "],
+            ["布尔不能trim", " true ", ""], ["布尔空白", " ", ""],
+        ]
+        names = ["学" * 50, "😀" * 50, "e\u0301" * 25, " " + "学" * 48 + " ",
+                 '=SUM(1;2)', "+公式", "-公式", "@公式", "<script>文本</script>"]
+        good = [[name, "否", ""] for name in names]
+        raw_school = "  保留边空白大学　"
+        raw_campus = " " + "区" * 62 + " "
+        good += [[raw_school, "TRUE", raw_campus]]
+        result = self.service.import_schools(self.admin, _csv_file(bad + good))
+        assert result["total_rows"] == len(bad + good)
+        assert result["failure_count"] == len(bad)
+        assert result["success_count"] == len(good)
+        assert [r["row"] for r in result["failures"]] == list(range(2, len(bad) + 2))
+        assert {s.name for s in self.School.query.all()} == {*names, raw_school}
+        assert self.Campus.query.one().name == raw_campus
+        assert all(len(f["reason"]) < 80 for f in result["failures"])
+
+    def test_csv_original_multiline_names_segments_and_database_comparison(self):
+        existing = " 已存在 "
+        self.db.session.add(self.School(name=existing))
+        self.db.session.commit()
+        # 当前SQLite BINARY对原始值比较，不擅自strip；MySQL规则留真实库验收。
+        assert self.School.query.filter(self.School.name == "已存在").first() is None
+        raw_school = " 多\n行学校 "
+        result = self.service.import_schools(self.admin, _csv_file([
+            [existing, "否", ""], ["已存在", "否", ""],
+            [raw_school, "是", " 东\n区 ;西区 "],
+            [raw_school, "否", ""], ["多\n行学校", "否", ""],
+        ]))
+        assert result == {"total_rows": 5, "success_count": 3, "failure_count": 2,
+                          "failures": [{"row": 2, "reason": "学校名称已存在"},
+                                       {"row": 8, "reason": "学校名称已存在"}]}
+        assert {s.name for s in self.School.query.all()} == {
+            existing, "已存在", raw_school, "多\n行学校",
+        }
+        school = self.School.query.filter_by(name=raw_school).one()
+        assert {c.name for c in school.campuses} == {" 东\n区 ", "西区 "}
+        assert self.Log.query.one().reason == "成功 3 / 失败 2"
+
+    @pytest.mark.parametrize(("raw", "filename", "code"), [
+        (b"ignored", None, 9001), (b"ignored", "", 9001),
+        (b"ignored", "schools.xls", 9001), (b"ignored", "schools.csv.exe", 9001),
+        (b"", "schools.csv", 6001), (b"\xef\xbb\xbf", "schools.csv", 6001),
+        (b"wrong,header,columns\na,b,c\n", "schools.csv", 6001),
+        ("学校名称,是否多校区,校区名称\n".encode(), "schools.csv", 6001),
+        ("学校名称,是否多校区,校区名称\n\n,,\n , , \n".encode(), "schools.csv", 6001),
+        ("学校名称,是否多校区,校区名称\n合法,否,\n".encode() + b"\xff", "schools.csv", 6001),
+        ("学校名称,是否多校区,校区名称\n合法,否,\n\"未闭合,否,".encode(), "schools.csv", 6001),
+        ("学校名称,是否多校区,校区名称\n合法,否,\n\"损坏\"x,否,".encode(), "schools.csv", 6001),
+        ("学校名称 ,是否多校区,校区名称\n合法,否,\n".encode(), "schools.csv", 6001),
+    ])
+    def test_csv_request_and_whole_file_error_matrix(self, raw, filename, code):
+        file = None if filename is None else _csv_file(raw=raw, filename=filename)
+        self.assert_error(file, code)
+
+    @pytest.mark.parametrize("count", [1000, 1001])
+    def test_csv_data_row_limit_is_whole_file(self, count):
+        rows = [[f"学校{i}", "否", ""] for i in range(count)]
+        rows.insert(1, [])  # 空行不占1000数据行预算。
+        if count == 1001:
+            self.assert_error(_csv_file(rows), 6001)
+        else:
+            result = self.service.import_schools(self.admin, _csv_file(rows))
+            assert result == {"total_rows": 1000, "success_count": 1000,
+                              "failure_count": 0, "failures": []}
+            assert self.School.query.count() == 1000
+            assert self.Log.query.one().reason == "成功 1000 / 失败 0"
+
+    @pytest.mark.parametrize("delta", [-1, 0, 1])
+    def test_csv_actual_bounded_bytes_not_metadata_or_filename(self, delta):
+        from io import BytesIO
+
+        prefix = "学校名称,是否多校区,校区名称\n".encode()
+        suffix = b",false,\nnormal,false,\n"
+        size = self.service.MAX_FILE_BYTES + delta
+        data = prefix + b"x" * (size - len(prefix) - len(suffix)) + suffix
+        calls = []
+
+        class ObservedStream(BytesIO):
+            def read(self, count=-1):
+                calls.append(count)
+                return super().read(count)
+
+        file = _csv_file(raw=b"", filename="../../untrusted.CSV")
+        file.stream = ObservedStream(data)
+        file.headers["Content-Length"] = "0"  # 即使谎报大小也仍按实际字节。
+        if delta > 0:
+            self.assert_error(file, 9001)
+        else:
+            result = self.service.import_schools(self.admin, file)
+            assert result == {"total_rows": 2, "success_count": 1, "failure_count": 1,
+                              "failures": [{"row": 2, "reason": "学校名称长度须为 1–50 字符"}]}
+            assert self.School.query.one().name == "normal"
+        assert calls == [2 * 1024 * 1024 + 1]
+
+    @pytest.mark.parametrize("size", [131072, 131073])
+    def test_csv_large_field_is_row_failure_and_never_changes_global_limit(self, size, monkeypatch):
+        import csv
+
+        original = csv.field_size_limit
+
+        def read_only(*args):
+            assert not args, "request must not set or restore csv limit"
+            return original()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(csv, "field_size_limit", read_only)
+            result = self.service.import_schools(self.admin, _csv_file([
+                ["x" * size, "否", ""], ["正常", "否", ""],
+            ]))
+        assert (result["success_count"], result["failure_count"]) == (1, 1)
+        assert result["failures"][0]["row"] == 2
+        assert original() == 2 * 1024 * 1024
+
+    @pytest.mark.parametrize("cells", [9999, 10000, 10001])
+    def test_csv_cell_budget_counts_header_and_empty_cells(self, cells):
+        # 表头3 + 合法行3 + 全空的超宽记录；空行不计total但消耗资源预算。
+        file = _csv_file([["正常", "否", ""], [""] * (cells - 6)])
+        if cells > 10000:
+            self.assert_error(file, 6001)
+        else:
+            assert self.service.import_schools(self.admin, file) == {
+                "total_rows": 1, "success_count": 1, "failure_count": 0, "failures": [],
+            }
+
+    def test_csv_all_failures_still_one_log_but_empty_file_has_none(self):
+        result = self.service.import_schools(self.admin, _csv_file([
+            ["坏学校", "unknown", ""], ["坏学校二", "否", "不应有校区"],
+        ]))
+        assert result["total_rows"] == result["failure_count"] == 2
+        assert result["success_count"] == 0
+        assert self.School.query.count() == self.Campus.query.count() == 0
+        assert self.Log.query.one().reason == "成功 0 / 失败 2"
+
+    def test_csv_database_and_batch_duplicates_follow_actual_collation(self):
+        self.db.session.add(self.School(name="Alpha", status="disabled"))
+        self.db.session.commit()
+        # 直接查询实际列作为判断依据，不能用Python casefold推测MySQL。
+        case_equal = self.School.query.filter(self.School.name == "alpha").first() is not None
+        assert case_equal is False  # 本测试真实SQLite默认BINARY；不冒称MySQL实测。
+        result = self.service.import_schools(self.admin, _csv_file([
+            ["Alpha", "否", ""], ["alpha", "否", ""],
+            ["批内", "否", ""], ["批内", "否", ""], ["结束", "否", ""],
+        ]))
+        assert result == {"total_rows": 5, "success_count": 3, "failure_count": 2,
+                          "failures": [{"row": 2, "reason": "学校名称已存在"},
+                                       {"row": 5, "reason": "学校名称已存在"}]}
+        assert self.School.query.count() == 4
+        assert self.Log.query.one().reason == "成功 3 / 失败 2"
+
+    def test_csv_real_unique_race_rolls_back_savepoint_and_continues(self):
+        from sqlalchemy import event
+
+        inserted = []
+
+        def collide(mapper, connection, target):
+            if target.name == "竞争":
+                target.name = "已成功"
+
+        def observed(mapper, connection, target):
+            inserted.append(target.name)
+
+        event.listen(self.School, "before_insert", collide)
+        event.listen(self.School, "after_insert", observed)
+        try:
+            result = self.service.import_schools(self.admin, _csv_file([
+                ["已成功", "是", "东区"], ["竞争", "是", "西区"], ["后续", "否", ""],
+            ]))
+        finally:
+            event.remove(self.School, "before_insert", collide)
+            event.remove(self.School, "after_insert", observed)
+        assert result == {"total_rows": 3, "success_count": 2, "failure_count": 1,
+                          "failures": [{"row": 3, "reason": "学校名称已存在"}]}
+        assert inserted == ["已成功", "后续"]
+        assert {s.name for s in self.School.query.all()} == {"已成功", "后续"}
+        assert self.Campus.query.one().name == "东区"
+
+    @pytest.mark.parametrize("fault", [
+        "foreign_key", "other_unique", "unknown", "log_fk", "log_runtime",
+        "before_commit", "api_error",
+    ])
+    def test_csv_real_savepoints_outer_transaction_atomic_on_failure(self, fault, monkeypatch):
+        from sqlalchemy import event
+
+        engine = self.db.engine
+        statements = []
+        original_log = self.service.admin_log_service.record_admin_log
+        original_insert = self.service._insert_school
+        original_commit = self.db.session.commit
+        expected = self.ApiError(self.ErrorCode.VALIDATION_ERROR,
+                                 data={"fields": {"file": "受控失败"}})
+
+        def observe(conn, cursor, statement, params, context, many):
+            statements.append(statement)
+
+        def campus_fault(mapper, connection, target):
+            school = connection.execute(self.db.select(self.School.name).where(
+                self.School.id == target.school_id)).scalar()
+            if fault == "foreign_key" and school == "第二":
+                target.school_id = 999999
+
+        def school_fault(mapper, connection, target):
+            if fault == "other_unique" and target.name == "第二":
+                target.id = connection.execute(self.db.select(self.School.id)).scalar()
+
+        def log_fault(mapper, connection, target):
+            if fault == "log_fk":
+                target.operator_id = 999999
+
+        def insert(name, multi, campuses):
+            original_insert(name, multi, campuses)
+            if name == "第二" and fault in {"unknown", "api_error"}:
+                raise expected if fault == "api_error" else RuntimeError("private path /secret")
+
+        def log(*args, **kwargs):
+            value = original_log(*args, **kwargs)
+            if fault == "log_runtime":
+                self.db.session.flush()  # 日志已真实INSERT，仍须随学校撤回。
+                raise RuntimeError("private log failure")
+            return value
+
+        def commit():
+            if fault == "before_commit":
+                self.db.session.flush()  # 不假装commit后能撤回：故障在提交前。
+                raise RuntimeError("before driver commit")
+            return original_commit()
+
+        listeners = [(engine, "after_cursor_execute", observe),
+                     (self.Campus, "before_insert", campus_fault),
+                     (self.School, "before_insert", school_fault),
+                     (self.Log, "before_insert", log_fault)]
+        for target, name, callback in listeners:
+            event.listen(target, name, callback)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(self.service, "_insert_school", insert)
+                patch.setattr(self.service.admin_log_service, "record_admin_log", log)
+                patch.setattr(self.db.session, "commit", commit)
+                with pytest.raises(self.ApiError) as caught:
+                    self.service.import_schools(self.admin, _csv_file([
+                        ["第一", "是", "东区"], ["第二", "是", "西区"], ["第三", "否", ""],
+                    ]))
+            if fault == "api_error":
+                assert caught.value is expected
+            else:
+                assert caught.value.error.code == 9005
+                assert caught.value.message == self.ErrorCode.INTERNAL_ERROR.message
+                assert caught.value.data is None
+        finally:
+            for target, name, callback in reversed(listeners):
+                event.remove(target, name, callback)
+        assert any(s == "BEGIN" for s in statements)  # 真实外事务，不skip legacy SQLite。
+        releases = [s for s in statements if s.startswith("RELEASE SAVEPOINT")]
+        assert len(releases) >= (3 if fault.startswith("log_") or fault == "before_commit" else 1)
+        assert any(s.startswith("INSERT INTO") for s in statements)
+        self.assert_empty()
+        assert self.db.session.get(type(self.admin), self.admin.id) is not None
+
+    @pytest.mark.parametrize("number", [1213, 1205, 1062, 2013])
+    def test_csv_operational_error_rollback_and_busy_propagation(self, number, monkeypatch):
+        from sqlalchemy.exc import OperationalError
+
+        injected = OperationalError("test", {}, Exception(number, "injected"))
+        original = self.service._insert_school
+
+        def insert(name, multi, campuses):
+            original(name, multi, campuses)
+            if name == "第二":
+                raise injected  # 明确发生在commit前；不模拟提交中2013结果确定。
+
+        with monkeypatch.context() as patch:
+            patch.setattr(self.service, "_insert_school", insert)
+            error_type = OperationalError if number in {1213, 1205} else self.ApiError
+            with pytest.raises(error_type) as caught:
+                self.service.import_schools(self.admin, _csv_file([
+                    ["第一", "是", "校区"], ["第二", "否", ""],
+                ]))
+        if number in {1213, 1205}:
+            assert caught.value is injected
+        else:
+            assert caught.value.error.code == 9005
+        self.assert_empty()
+
+    @pytest.mark.parametrize("target_key", [True, False])
+    def test_csv_injected_mysql_shape_after_real_insert(self, target_key):
+        from pymysql.err import IntegrityError as MySQLIntegrityError
+        from sqlalchemy import event
+        from sqlalchemy.exc import IntegrityError
+
+        inserted = []
+        key = f"{self.School.__tablename__}.name" if target_key else "users.email"
+
+        def fault(mapper, connection, target):
+            inserted.append(target.name)
+            if target.name == "竞争":
+                # SQL已经真实执行；注入仅模拟驱动异常形态，不是MySQL实测。
+                raise IntegrityError("injected after INSERT", {}, MySQLIntegrityError(
+                    1062, f"Duplicate entry 'a, for key 'name', b' for key '{key}'"))
+
+        event.listen(self.School, "after_insert", fault)
+        try:
+            file = _csv_file([["第一", "是", "东区"], ["竞争", "否", ""], ["后续", "否", ""]])
+            if target_key:
+                result = self.service.import_schools(self.admin, file)
+                assert result == {"total_rows": 3, "success_count": 2, "failure_count": 1,
+                                  "failures": [{"row": 3, "reason": "学校名称已存在"}]}
+                assert {s.name for s in self.School.query.all()} == {"第一", "后续"}
+                assert inserted == ["第一", "竞争", "后续"]
+            else:
+                self.assert_error(file, 9005)
+                assert inserted == ["第一", "竞争"]
+        finally:
+            event.remove(self.School, "after_insert", fault)
+
+    def test_csv_existing_outer_transaction_is_not_begun_twice(self):
+        connection = self.db.session.connection()
+        connection.exec_driver_sql("BEGIN")
+        assert connection.connection.driver_connection.in_transaction is True
+        result = self.service.import_schools(self.admin, _csv_file([["正常", "否", ""]]))
+        assert result["success_count"] == 1
+        assert self.School.query.count() == self.Log.query.count() == 1
+
+    def test_csv_xlsx_boundary_is_explicitly_undelivered(self):
+        with pytest.raises(NotImplementedError, match="XLSX reader is not delivered"):
+            self.service.import_schools(
+                self.admin, _csv_file(raw=b"not a workbook", filename="a.xlsx"))
+        self.assert_empty()
+
+
+@pytest.mark.parametrize("prefix", ["", "b5be2-", "int5-"])
+def test_csv_exact_integrity_error_samples(prefix, monkeypatch):
+    import sqlite3
+
+    from sqlalchemy.exc import IntegrityError
+
+    from src.services import school_import_service as service
+
+    table = prefix + "schools"
+    cases = [
+        (Exception(1062, "Duplicate entry 'value' for key 'name'"), True),
+        (Exception(1062, f"Duplicate entry 'value' for key '{table}.name'"), True),
+        (Exception(1062, "Duplicate entry 'a', 'for key 'fake.name', comma' "
+                   f"for key '{table}.name'"), True),
+        (Exception(1062, "Duplicate entry 'a' for key 'name'" + " for key 'other'"), False),
+        (Exception(1062, "Duplicate entry 'a, for key 'name', b' for key 'other'"), False),
+        (Exception(1062, "Duplicate entry 'value' for key 'users.name'"), False),
+        (Exception(1062, "Duplicate entry 'value' for key 'different-schools.name'"), False),
+        (Exception(1062, "Duplicate entry 'value' for key 'name' trailing"), False),
+        (Exception(1062, "for key 'name'"), False),
+        (Exception("1062", "Duplicate entry 'value' for key 'name'"), False),
+        (Exception(1452, "Duplicate entry 'value' for key 'name'"), False),
+        (sqlite3.IntegrityError(f"UNIQUE constraint failed: {table}.name"), True),
+        (sqlite3.IntegrityError(f"UNIQUE constraint failed: {table}.name, {table}.id"), False),
+        (sqlite3.IntegrityError(f"UNIQUE constraint failed: {table}.id"), False),
+        (sqlite3.IntegrityError("UNIQUE constraint failed: users.name"), False),
+        (sqlite3.IntegrityError(f"prefix UNIQUE constraint failed: {table}.name"), False),
+        (sqlite3.IntegrityError("FOREIGN KEY constraint failed"), False),
+    ]
+    # 只替换解析所用的运行时表名；不改metadata/真实库、不冒称MySQL实测。
+    with monkeypatch.context() as patch:
+        patch.setattr(service.School, "__tablename__", table)
+        for orig, expected in cases:
+            assert service._is_school_name_conflict(IntegrityError("sample", {}, orig)) is expected
+
+
+def test_csv_runtime_tamper_stops_service_without_repair(tmp_path):
+    code = r'''
+import csv
+from io import BytesIO
+from werkzeug.datastructures import FileStorage
+from src.common import xlsx_guard as guard
+from src.services.school_import_service import import_schools
+guard.initialize_import_runtime({"OPENPYXL_DEFUSEDXML": "True"})
+csv.field_size_limit(128)
+try:
+    import_schools(None, FileStorage(stream=BytesIO(b"header"), filename="a.csv"))
+except guard.ImportRuntimeError:
+    assert csv.field_size_limit() == 128
+else:
+    raise AssertionError("runtime tamper became a content error or success")
+'''
+    result = subprocess.run([sys.executable, "-c", code], cwd=_BACKEND,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, f"tamper child exit={result.returncode}"
+
+
+def test_csv_concurrent_imports_never_mutate_parser_global(app, tmp_path, monkeypatch):
+    import csv
+    from concurrent.futures import ThreadPoolExecutor
+
+    from flask import Flask
+
+    from src.model import AdminLog, School, User, db
+    from src.services.school_import_service import import_schools
+
+    # 每线程独立SQLite库（不声称SQLite并发写锁等同MySQL）；检验共享CSV
+    # 解析器在并发完整服务调用期间无setter，计数/真实写入/日志各自一致。
+    applications = []
+    for index in range(2):
+        application = Flask(f"csv-concurrent-{index}")
+        application.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{tmp_path}/{index}.sqlite"
+        db.init_app(application)
+        with application.app_context():
+            db.session.connection().exec_driver_sql("PRAGMA foreign_keys=ON")
+            assert db.session.connection().exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            db.create_all()
+            db.session.add(User(username="admin", student_no="admin", email="admin@example.test",
+                                nickname="管理", display_name="管理", password_hash="unused",
+                                role="admin", auth_status="unverified", status="active"))
+            db.session.commit()
+        applications.append(application)
+
+    def run(application):
+        with application.app_context():
+            admin = User.query.one()
+            result = import_schools(admin, _csv_file([
+                ["x" * 131073, "否", ""], ["并发中文学校", "是", "东区;西区"],
+            ]))
+            assert School.query.one().name == "并发中文学校"
+            assert AdminLog.query.one().reason == "成功 1 / 失败 1"
+            return result
+
+    original = csv.field_size_limit
+
+    def read_only(*args):
+        assert not args, "concurrent request mutated csv limit"
+        return original()
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(csv, "field_size_limit", read_only)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(run, applications))
+        assert results == [{"total_rows": 2, "success_count": 1, "failure_count": 1,
+                            "failures": [{"row": 2, "reason": "学校名称长度须为 1–50 字符"}]}] * 2
+        assert original() == 2 * 1024 * 1024
+    finally:
+        for application in applications:
+            with application.app_context():
+                db.session.remove()
+                db.engine.dispose()
