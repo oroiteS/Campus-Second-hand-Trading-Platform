@@ -15,10 +15,9 @@ from werkzeug.exceptions import HTTPException, MethodNotAllowed
 from src.common import responses
 from src.common.auth import inject_scope, register_jwt_hooks
 from src.common.errors import ApiError, ErrorCode, map_http_status
-from src.common.socketio import socketio
+from src.common.xlsx_guard import initialize_import_runtime
 from src.config import get_config_class
 from src.model import db
-from src.router import register_routes
 
 # v2.3 §链.8：五个已有订单写入口的 endpoint 名（蓝图.视图函数）——按已
 # 匹配的 method + endpoint 判别，**不凭 URL 子串或共享 code 推断**。
@@ -39,6 +38,11 @@ def create_app(config_object: object = None) -> Flask:
     """创建并装配 Flask 应用。"""
     app = Flask(__name__)
     app.config.from_object(config_object or get_config_class())
+    initialize_import_runtime(app.config)
+    # Socket.IO 模块会启动 Gate 线程，路由链可能导入解析器；两者均须后置。
+    from src.common.socketio import socketio
+    from src.router import register_routes
+
     app.json.ensure_ascii = False  # 中文 message 原样输出
 
     # 扩展初始化（db 实例来自 model.py，此处仅 init_app；

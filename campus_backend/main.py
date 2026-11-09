@@ -6,12 +6,13 @@
 """
 
 from src.app import create_app
-from src.common.socketio import socketio
 
 app = create_app()
 
 
 def main() -> None:
+    from src.common.socketio import socketio
+
     # b4be：app.run → socketio.run（WebSocket 升级要求）。开发定位：
     # werkzeug 下运行 Socket.IO 需 allow_unsafe_werkzeug=True（队列限制，
     # 生产换 eventlet/gunicorn 时不传该参数）；debug 读 app.config，

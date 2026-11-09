@@ -116,6 +116,15 @@ class TestListLogs:
             assert {item["action"] for item in only_admin["items"]} == {"ban", "dismiss"}
             both = admin_log_service.list_logs("product", other.id, 1, 20)
             assert [item["action"] for item in both["items"]] == ["restore"]
+            # deliverable 6：import_schools 动作经 target_type=import 筛选可见。
+            admin_log_service.record_admin_log(
+                admin, "import", 0, "学校批量导入", "import_schools"
+            )
+            db.session.commit()
+            assert [
+                item["action"]
+                for item in admin_log_service.list_logs("import", None, 1, 20)["items"]
+            ] == ["import_schools"]
 
     def test_item_shape_matches_contract(self, app, db_create_all):
         with app.app_context():

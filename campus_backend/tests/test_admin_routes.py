@@ -1,5 +1,6 @@
-"""admin 蓝图路由测试：15 operation / 13 path 权限全覆盖（学生 1005 / 未
-登录 401）+ HTTP 冒烟 + url_map 与冻结契约 0.6.0 对齐（b5be2 3/3 留待接力）。"""
+"""admin 蓝图路由测试：18 operation / 16 path 权限全覆盖（学生 1005 / 未
+登录 401）+ HTTP 冒烟 + url_map 与冻结契约 0.6.0 全量对齐（b5be2 3/3 已
+接线；既有 b5be 13 path / 15 operation 零回归由独立断言保留）。"""
 
 import re
 
@@ -25,6 +26,9 @@ _ADMIN_ENDPOINTS = [
     ("/api/admin/categories", "post"),
     ("/api/admin/categories/1", "put"),
     ("/api/admin/logs", "get"),
+    ("/api/admin/stats/overview", "get"),
+    ("/api/admin/stats/trend", "get"),
+    ("/api/admin/schools/import", "post"),
 ]
 
 
@@ -32,7 +36,7 @@ class TestAdminPermissionMatrix:
     def test_student_is_rejected_1005_on_every_endpoint(
         self, client, db_create_all, approved_user, make_auth_header
     ):
-        """学生访问任一 /admin/* → 403/1005（15 endpoint 逐一）。"""
+        """学生访问任一 /admin/* → 403/1005（18 endpoint 逐一）。"""
         headers = make_auth_header(approved_user["id"])
         for path, method in _ADMIN_ENDPOINTS:
             res = getattr(client, method)(path, headers=headers, json={})
@@ -187,16 +191,15 @@ class TestAdminHttpSmoke:
 
 
 class TestUrlMapMatchesContract:
-    """url_map 与冻结契约 0.6.0 逐条对齐：本卡 15 op / 13 path 在场，
-    另加 ``/images/order-covers/{order_id}`` GET（v2.3 第 12 步已实装；
-    HEAD 为自动派生语义、非契约 operation，与契约口径说明一致）。
+    """url_map 与冻结契约 0.6.0 全量对齐：本卡 18 op / 16 path 在场
+    （含 HEAD 为自动派生语义、非契约 operation，与契约口径说明一致）。
 
-    b5be2 三 path（import/stats）仍按接力分账未实现，例外集合与任务卡
-    §6 分账逐条对应，不虚增也不遗漏。
+    b5be2 三 path（import/stats）已接线（例外#1 挂账清除）；既有 b5be
+    13 path / 15 operation 零回归由 ``test_b5be_existing_paths_zero_regression``
+    独立断言保留，不虚增也不遗漏。
     """
 
-    _PENDING_STEP12: set[str] = set()  # 第 12 步封面已实装，挂账清空
-    _PENDING_B5BE2 = {"/admin/schools/import", "/admin/stats/overview", "/admin/stats/trend"}
+    _B5BE2_PATHS = {"/admin/schools/import", "/admin/stats/overview", "/admin/stats/trend"}
 
     def test_admin_paths_match_contract(self, app):
         actual: dict[str, set[str]] = {}
@@ -221,26 +224,48 @@ class TestUrlMapMatchesContract:
                 for m in methods
                 if m.upper() in ("GET", "POST", "PUT", "PATCH", "DELETE")
             }
-        expected = {
-            p: ops
-            for p, ops in contract_admin.items()
-            if p not in self._PENDING_B5BE2
-        }
-        assert len(actual) == 13
-        assert sum(len(m) for m in actual.values()) == 15
-        assert actual == expected
+        assert len(actual) == 16
+        assert sum(len(m) for m in actual.values()) == 18
+        assert actual == contract_admin
 
-    def test_pending_paths_are_contract_registered_but_unimplemented(self, app):
-        """挂账面：仍未实现的接力 path 契约在场、实现侧规则缺位（显式）。"""
+    def test_b5be_existing_paths_zero_regression(self, app):
+        """既有 b5be 面：除 b5be2 三 path 外 13 path / 15 op 与契约全等。"""
+        actual: dict[str, set[str]] = {}
+        for rule in app.url_map.iter_rules():
+            if not rule.rule.startswith("/api/admin"):
+                continue
+            path = re.sub(r"<(?:int|string|path):[^>]+>", "{}", rule.rule).removeprefix("/api")
+            methods = {
+                m for m in rule.methods if m in ("GET", "POST", "PUT", "PATCH", "DELETE")
+            }
+            actual.setdefault(path, set()).update(methods)
+        existing = {p: ops for p, ops in actual.items() if p not in self._B5BE2_PATHS}
+        with open(Config.OPENAPI_YAML_PATH, encoding="utf-8") as f:
+            contract = yaml.safe_load(f)
+        expected = {}
+        for path, methods in contract["paths"].items():
+            normalized = re.sub(r"\{[^}]+\}", "{}", path)
+            if not normalized.startswith("/admin/") or normalized in self._B5BE2_PATHS:
+                continue
+            expected[normalized] = {
+                m.upper()
+                for m in methods
+                if m.upper() in ("GET", "POST", "PUT", "PATCH", "DELETE")
+            }
+        assert len(existing) == 13
+        assert sum(len(ops) for ops in existing.values()) == 15
+        assert existing == expected
+
+    def test_b5be2_routes_registered_with_contract_ops(self, app):
+        """接线面（例外#1 挂账清除）：三 path 契约在场且实现侧规则精确在位。"""
         actual_paths = {
             re.sub(r"<(?:int|string|path):[^>]+>", "{}", r.rule).removeprefix("/api")
             for r in app.url_map.iter_rules()
             if r.rule.startswith("/api/")
         }
-        assert set() == self._PENDING_STEP12  # 封面已实装（防例外集合陈旧）
-        for path in self._PENDING_B5BE2:
+        for path in self._B5BE2_PATHS:
             assert path in self._contract_paths()  # 契约在场
-            assert path not in actual_paths  # 实现未挂（挂账待接力）
+            assert path in actual_paths  # 实现已挂（挂账清除）
 
     def test_order_cover_route_registered(self, app):
         """第 12 步实装面：/api/images/order-covers/<order_id> 规则在位，

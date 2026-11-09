@@ -259,3 +259,55 @@ def list_logs():
             target_type, operator_id, pagination.page, pagination.page_size
         )
     )
+
+
+# ---- 统计（2 op / 2 rule）+ 学校导入（1 op / 1 rule）—— b5be2 接力接线。
+# 服务模块在视图内函数级导入：文件尾追加交付，既有 import 块零改动。----
+
+
+def _trend_days_arg() -> int:
+    """days query 解析：缺省 7；非整数 → 9001 fields（区间 1–30 归 service）。"""
+    raw = request.args.get("days")
+    if raw in (None, ""):
+        return 7
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise ApiError(
+            ErrorCode.VALIDATION_ERROR,
+            data={"fields": {"days": "days 必须为 1–30 的整数"}},
+        ) from None
+
+
+@bp.get("/stats/overview")
+@admin_required
+def stats_overview():
+    """GET /api/admin/stats/overview —— 全局核心指标（FR-ADM-05）。"""
+    from src.services import stats_service
+
+    return responses.success(stats_service.overview())
+
+
+@bp.get("/stats/trend")
+@admin_required
+def stats_trend():
+    """GET /api/admin/stats/trend —— 近 N 日趋势（缺省 7；非法 9001）。"""
+    from src.services import stats_service
+
+    return responses.success(stats_service.trend(_trend_days_arg()))
+
+
+@bp.post("/schools/import")
+@admin_required
+def import_schools():
+    """POST /api/admin/schools/import —— 学校批量导入（multipart file）。
+
+    请求级 9001（缺 file/后缀/超 2MiB）与文件级 6001 由服务抛 ApiError
+    走统一映射；路由不写业务、不重复记日志（import 日志在服务调用方
+    事务内落库）。
+    """
+    from src.services import school_import_service
+
+    return responses.success(
+        school_import_service.import_schools(g.current_user, request.files.get("file"))
+    )
