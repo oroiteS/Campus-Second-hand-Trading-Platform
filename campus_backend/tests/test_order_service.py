@@ -1029,3 +1029,258 @@ class TestPayStatusInterleavedAdvance:
             request_a.close()
             request_b.close()
             engine.dispose()
+
+
+@pytest.fixture()
+def r7_order(
+    client, db_create_all, school_fixtures, user_factory, category_fixtures,
+    product_factory, make_auth_header, app, monkeypatch, wired_events,
+):
+    """test_client 经原路由串接下单/支付/处置；非真实TCP，外部沿用autouse桩。"""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from sqlalchemy import event
+
+    from src.model import AdminLog, OrderCover
+    from src.services import events
+
+    seller = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
+    buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
+    admin = user_factory(role="admin")
+    product = product_factory(seller, category_fixtures.items[0].id)
+    headers = make_auth_header(buyer["id"])
+    admin_headers = make_auth_header(admin["id"])
+    response = client.post(ORDERS_URL, headers=headers, json=_buy_payload(product))
+    assert response.status_code == 200
+    original = response.get_json()["data"]
+    oid, pid = original["id"], product.id
+    cover = db.session.query(OrderCover).filter_by(order_id=oid).one()
+    cover_row = tuple(getattr(cover, c.name) for c in OrderCover.__table__.columns)
+    cover_path = Path(app.config["UPLOAD_DIR"]) / cover.storage_key
+    cover_bytes = cover_path.read_bytes()
+    observed = []
+    commits = []
+    session = db.session()
+    after_commit = commits.append  # 保留同一回调对象供 teardown 精确注销
+    event.listen(session, "after_commit", after_commit)
+    original_emit = events.emit
+
+    def emit(name, *args):
+        # 透明观测，不移除或替换任何原消费者；固定标量防后续ORM变更污染证据。
+        if name == events.PRODUCT_STATUS_CHANGED:
+            observed.append((name, args[0].id, args[1], args[0].status, len(commits)))
+        elif name == events.ORDER_PAID:
+            observed.append((name, args[0].id, args[0].status, len(commits)))
+        original_emit(name, *args)
+
+    monkeypatch.setattr(events, "emit", emit)
+
+    def action(name, *, who=None):
+        method = client.get if name == "pay-status" else client.post
+        return method(f"{ORDERS_URL}/{oid}/{name}", headers=who or headers)
+
+    def moderate(name):
+        result = client.post(
+            f"/api/admin/products/{pid}/takedown", headers=admin_headers,
+            json={"action": name, "reason": "R7 isolated regression"},
+        )
+        assert result.status_code == 200
+        return result.get_json()["data"]
+
+    def state():
+        # 全列快照检查零业务写入（含时间戳/支付流水/原始日志/封面引用）。
+        db.session.expire_all()
+        return tuple(
+            tuple(tuple(row) for row in db.session.execute(db.select(model.__table__)))
+            for model in (Order, Payment, Product, OrderStatusLog, AdminLog, OrderCover)
+        )
+
+    def assert_snapshot():
+        detail = client.get(f"{ORDERS_URL}/{oid}", headers=headers)
+        assert detail.status_code == 200
+        assert detail.get_json()["data"]["product"] == original["product"]
+        current = db.session.query(OrderCover).filter_by(order_id=oid).one()
+        assert tuple(getattr(current, c.name) for c in OrderCover.__table__.columns) == cover_row
+        assert cover_path.read_bytes() == cover_bytes
+
+    yield SimpleNamespace(
+        oid=oid, pid=pid, buyer=buyer, seller=seller, headers=headers,
+        action=action, moderate=moderate, state=state, assert_snapshot=assert_snapshot,
+        observed=observed, commits=commits,
+    )
+    event.remove(session, "after_commit", after_commit)
+
+
+@pytest.mark.parametrize("status", ["off_sale", "on_sale", "sold", "deleted"])
+def test_r7_complete_product_update_conflict_fixed_message(r7_order, status):
+    """新增授权：仅钉住complete商品条件UPDATE0的完整固定文案及整批回滚。"""
+    case = r7_order
+    assert case.action("pay-intent").status_code == 200
+    assert case.action("pay-status").status_code == 200
+    db.session.get(Product, case.pid).status = status
+    db.session.commit()
+    before, events_before = case.state(), list(case.observed)
+    _r7_unavailable(case.action("complete"))
+    assert case.state() == before
+    assert case.observed == events_before
+    case.assert_snapshot()
+
+
+def _r7_unavailable(response):
+    assert response.status_code == 409
+    assert response.get_json() == {
+        "code": 9003, "message": "订单当前不可操作，请稍后刷新重试", "data": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("action", "has_payment"),
+    [("pay-intent", False), ("pay-intent", True), ("pay-status", True)],
+)
+def test_r7_force_off_freezes_pending_then_restore_recovers(r7_order, action, has_payment):
+    case = r7_order
+    if has_payment:
+        assert case.action("pay-intent").status_code == 200
+    assert db.session.get(Order, case.oid).status == "pending_payment"
+    assert db.session.query(Payment).count() == int(has_payment)
+    assert case.moderate("force_off")["status"] == "off_sale"
+    before = case.state()
+    events_before, commits_before = list(case.observed), len(case.commits)
+    _r7_unavailable(case.action(action))
+    assert case.state() == before
+    assert case.observed == events_before  # 尤其禁止 ORDER_PAID
+    assert len(case.commits) == commits_before
+    case.assert_snapshot()
+    assert case.moderate("restore")["status"] == "trading"
+    assert case.action("pay-intent").status_code == 200
+    assert case.action("pay-status").status_code == 200
+    assert case.action("complete").status_code == 200
+    case.assert_snapshot()
+
+
+def test_r7_paid_poll_stays_idempotent_during_force_off(r7_order):
+    case = r7_order
+    assert case.action("pay-intent").status_code == 200
+    paid = case.action("pay-status")
+    assert paid.status_code == 200
+    case.moderate("force_off")
+    before, events_before = case.state(), list(case.observed)
+    assert case.action("pay-status").get_json() == paid.get_json()
+    _r7_unavailable(case.action("pay-intent"))
+    assert case.state() == before
+    assert case.observed == events_before
+    assert case.moderate("restore")["status"] == "trading"
+    assert case.action("complete").status_code == 200
+    case.assert_snapshot()
+
+
+@pytest.mark.parametrize("paid", [False, True])
+@pytest.mark.parametrize("forced_off", [False, True])
+def test_r7_cancel_restock_or_disposition_exemption(r7_order, paid, forced_off):
+    from src.services import events
+
+    case = r7_order
+    assert case.action("pay-intent").status_code == 200
+    if paid:
+        assert case.action("pay-status").status_code == 200
+    if forced_off:
+        case.moderate("force_off")
+    previous_events = len(case.observed)
+    previous_commits = len(case.commits)
+    previous_logs = db.session.query(OrderStatusLog).count()
+    result = case.action("cancel")
+    assert result.status_code == 200
+    assert result.get_json()["data"]["status"] == "cancelled"
+    db.session.expire_all()
+    product = db.session.get(Product, case.pid)
+    assert (product.status, product.forced_off) == (
+        "off_sale" if forced_off else "on_sale", forced_off,
+    )
+    assert db.session.query(Payment).one().status == ("refunded" if paid else "pending")
+    assert db.session.query(OrderStatusLog).count() == previous_logs + 1
+    log = db.session.query(OrderStatusLog).order_by(OrderStatusLog.id.desc()).first()
+    assert (log.from_status, log.to_status) == (
+        "paid" if paid else "pending_payment", "cancelled",
+    )
+    assert log.note == (
+        ("协商取消，支付退款，" if paid else "买家取消订单，")
+        + ("商品保持下架" if forced_off else "商品重新上架")
+    )
+    assert case.observed[previous_events:] == [(
+        events.PRODUCT_STATUS_CHANGED, case.pid,
+        "off_sale" if forced_off else "trading",
+        "off_sale" if forced_off else "on_sale", previous_commits + 1,
+    )]  # 原签名，恰一次，且在取消 commit 后；处置态绝不伪称回架
+    before, events_before = case.state(), list(case.observed)
+    _r7_unavailable(case.action("cancel"))
+    assert case.state() == before
+    assert case.observed == events_before
+    if forced_off:
+        assert case.moderate("restore")["status"] == "on_sale"
+        assert db.session.get(Order, case.oid).status == "cancelled"
+    case.assert_snapshot()
+
+
+@pytest.mark.parametrize("paid", [False, True])
+@pytest.mark.parametrize(
+    ("status", "forced_off"),
+    [("off_sale", False), ("on_sale", False), ("sold", False),
+     ("deleted", False), ("unknown", False), ("trading", True)],
+)
+def test_r7_cancel_other_product_states_rollback(r7_order, paid, status, forced_off):
+    """只有真实off_sale+forced_off豁免，不照抄超时的任意非trading放行。"""
+    case = r7_order
+    assert case.action("pay-intent").status_code == 200
+    if paid:
+        assert case.action("pay-status").status_code == 200
+    product = db.session.get(Product, case.pid)
+    product.status, product.forced_off = status, forced_off
+    db.session.commit()
+    before, events_before = case.state(), list(case.observed)
+    _r7_unavailable(case.action("cancel"))
+    assert case.state() == before  # 包括paid退款/取消日志全回滚
+    assert case.observed == events_before
+
+
+def test_r7_cancel_product_school_mismatch_must_not_restock(r7_order, school_fixtures):
+    case = r7_order
+    db.session.get(Product, case.pid).school_id = school_fixtures.single.id
+    db.session.commit()
+    before, events_before = case.state(), list(case.observed)
+    _r7_unavailable(case.action("cancel"))
+    assert case.state() == before
+    assert case.observed == events_before
+
+
+@pytest.mark.parametrize("action", ["pay-intent", "pay-status", "cancel"])
+@pytest.mark.parametrize(
+    "denial", ["self_unverified", "seller_unverified", "seller_moved", "other"],
+)
+def test_r7_disposition_does_not_relax_authorization(
+    r7_order, action, denial, school_fixtures, user_factory, make_auth_header,
+):
+    case = r7_order
+    assert case.action("pay-intent").status_code == 200
+    case.moderate("force_off")
+    headers = case.headers
+    if denial == "self_unverified":
+        db.session.get(User, case.buyer["id"]).auth_status = "unverified"
+    elif denial == "seller_unverified":
+        db.session.get(User, case.seller["id"]).auth_status = "unverified"
+    elif denial == "seller_moved":
+        db.session.get(User, case.seller["id"]).school_id = school_fixtures.single.id
+    else:
+        outsider = _verified(user_factory, school_fixtures.multi, school_fixtures.east)
+        headers = make_auth_header(outsider["id"])
+    db.session.commit()
+    before, events_before = case.state(), list(case.observed)
+    response = case.action(action, who=headers)
+    if denial == "self_unverified":
+        assert (response.status_code, response.get_json()["code"]) == (403, 1004)
+    elif denial == "other":
+        assert (response.status_code, response.get_json()["code"]) == (404, 9002)
+    else:
+        _r7_unavailable(response)
+    assert case.state() == before
+    assert case.observed == events_before
