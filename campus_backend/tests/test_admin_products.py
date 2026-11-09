@@ -585,3 +585,77 @@ class TestSensitiveHook:
             key in detail for key in ("hits", "matched_words", "sensitive_words")
         )
         assert product.moderation_status == "pending_review"
+
+
+@pytest.mark.parametrize("current_status", ["on_sale", "sold", "deleted", "off_sale"])
+def test_r7_takedown_consumes_fresh_locked_identity(
+    app, monkeypatch, tmp_path, fake_redis, current_status,
+):
+    """两连接真实SQL新值覆盖ORM旧对象；SQLite不证明FOR UPDATE排他性。
+
+    A保留trading identity，B独立提交新态；A普通ORM读取仍旧，但标量SQL
+    已读到新值。随后必须由生产锁读刷新，既检查状态域也检查事件old_status。
+    """
+    from types import SimpleNamespace
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from src.model import AdminLog
+    from src.services import admin_log_service, events
+    from tests.test_order_service import TestPayStatusInterleavedAdvance
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'r7-fresh.sqlite3'}")
+    db.metadata.create_all(engine)
+    session_a = sessionmaker(bind=engine)()
+    session_b = sessionmaker(bind=engine)()
+    observed = []
+    real_emit = events.emit
+
+    def emit(name, *args):
+        if name == events.PRODUCT_STATUS_CHANGED:
+            observed.append((args[1], args[0].status))
+        real_emit(name, *args)
+
+    try:
+        with app.app_context():
+            oid, buyer_id = TestPayStatusInterleavedAdvance._seed_pending_order(session_a)
+            old = session_a.get(Order, oid).product
+            pid = old.id
+            assert old.status == "trading"
+            current = session_b.get(Product, pid)
+            current.status = current_status
+            session_b.commit()
+            assert session_a.get(Product, pid) is old
+            assert old.status == "trading"
+            assert session_a.execute(
+                db.select(Product.status).where(Product.id == pid)
+            ).scalar_one() == current_status  # DB返回新值，而identity map仍旧
+            assert old.status == "trading"
+            isolated_db = SimpleNamespace(session=session_a, select=db.select)
+            monkeypatch.setattr(product_service, "db", isolated_db)
+            monkeypatch.setattr(admin_log_service, "db", isolated_db)
+            monkeypatch.setattr(events, "emit", emit)
+            if current_status == "on_sale":
+                result = product_service.admin_takedown(
+                    AdminStub(buyer_id), pid, {"action": "force_off", "reason": "R7"},
+                )
+                assert result["status"] == "off_sale"
+                assert observed == [("on_sale", "off_sale")]
+                assert session_a.query(AdminLog).count() == 1
+            else:
+                with pytest.raises(ApiError) as exc:
+                    product_service.admin_takedown(
+                        AdminStub(buyer_id), pid, {"action": "force_off", "reason": "R7"},
+                    )
+                assert exc.value.error.code == (9002 if current_status == "deleted" else 9003)
+                assert old.status == current_status  # 不是仅断言populate_existing参数
+                session_a.rollback()
+                assert session_a.query(AdminLog).count() == 0
+                assert observed == []
+                session_b.expire_all()
+                assert session_b.get(Product, pid).status == current_status
+    finally:
+        session_a.close()
+        session_b.close()
+        engine.dispose()

@@ -630,10 +630,10 @@ def _lock_product_row_or_conflict(product_id: int) -> None:
 
 
 def _restore_product_on_sale(product_id: int) -> None:
-    """商品回架（取消/超时）：条件更新 ``WHERE status='trading'`` → on_sale。
+    """取消时正常回架：条件更新 ``WHERE status='trading'`` → on_sale。
 
-    影响行数 0 属竞态防御（订单已被并发处置）——close_expired 场景调用方
-    需先以订单条件更新抢到处置权，此处理论恒命中；0 行则交由调用方回滚。
+    处置豁免由 cancel 在锁后判定；其余异常状态影响行数 0 时整批回滚，
+    包括已 flush 的订单、退款及流水，返回固定订单 9003。
     """
     result = db.session.execute(
         sa_update(Product)
@@ -642,7 +642,7 @@ def _restore_product_on_sale(product_id: int) -> None:
     )
     if result.rowcount == 0:
         db.session.rollback()
-        raise _status_conflict("商品状态已变化，操作未生效")
+        raise _order_action_unavailable()
 
 
 def _mark_product_sold(product_id: int, sold_at: datetime) -> None:
@@ -654,7 +654,7 @@ def _mark_product_sold(product_id: int, sold_at: datetime) -> None:
     )
     if result.rowcount == 0:
         db.session.rollback()
-        raise _status_conflict("商品状态已变化，操作未生效")
+        raise _order_action_unavailable()
 
 
 # ---- 投影（v2.3 A.2：精确字段 + viewer_role，不含实时对端身份/商品链接）----
@@ -872,7 +872,7 @@ def pay_intent(user: User, order_id: int, payload: dict | None) -> dict:
     v2.3：全部状态冲突（含管理员/重复发起）统一五入口固定 9003 文案。
     """
     fields: dict[str, str] = {}
-    order, _product = _locked_order_for_action(user, order_id, buyer_only=True)
+    order, product = _locked_order_for_action(user, order_id, buyer_only=True)
     channel = "wechat"
     raw_channel = (payload or {}).get("channel")
     if raw_channel is not None:
@@ -883,7 +883,7 @@ def pay_intent(user: User, order_id: int, payload: dict | None) -> dict:
     if fields:
         db.session.rollback()
         raise _fields_error(fields)
-    if order.status != "pending_payment":
+    if order.status != "pending_payment" or product.forced_off:
         db.session.rollback()
         raise _order_action_unavailable()
     payment = order.payment
@@ -932,7 +932,7 @@ def pay_status(user: User, order_id: int) -> dict:
     - **幂等**：已 paid 直返（不重复推进、不重复 emit，rollback 释放锁）；
     - cancelled / closed / completed → 五入口固定 9003。
     """
-    order, _product = _locked_order_for_action(user, order_id, buyer_only=True)
+    order, product = _locked_order_for_action(user, order_id, buyer_only=True)
     payment = order.payment
     if payment is None:
         db.session.rollback()
@@ -940,7 +940,8 @@ def pay_status(user: User, order_id: int) -> dict:
     if order.status == "paid":
         db.session.rollback()  # 幂等直返（零写入；释放行锁）
         return _pay_status_payload(order, payment)
-    if order.status != "pending_payment":
+    # 已 paid 的零写幂等保持原序；仅 pending 推进消费锁后处置态。
+    if order.status != "pending_payment" or product.forced_off:
         db.session.rollback()
         raise _order_action_unavailable()
     now = cst_now()
@@ -978,27 +979,41 @@ def complete(user: User, order_id: int) -> Order:
 def cancel(user: User, order_id: int) -> Order:
     """取消订单（按状态分叉）：pending 直接取消 / paid 协商取消（支付置 refunded）。
 
-    商品回架（trading → on_sale 条件更新）、状态流水、缓存失效同一事务；
-    commit 后 emit product.status_changed（向量 metadata 同步回 on_sale，
-    复用 b2 订阅方）；购买画像不回滚（决策点 12 已知取舍）。
+    商品回架（trading → on_sale 条件更新）与状态流水同一事务；仅
+    off_sale + forced_off 处置豁免回架，仍可取消/退款。commit 后失效缓存并
+    emit product.status_changed（真实旧/最终状态，复用 b2 订阅方）；
+    购买画像不回滚（决策点 12 已知取舍）。
     v2.3：撤销认证后用户 cancel 不可成功（锁内本人复核 1004/对端复核
     9003）；全部状态冲突统一五入口固定 9003 文案。
     """
-    order, _product = _locked_order_for_action(user, order_id, buyer_only=True)
+    order, product = _locked_order_for_action(user, order_id, buyer_only=True)
     if order.status == "pending_payment":
-        note = "买家取消订单，商品重新上架"
+        note = "买家取消订单，"
     elif order.status == "paid":
-        note = "协商取消，支付退款，商品重新上架"
+        note = "协商取消，支付退款，"
     else:
         db.session.rollback()
         raise _order_action_unavailable()
+    old_status = product.status
+    if product.forced_off:
+        if old_status != "off_sale":  # 只豁免真实处置态，不吞掉异常组合
+            db.session.rollback()
+            raise _order_action_unavailable()
+        note += "商品保持下架"
+    else:
+        # 共用锁定入口已当前读核卖家 approved 且同订单校；回架还须同商品校。
+        if product.school_id != order.school_id:
+            db.session.rollback()
+            raise _order_action_unavailable()
+        note += "商品重新上架"
     if order.status == "paid" and order.payment is not None:
         order.payment.status = "refunded"
     _transition(order, "cancelled", user.id, note)
-    _restore_product_on_sale(order.product_id)
+    if not product.forced_off:
+        _restore_product_on_sale(order.product_id)  # 其他非 trading 态仍整批回滚
     db.session.commit()
-    product_service.invalidate_detail_cache(order.product)
-    events.emit(events.PRODUCT_STATUS_CHANGED, order.product, "trading")
+    product_service.invalidate_detail_cache(product)
+    events.emit(events.PRODUCT_STATUS_CHANGED, product, old_status)
     return order
 
 

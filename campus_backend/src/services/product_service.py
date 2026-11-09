@@ -1015,6 +1015,7 @@ def admin_takedown(admin: User, product_id: int, payload: dict) -> dict:
     ).scalar_one()
     product = db.session.execute(
         db.select(Product).where(Product.id == product_id).with_for_update()
+        .execution_options(populate_existing=True)  # 覆盖提示读留在 identity map 的旧态
     ).scalar_one()
     if product is None or product.status == "deleted":
         raise product_not_found()
