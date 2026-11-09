@@ -1,14 +1,17 @@
 """学校导入：有界读取 → 完整文件解析 → 共用行校验/批事务。
 
 Reader 交付 (记录结束物理行号, 原始单元格列表)；文件级检查必须全部完成
-才允许写库。后续 XLSX reader 复用 _collect_rows / _validate_row / _import_rows，
-本阶段 XLSX 明确未实现，也不挂路由。请求不读取环境、不修改解析器全局值。
+才允许写库。CSV 与 XLSX 共用 _collect_rows / _validate_row / _import_rows；
+XLSX 的 ZIP 资源闸前置于 load_workbook。路由由后续接线块挂载；请求不读
+取环境、不修改解析器全局值。
 """
 
 import csv
 import re
+import zipfile
+import zlib
 from collections.abc import Iterable
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import PurePath
 
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -23,6 +26,18 @@ MAX_ROWS = 1000
 ALLOWED_SUFFIX = {".csv", ".xlsx"}
 _MAX_CELLS = 10000
 _HEADER = ["学校名称", "是否多校区", "校区名称"]
+# XLSX ZIP 资源闸（R4/统一）：与行/单元格上限职责分明——后者只防巨型工作表。
+_MAX_ZIP_MEMBERS = 50
+_MAX_ZIP_MEMBER_BYTES = 20 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024
+_MAX_ZIP_RATIO = 200
+_ZIP_CHUNK_BYTES = 256 * 1024
+# openpyxl/zip 解析面对损坏与恶意内容的异常收敛；guard.ImportRuntimeError
+# 属 RuntimeError，不在其列，篡改防护保持 fail-closed 原样上抛。
+_XLSX_PARSE_ERRORS = (
+    zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError,
+    KeyError, IndexError, TypeError, AttributeError, SyntaxError,
+)
 
 
 class _RowFailure(Exception):
@@ -93,9 +108,79 @@ def _read_csv(data: bytes) -> list[tuple[int, list[str]]]:
         raise ApiError(ErrorCode.IMPORT_PARSE_ERROR) from None
 
 
+def _scan_xlsx_zip(data: bytes) -> None:
+    """ZIP 逐成员有界校验，前置于 load_workbook；解压炸弹防护由本段承担。
+
+    不信任 ZipInfo 元数据：用 zf.open 分块实际解压并累计，超限即中断
+    读取。任一闸触发 → 整文件 6001（文件级，不做部分成功）。目录成员
+    （/结尾、size=0）安全跳过，压缩比计算对零压缩尺寸防除零。本段无
+    guard 调用，RuntimeError 捕获不会掩盖 ImportRuntimeError。
+    """
+    try:
+        with zipfile.ZipFile(BytesIO(data)) as archive:
+            members = archive.infolist()
+            if len(members) > _MAX_ZIP_MEMBERS:
+                raise ApiError(ErrorCode.IMPORT_PARSE_ERROR)
+            total = 0
+            for member in members:
+                if member.is_dir():
+                    continue
+                consumed = 0
+                with archive.open(member) as stream:
+                    while chunk := stream.read(_ZIP_CHUNK_BYTES):
+                        consumed += len(chunk)
+                        total += len(chunk)
+                        if (consumed > _MAX_ZIP_MEMBER_BYTES
+                                or total > _MAX_ZIP_TOTAL_BYTES):
+                            raise ApiError(ErrorCode.IMPORT_PARSE_ERROR)
+                if member.compress_size <= 0:
+                    if consumed:  # 元数据谎报零压缩尺寸却解出字节。
+                        raise ApiError(ErrorCode.IMPORT_PARSE_ERROR)
+                elif consumed >= _MAX_ZIP_RATIO * member.compress_size:
+                    raise ApiError(ErrorCode.IMPORT_PARSE_ERROR)  # 压缩比 ≥ 200。
+    except (zipfile.BadZipFile, zlib.error, RuntimeError, EOFError, OSError):
+        # 伪 zip/损坏流/加密成员/未支持压缩法等：文件整体读不了。
+        raise ApiError(ErrorCode.IMPORT_PARSE_ERROR) from None
+
+
+def _cell_text(value: object) -> str:
+    """单元格 → 与 csv 同构纯文本：空单元格为空串，其余按 str 纯文本。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
 def _read_xlsx(data: bytes) -> list[tuple[int, list[str]]]:
-    """第 3 块内部边界；不能以空结果或 6001 冒充已交付的 XLSX reader。"""
-    raise NotImplementedError("XLSX reader is not delivered in the CSV stage")
+    """XLSX reader：ZIP 资源闸先行；行值进入与 CSV 完全相同的校验路径。
+
+    行号 = 工作表物理行号（表头=1，数据自 2 起）；仅取首个工作表；
+    XXE/实体爆炸由进程级 defusedxml 在解析时拒绝。openpyxl 延迟导入，
+    顶层 import 链不早于 guard。
+    """
+    import openpyxl
+    from openpyxl.utils.exceptions import InvalidFileException
+
+    _scan_xlsx_zip(data)
+    workbook = None
+    try:
+        workbook = openpyxl.load_workbook(BytesIO(data), read_only=True, data_only=True)
+        worksheet = workbook.worksheets[0]  # 仅首个工作表；零工作表 → 6001
+
+        def records():
+            for index, values in enumerate(worksheet.iter_rows(values_only=True), start=1):
+                guard.assert_import_runtime_ready()
+                yield index, [_cell_text(value) for value in values]
+
+        return _collect_rows(records())
+    except (*_XLSX_PARSE_ERRORS, InvalidFileException):
+        # 若源于运行时篡改，保留 guard 的 fail-closed 语义（对齐 _read_csv）。
+        guard.assert_import_runtime_ready()
+        raise ApiError(ErrorCode.IMPORT_PARSE_ERROR) from None
+    finally:
+        if workbook is not None:
+            workbook.close()
 
 
 def _validate_row(values: list[str]) -> tuple[str, bool, list[str]]:

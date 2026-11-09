@@ -997,11 +997,12 @@ class TestCSVImport:
         assert result["success_count"] == 1
         assert self.School.query.count() == self.Log.query.count() == 1
 
-    def test_csv_xlsx_boundary_is_explicitly_undelivered(self):
-        with pytest.raises(NotImplementedError, match="XLSX reader is not delivered"):
-            self.service.import_schools(
-                self.admin, _csv_file(raw=b"not a workbook", filename="a.xlsx"))
-        self.assert_empty()
+    def test_xlsx_corrupt_bytes_rejected_6001(self):
+        # 主agent裁决B：替换 CSV 阶段占位用例（原 test_csv_xlsx_boundary_
+        # is_explicitly_undelivered，1:1）——XLSX 已交付，非 zip 字节属
+        # 冻结矩阵「后缀合法但损坏 → 文件级 6001」，不 skip 不弱化。
+        self.assert_error(
+            _csv_file(raw=b"not a workbook", filename="a.xlsx"), 6001)
 
 
 @pytest.mark.parametrize("prefix", ["", "b5be2-", "int5-"])
@@ -1116,3 +1117,396 @@ def test_csv_concurrent_imports_never_mutate_parser_global(app, tmp_path, monkey
             with application.app_context():
                 db.session.remove()
                 db.engine.dispose()
+
+
+# 第 3 块：XLSX reader——ZIP 资源闸前置 + 与 CSV 同构的行校验路径。
+# 除主agent裁决的唯一 1:1 占位替换（test_xlsx_corrupt_bytes_rejected_6001）
+# 外，本文件相对 CSV 交付基线纯追加。用例全部以 zipfile/openpyxl 现场构造
+# 字节包，无手工文件依赖；运行环境必须 OPENPYXL_DEFUSEDXML=True（见正控）。
+_MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_OFFICE_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_SENTINEL_SHARED = ["学校名称", "是否多校区", "校区名称", "哨兵大学", "否"]
+_HAND_PROLOG = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+_HAND_HEADER_ROW = ('<row r="1"><c r="A1" t="s"><v>0</v></c>'
+                    '<c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>')
+
+
+def _xlsx_bytes(rows=None, *, header=("学校名称", "是否多校区", "校区名称")):
+    from io import BytesIO
+
+    import openpyxl
+
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(list(header))
+    for row in rows or []:
+        sheet.append(list(row))
+    buffer = BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def _xlsx_file(raw, filename="schools.xlsx"):
+    from io import BytesIO
+
+    from werkzeug.datastructures import FileStorage
+
+    return FileStorage(stream=BytesIO(raw), filename=filename,
+                       content_type="application/octet-stream", content_length=1)
+
+
+def _hand_parts(shared, sheet_xml, shared_xml=None):
+    """「除注明注入外完全有效」的手工 xlsx 部件表（共享字符串索引 s0..s4）。"""
+    content_types = (
+        _HAND_PROLOG
+        + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        + '<Default Extension="rels" ContentType='
+        + '"application/vnd.openxmlformats-package.relationships+xml"/>'
+        + '<Default Extension="xml" ContentType="application/xml"/>'
+        + '<Override PartName="/xl/workbook.xml" ContentType='
+        + '"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        + '<Override PartName="/xl/worksheets/sheet1.xml" ContentType='
+        + '"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        + '<Override PartName="/xl/sharedStrings.xml" ContentType='
+        + '"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+        + "</Types>")
+    root_rels = (
+        _HAND_PROLOG + f'<Relationships xmlns="{_REL_NS}">'
+        + f'<Relationship Id="rId1" Type="{_OFFICE_NS}/officeDocument" '
+        + 'Target="xl/workbook.xml"/></Relationships>')
+    workbook_xml = (
+        _HAND_PROLOG + f'<workbook xmlns="{_MAIN_NS}" xmlns:r="{_OFFICE_NS}">'
+        + '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+    workbook_rels = (
+        _HAND_PROLOG + f'<Relationships xmlns="{_REL_NS}">'
+        + f'<Relationship Id="rId1" Type="{_OFFICE_NS}/worksheet" '
+        + 'Target="worksheets/sheet1.xml"/>'
+        + f'<Relationship Id="rId2" Type="{_OFFICE_NS}/sharedStrings" '
+        + 'Target="sharedStrings.xml"/></Relationships>')
+    if shared_xml is None:
+        shared_xml = (
+            _HAND_PROLOG + f'<sst xmlns="{_MAIN_NS}" count="{len(shared)}" '
+            + f'uniqueCount="{len(shared)}">'
+            + "".join(f"<si><t>{text}</t></si>" for text in shared) + "</sst>")
+    return [("[Content_Types].xml", content_types), ("_rels/.rels", root_rels),
+            ("xl/workbook.xml", workbook_xml),
+            ("xl/_rels/workbook.xml.rels", workbook_rels),
+            ("xl/sharedStrings.xml", shared_xml),
+            ("xl/worksheets/sheet1.xml", sheet_xml)]
+
+
+def _handbuilt_xlsx(*, shared, sheet_xml, extra=None, shared_xml=None):
+    import zipfile
+    from io import BytesIO
+
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, text in _hand_parts(shared, sheet_xml, shared_xml):
+            archive.writestr(name, text)
+        for name, blob in (extra or {}).items():
+            archive.writestr(name, blob)
+    return buffer.getvalue()
+
+
+def _hand_sheet_xml(data_rows=((3, 4),)):
+    """共享字符串版有效工作表：表头引用 s0/s1/s2；数据行给 A/B 列索引。"""
+    rows = [_HAND_HEADER_ROW]
+    for offset, indices in enumerate(data_rows, start=2):
+        rendered = "".join(f'<c r="{column}{offset}" t="s"><v>{index}</v></c>'
+                           for column, index in zip("ABC", indices, strict=False))
+        rows.append(f'<row r="{offset}">{rendered}</row>')
+    return (_HAND_PROLOG + f'<worksheet xmlns="{_MAIN_NS}">'
+            + f'<dimension ref="A1:C{1 + len(data_rows)}"/>'
+            + '<sheetData>' + "".join(rows) + "</sheetData></worksheet>")
+
+
+def _entity_xlsx(kind, *, with_entity):
+    """XXE/实体爆炸样本与「除实体外逐字节同构」的无实体对照组。"""
+    if kind in ("xxe_sheet", "billion_laughs"):
+        if not with_entity:
+            doctype, text = "", "哨兵大学"
+        elif kind == "xxe_sheet":
+            doctype = ('<!DOCTYPE worksheet [<!ENTITY xxe SYSTEM '
+                       '"http://127.0.0.1:9/xxe-probe">]>')
+            text = "&xxe;"
+        else:
+            declarations = ['<!ENTITY e0 "AAAAAAAAAA">']
+            for level in range(1, 9):
+                declarations.append(f'<!ENTITY e{level} "{"&e{level - 1};"*10}>')
+            doctype = "<!DOCTYPE worksheet [" + "".join(declarations) + "]>"
+            text = "&e8;"
+        sheet = (_HAND_PROLOG + doctype + f'<worksheet xmlns="{_MAIN_NS}">'
+                 + '<dimension ref="A1:C2"/><sheetData>' + _HAND_HEADER_ROW
+                 + '<row r="2"><c r="A2" t="inlineStr"><is><t>' + text
+                 + "</t></is></c>" + '<c r="B2" t="s"><v>4</v></c></row>'
+                 + "</sheetData></worksheet>")
+        return _handbuilt_xlsx(shared=_SENTINEL_SHARED, sheet_xml=sheet)
+    if with_entity:
+        doctype = ('<!DOCTYPE sst [<!ENTITY xxe SYSTEM '
+                   '"http://127.0.0.1:9/xxe-probe">]>')
+        name_text = "&xxe;"
+    else:
+        doctype, name_text = "", "哨兵大学"
+    shared_xml = (
+        _HAND_PROLOG + doctype
+        + f'<sst xmlns="{_MAIN_NS}" count="5" uniqueCount="5">'
+        + "<si><t>学校名称</t></si><si><t>是否多校区</t></si>"
+        + "<si><t>校区名称</t></si>"
+        + f"<si><t>{name_text}</t></si><si><t>否</t></si></sst>")
+    return _handbuilt_xlsx(shared=_SENTINEL_SHARED, sheet_xml=_hand_sheet_xml(),
+                           shared_xml=shared_xml)
+
+
+def _forbid_network(monkeypatch):
+    """请求路径网络屏蔽：解析期间任何 socket/连接/DNS 调用即断言失败。"""
+    import socket
+
+    def banned(*args, **kwargs):
+        raise AssertionError("xlsx 解析期间出现网络调用")
+
+    for name in ("create_connection", "getaddrinfo", "socket"):
+        monkeypatch.setattr(socket, name, banned)
+
+
+def test_xlsx_runtime_positive_control():
+    """正控：回归命令已注入 OPENPYXL_DEFUSEDXML=True，defusedxml 真实生效。"""
+    import defusedxml.ElementTree
+    import openpyxl
+    import openpyxl.xml.functions as functions
+
+    assert openpyxl.DEFUSEDXML is True
+    assert functions.iterparse is defusedxml.ElementTree.iterparse
+    assert functions.fromstring is defusedxml.ElementTree.fromstring
+    assert openpyxl.LXML is False and functions.LXML is False
+
+
+class TestXLSXImport:
+    @pytest.fixture(autouse=True)
+    def setup_xlsx(self, csv_db):
+        from src.common.errors import ApiError, ErrorCode
+        from src.model import AdminLog, Campus, School, db
+
+        self.admin, self.service = csv_db
+        self.db, self.School, self.Campus, self.Log = db, School, Campus, AdminLog
+        self.ApiError, self.ErrorCode = ApiError, ErrorCode
+
+    def assert_empty(self):
+        # 清除 ORM 缓存再查数据库；不是只检查 session.new。
+        self.db.session.expire_all()
+        assert self.School.query.count() == 0
+        assert self.Campus.query.count() == 0
+        assert self.Log.query.count() == 0
+
+    def assert_error(self, file, code):
+        with pytest.raises(self.ApiError) as caught:
+            self.service.import_schools(self.admin, file)
+        assert caught.value.error.code == code
+        assert caught.value.http_status == (500 if code == 9005 else 422)
+        self.assert_empty()
+        return caught.value
+
+    def assert_control_imports(self):
+        """哨兵对照：无注入的手工有效包可导入，证明负测 6001 归因于注入本身。"""
+        assert self.service.import_schools(
+            self.admin, _xlsx_file(_handbuilt_xlsx(
+                shared=_SENTINEL_SHARED, sheet_xml=_hand_sheet_xml()))
+        ) == {"total_rows": 1, "success_count": 1, "failure_count": 0, "failures": []}
+        self.db.session.expire_all()
+        assert self.School.query.one().name == "哨兵大学"
+
+    def test_xlsx_success_boolean_enumeration_chinese_roundtrip_and_log(self):
+        flags = ["是", "true", "TrUe", "1", "否", "false", "FaLsE", "0", ""]
+        rows = [[f"中文大学{i}", flag, "东区；西区;南区" if i < 4 else ""]
+                for i, flag in enumerate(flags)]
+        result = self.service.import_schools(self.admin, _xlsx_file(_xlsx_bytes(rows)))
+        assert result == {"total_rows": 9, "success_count": 9,
+                          "failure_count": 0, "failures": []}
+        self.db.session.expire_all()
+        schools = self.School.query.order_by(self.School.id).all()
+        assert [s.name for s in schools] == [r[0] for r in rows]  # 中文读回不乱码
+        assert [s.multi_campus for s in schools] == [True] * 4 + [False] * 5
+        assert {c.name for c in self.Campus.query.all()} == {"东区", "西区", "南区"}
+        assert (self.Log.query.one().target_type, self.Log.query.one().target_id,
+                self.Log.query.one().target_label, self.Log.query.one().action,
+                self.Log.query.one().reason) == (
+            "import", 0, "学校批量导入", "import_schools", "成功 9 / 失败 0")
+
+    def test_xlsx_failures_use_physical_sheet_rows_and_blank_rows_skip(self):
+        from io import BytesIO
+
+        import openpyxl
+
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        for column, text in zip("ABC", ("学校名称", "是否多校区", "校区名称"),
+                                strict=False):
+            sheet[f"{column}1"] = text
+        sheet["A2"], sheet["B2"], sheet["C2"] = "好大学", "是", "东区；西区"
+        sheet["A4"], sheet["B4"], sheet["C4"] = "布尔坏", "maybe", ""  # 物理第3行留空
+        sheet["A5"], sheet["B5"], sheet["C5"] = "学" * 51, "否", ""
+        sheet["A6"], sheet["B6"], sheet["C6"] = "尾大学", "否", ""
+        buffer = BytesIO()
+        workbook.save(buffer)
+        result = self.service.import_schools(self.admin, _xlsx_file(buffer.getvalue()))
+        assert result == {
+            "total_rows": 4, "success_count": 2, "failure_count": 2,
+            "failures": [
+                {"row": 4, "reason": "是否多校区取值非法"},
+                {"row": 5, "reason": "学校名称长度须为 1–50 字符"},
+            ],
+        }
+        self.db.session.expire_all()
+        assert {s.name for s in self.School.query.all()} == {"好大学", "尾大学"}
+        assert self.Campus.query.count() == 2
+        assert self.Log.query.one().reason == "成功 2 / 失败 2"
+
+    def test_xlsx_leading_sparse_rows_keep_physical_numbering(self):
+        from io import BytesIO
+
+        import openpyxl
+
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        for column, text in zip("ABC", ("学校名称", "是否多校区", "校区名称"),
+                                strict=False):
+            sheet[f"{column}1"] = text
+        sheet["A4"], sheet["B4"], sheet["C4"] = "学" * 51, "否", ""  # 物理行2/3未写入
+        sheet["A5"], sheet["B5"], sheet["C5"] = "😀大学", "否", ""
+        buffer = BytesIO()
+        workbook.save(buffer)
+        result = self.service.import_schools(self.admin, _xlsx_file(buffer.getvalue()))
+        assert result == {
+            "total_rows": 2, "success_count": 1, "failure_count": 1,
+            "failures": [{"row": 4, "reason": "学校名称长度须为 1–50 字符"}],
+        }
+        self.db.session.expire_all()
+        assert self.School.query.one().name == "😀大学"  # emoji 读回不乱码
+
+    @pytest.mark.parametrize("count", [1000, 1001])
+    def test_xlsx_data_row_limit_is_whole_file(self, count):
+        rows = [[f"学校{i}", "否", ""] for i in range(count)]
+        if count == 1001:
+            self.assert_error(_xlsx_file(_xlsx_bytes(rows)), 6001)
+        else:
+            result = self.service.import_schools(
+                self.admin, _xlsx_file(_xlsx_bytes(rows)))
+            assert result == {"total_rows": 1000, "success_count": 1000,
+                              "failure_count": 0, "failures": []}
+            self.db.session.expire_all()
+            assert self.School.query.count() == 1000
+            assert self.Log.query.one().reason == "成功 1000 / 失败 0"
+
+    def test_xlsx_blank_wide_row_consumes_cell_budget(self):
+        from openpyxl.utils import get_column_letter
+
+        # 无 dimension 部件 → 读取端不补宽；单个全空行 10001 个空单元格，
+        # 空行不计 total_rows 但仍计入单元格预算 → 与 CSV 同一 10000 预算闸。
+        cells = "".join(f'<c r="{get_column_letter(column)}2"/>'
+                        for column in range(1, 10002))
+        sheet = (_HAND_PROLOG + f'<worksheet xmlns="{_MAIN_NS}"><sheetData>'
+                 + _HAND_HEADER_ROW + f'<row r="2">{cells}</row>'
+                 + "</sheetData></worksheet>")
+        raw = _handbuilt_xlsx(shared=_SENTINEL_SHARED, sheet_xml=sheet)
+        assert len(raw) < self.service.MAX_FILE_BYTES  # 未触发请求级 2MiB 闸
+        self.assert_error(_xlsx_file(raw), 6001)
+        self.assert_control_imports()
+
+    @pytest.mark.parametrize(("header", "rows"), [
+        (("错误列", "是否多校区", "校区名称"), [["大学", "否", ""]]),
+        (("学校名称", "是否多校区", "校区名称"), None),
+    ])
+    def test_xlsx_wrong_header_and_empty_data_are_file_level(self, header, rows):
+        self.assert_error(_xlsx_file(_xlsx_bytes(rows, header=header)), 6001)
+
+    @pytest.mark.parametrize("corruption", ["truncated", "deflate_flipped"])
+    def test_xlsx_corrupted_archive_variants_rejected(self, corruption):
+        raw = _handbuilt_xlsx(shared=_SENTINEL_SHARED, sheet_xml=_hand_sheet_xml())
+        if corruption == "truncated":
+            damaged = raw[:-40]  # 截掉 EOCD，结构级损坏
+        else:
+            mutable = bytearray(raw)
+            middle = len(mutable) // 2
+            mutable[middle:middle + 32] = b"\xff" * 32  # 打断压缩流/中央目录
+            damaged = bytes(mutable)
+        self.assert_error(_xlsx_file(damaged), 6001)
+
+    def test_xlsx_encrypted_member_rejected_and_clean_twin_imports(self):
+        import zipfile
+        from io import BytesIO
+
+        # CPython writestr 会重置 flag_bits（_open_to_write 置 0x00），加密
+        # 形态只能写后补旗标：加密成员固定末位写入，局部头 +6、中央目录
+        # +8 分别置位，与真实加密包读取端所见一致。
+        buffer = BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, text in _hand_parts(_SENTINEL_SHARED, _hand_sheet_xml()):
+                archive.writestr(name, text)
+            archive.writestr("xl/encrypted.bin", b"password-protected")
+        raw = bytearray(buffer.getvalue())
+        raw[raw.rfind(b"PK\x03\x04") + 6] |= 0x1
+        raw[raw.rfind(b"PK\x01\x02") + 8] |= 0x1
+        damaged = bytes(raw)
+        assert len(damaged) < self.service.MAX_FILE_BYTES
+        self.assert_error(_xlsx_file(damaged), 6001)
+        self.assert_control_imports()
+
+    def test_xlsx_zip_member_count_gate(self):
+        extras = {f"xl/extra/filler{index:02d}.bin": "<x/>" for index in range(48)}
+        raw = _handbuilt_xlsx(shared=_SENTINEL_SHARED, sheet_xml=_hand_sheet_xml(),
+                              extra=extras)
+        assert len(raw) < self.service.MAX_FILE_BYTES
+        self.assert_error(_xlsx_file(raw), 6001)  # 6 有效部件 + 48 填充 = 54 > 50
+        self.assert_control_imports()
+
+    def test_xlsx_zip_single_member_size_gate(self):
+        extras = {"xl/extra/huge.bin": b"\x00" * (20 * 1024 * 1024 + 1)}
+        raw = _handbuilt_xlsx(shared=_SENTINEL_SHARED, sheet_xml=_hand_sheet_xml(),
+                              extra=extras)
+        assert len(raw) < self.service.MAX_FILE_BYTES  # 高压缩，远低于请求级 2MiB
+        self.assert_error(_xlsx_file(raw), 6001)  # 单成员实际解压 20MiB+1
+        self.assert_control_imports()
+
+    def test_xlsx_zip_total_size_gate(self):
+        # 前两个填充用「随机 16KiB 块×1280」：重复周期小于 deflate 32KiB
+        # 窗口（32768 恰等窗宽时 zlib 无法回引，ratio=1），压缩比 ~60
+        # （<200，不触发比例闸）且压缩后 ~350KiB/个（总和 <2MiB，不触发
+        # 请求级 9001）；第三个用零填充，累计解压在读取途中越过 50MiB
+        # → 中断读取 → 6001。
+        stretch = os.urandom(16 * 1024) * 1280  # 恰 20MiB
+        extras = {
+            "xl/extra/one.bin": stretch,
+            "xl/extra/two.bin": stretch,
+            "xl/extra/three.bin": b"\x00" * (10 * 1024 * 1024 + 64 * 1024),
+        }
+        raw = _handbuilt_xlsx(shared=_SENTINEL_SHARED, sheet_xml=_hand_sheet_xml(),
+                              extra=extras)
+        assert len(raw) < self.service.MAX_FILE_BYTES
+        self.assert_error(_xlsx_file(raw), 6001)  # 20MiB+20MiB+10.0625MiB > 50MiB
+        self.assert_control_imports()
+
+    def test_xlsx_zip_ratio_gate(self):
+        extras = {"xl/extra/bomb.bin": b"\x00" * (8 * 1024 * 1024)}
+        raw = _handbuilt_xlsx(shared=_SENTINEL_SHARED, sheet_xml=_hand_sheet_xml(),
+                              extra=extras)
+        assert len(raw) < self.service.MAX_FILE_BYTES
+        self.assert_error(_xlsx_file(raw), 6001)  # 8MiB/压缩后 ~8KiB ≈ 比例 1000 ≥ 200
+        self.assert_control_imports()
+
+    def test_xlsx_giant_shared_strings_rejected(self):
+        giant = _SENTINEL_SHARED + ["A" * (20 * 1024 * 1024 + 1)]
+        raw = _handbuilt_xlsx(shared=giant, sheet_xml=_hand_sheet_xml())
+        assert len(raw) < self.service.MAX_FILE_BYTES
+        self.assert_error(_xlsx_file(raw), 6001)  # sharedStrings 单成员解压 >20MiB
+        self.assert_control_imports()
+
+    @pytest.mark.parametrize("kind", ["xxe_sheet", "xxe_sharedstrings", "billion_laughs"])
+    def test_xlsx_entity_attacks_rejected_without_network(self, kind, monkeypatch):
+        _forbid_network(monkeypatch)
+        self.assert_error(_xlsx_file(_entity_xlsx(kind, with_entity=True)), 6001)
+        # 对照：同包去掉实体后可导入 → 6001 归因于实体防护而非结构损坏。
+        assert self.service.import_schools(
+            self.admin, _xlsx_file(_entity_xlsx(kind, with_entity=False))
+        ) == {"total_rows": 1, "success_count": 1, "failure_count": 0, "failures": []}
+        self.db.session.expire_all()
+        assert self.School.query.one().name == "哨兵大学"
