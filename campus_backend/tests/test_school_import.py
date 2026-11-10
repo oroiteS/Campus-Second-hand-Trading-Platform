@@ -1609,3 +1609,106 @@ class TestImportEndpointHTTP:
             else:
                 assert res.get_json()["code"] in (1001, 1002, 1003)
         self._assert_db_clear()
+
+
+# 第 5 块：R10 §L-1213 双故障序列（真实 MySQL 死锁牺牲方，SQLite 事件注入复现）。
+# 1213/1205 到达导入事务 → InnoDB 整事务隐式回滚使 SAVEPOINT 消亡 →
+# begin_nested 退出重发 ROLLBACK TO SAVEPOINT 抛 1305 并替换原 errno →
+# 修复要求：沿异常上下文链归并，原 errno 原样上抛（app handler → 409/9003）、
+# 整事务回滚仅一次、三表零残留；1305 链不含系统忙 errno 时维持 9005 兜底。
+def _import_busy_replay(csv_db, monkeypatch, *, busy_errno, busy_message):
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    from src.model import AdminLog, Campus, School, db
+
+    admin, service = csv_db
+    statements = []
+    rollbacks = []
+    original_rollback = db.session.rollback
+    busy = OperationalError(
+        "busy", {}, Exception(busy_errno, busy_message))
+    vanished = OperationalError(
+        "savepoint", {}, Exception(1305, "SAVEPOINT sa_savepoint_2 does not exist"))
+
+    def replay_mysql_faults(conn, cursor, statement, params, context, many):
+        statements.append(statement)
+        upper = statement.lstrip().upper()
+        if upper.startswith("INSERT INTO") and "SCHOOLS" in upper:
+            raise busy  # 牺牲方：整事务隐式回滚，SAVEPOINT 一并消亡
+        if upper.startswith("ROLLBACK TO SAVEPOINT"):
+            raise vanished  # begin_nested 退出清理重发，1305 替换原 errno
+
+    def counting_rollback():
+        rollbacks.append(True)
+        original_rollback()
+
+    event.listen(db.engine, "before_cursor_execute", replay_mysql_faults)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(db.session, "rollback", counting_rollback)
+            with pytest.raises(OperationalError) as caught:
+                service.import_schools(admin, _csv_file([
+                    ["第一", "是", "东区"], ["第二", "否", ""],
+                ]))
+    finally:
+        event.remove(db.engine, "before_cursor_execute", replay_mysql_faults)
+    assert caught.value is busy  # 原 errno 原样上抛，1305 不得替换/掩盖
+    assert rollbacks == [True]  # 整事务回滚仅一次（服务级语义）
+    # 双故障序列确实经过 SAVEPOINT 路径：外事务与保存点均在场。
+    assert any(s.upper().startswith("SAVEPOINT") for s in statements)
+    assert any(s.upper().startswith("ROLLBACK TO SAVEPOINT") for s in statements)
+    db.session.expire_all()
+    assert School.query.count() == Campus.query.count() == AdminLog.query.count() == 0
+
+
+@pytest.mark.parametrize(("busy_errno", "busy_message"), [
+    (1213, "Deadlock found when trying to get lock; try restarting transaction"),
+    (1205, "Lock wait timeout exceeded; try restarting transaction"),
+])
+def test_import_busy_errno_survives_savepoint_vanish(
+        csv_db, monkeypatch, busy_errno, busy_message):
+    _import_busy_replay(csv_db, monkeypatch, busy_errno=busy_errno, busy_message=busy_message)
+
+
+def test_import_non_busy_errno_through_savepoint_vanish_stays_9005(
+        csv_db, monkeypatch):
+    """1305 链中仅含非系统忙 errno（如 2013）→ 维持整批 9005 兜底，不归并。"""
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    from src.common.errors import ApiError
+    from src.model import AdminLog, Campus, School, db
+
+    admin, service = csv_db
+    rollbacks = []
+    original_rollback = db.session.rollback
+    lost = OperationalError(
+        "lost", {}, Exception(2013, "Lost connection to MySQL server during query"))
+    vanished = OperationalError(
+        "savepoint", {}, Exception(1305, "SAVEPOINT sa_savepoint_2 does not exist"))
+
+    def replay_mysql_faults(conn, cursor, statement, params, context, many):
+        upper = statement.lstrip().upper()
+        if upper.startswith("INSERT INTO") and "SCHOOLS" in upper:
+            raise lost
+        if upper.startswith("ROLLBACK TO SAVEPOINT"):
+            raise vanished
+
+    def counting_rollback():
+        rollbacks.append(True)
+        original_rollback()
+
+    event.listen(db.engine, "before_cursor_execute", replay_mysql_faults)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(db.session, "rollback", counting_rollback)
+            with pytest.raises(ApiError) as caught:
+                service.import_schools(admin, _csv_file([["第一", "否", ""]]))
+    finally:
+        event.remove(db.engine, "before_cursor_execute", replay_mysql_faults)
+    assert caught.value.error.code == 9005
+    assert caught.value.http_status == 500 and caught.value.data is None
+    assert rollbacks == [True]
+    db.session.expire_all()
+    assert School.query.count() == Campus.query.count() == AdminLog.query.count() == 0

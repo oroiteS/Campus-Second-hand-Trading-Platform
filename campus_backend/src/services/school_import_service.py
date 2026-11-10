@@ -251,6 +251,25 @@ def _insert_school(name: str, multi_campus: bool, campuses: list[str]) -> None:
         db.session.flush()
 
 
+def _busy_operational_error(exc: BaseException) -> OperationalError | None:
+    """沿异常上下文链找 errno ∈ {1213, 1205} 的原 OperationalError。
+
+    真实 MySQL 死锁（应用为牺牲方）触发 InnoDB 整事务隐式回滚、SAVEPOINT
+    消亡：begin_nested 退出重发 ROLLBACK TO SAVEPOINT 抛 1305 并替换原
+    errno（R10 §L-1213 双故障序列）。按链归并取原始异常对象，1305 不得
+    掩盖原 errno；seen 集合防上下文环，只认精确 int errno。
+    """
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, OperationalError):
+            args = getattr(exc.orig, "args", ())
+            if args and type(args[0]) is int and args[0] in {1213, 1205}:
+                return exc
+        exc = exc.__context__
+    return None
+
+
 def _import_rows(admin: User, rows: list[tuple[int, list[str]]]) -> dict:
     failures = []
     success_count = 0
@@ -286,10 +305,11 @@ def _import_rows(admin: User, rows: list[tuple[int, list[str]]]) -> dict:
         raise
     except OperationalError as exc:
         db.session.rollback()
-        args = getattr(exc.orig, "args", ())
-        if args and type(args[0]) is int and args[0] in {1213, 1205}:
-            # 交既有 app handler 映射系统忙；不是未知错误，不自动重试。
-            raise
+        busy = _busy_operational_error(exc)
+        if busy is not None:
+            # 1213/1205 原样上抛（含被 1305 替换后沿链归并的原始异常），
+            # 交既有 app handler 映射系统忙；回滚仅此一次，不自动重试。
+            raise busy from exc
         # 尤其提交中 2013：回滚仅作清理，不能证明数据库没有提交。
         raise ApiError(ErrorCode.INTERNAL_ERROR) from None
     except Exception:
