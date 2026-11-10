@@ -152,3 +152,55 @@
 - 本审查实例未参与 b5be2 任何实现；唯一仓库写入为本报告文件；提交后核 `git diff 3f5443b3..HEAD` 仅含本文件、工作树干净。
 - 审查证据（16 文件 + manifest.json，逐文件双 SHA256 + 字节数 + 脱敏声明）：`/tmp/b5be2-review-ev.t1x9k/`（待父代理迁往 evidence 根目录；目录内 manifest 标注 archive PENDING COPY）。
 - 独立复跑与变异负控脚本化过程可由 manifest 各文件 SHA 追溯；原始 /tmp 全部保留未删。
+
+---
+
+## R2 · 同源聚焦复审（R10 §L-1213 修复，2026-11-10）
+
+**角色：T1 原审阅员同源聚焦复审。结论：通过，新增阻断 0，新增建议 0。仅核本次修复增量与接缝，不重开 T1/R10 已审面；真实 MySQL 复验归 R10 执行者另行进行，本复审通过≠合并授权。**
+
+### 1. 被审增量与范围 — ✅
+
+- 被审 HEAD：`cfd55fc2`（单提交），基线 = 本报告 T1 提交 `5e84c58f`（merge-base 实证），工作树干净。
+- **恰两文件**：[school_import_service.py](../../campus_backend/src/services/school_import_service.py) 28 行段（+24/−4）、[test_school_import.py](../../campus_backend/tests/test_school_import.py) +103/−0 纯尾部追加（实际删除行数=0，单一 hunk 追加于文件尾）。契约三文件自 `164a60e4` 零 diff 且 SHA256 与 T1 记录逐字节一致（94fb6d71…/b2b49dc2…/4c61a6f5…）；`errors.py`/`app.py`/`conftest.py`/`admin.py`/`config.py`/`xlsx_guard.py` 零改动（逐文件 diff 行数=0 留证）。
+- 缺陷对照（[R10 报告 §L-1213](../../int5/docs/review/b5-联调-统计导入-R10.md)，只读）：真实 MySQL 1213 牺牲方 → InnoDB 整事务隐式回滚使 SAVEPOINT 消亡 → `begin_nested` 退出重发 `ROLLBACK TO SAVEPOINT` 抛 1305 替换原 errno → 旧判别不命中 → 500/9005（期望 409/9003）。修复方向与 R10 候选之一（保留原 errno 元数据再判别）一致。
+
+### 2. 修复正确性逐项 — ✅
+
+| 核验点 | 判定 | 证据（文件:行） |
+| --- | --- | --- |
+| 链遍历防环 | ✅ | [school_import_service.py:268-270](../../campus_backend/src/services/school_import_service.py#L268-L270) `seen: set[int]` 按 `id(exc)` 去重，自引用/成环链有界终止 |
+| 只认精确 int errno | ✅ | :271-273 `type(args[0]) is int`（排除 bool/str/float）且 `args[0] in {1213, 1205}`；`orig` 缺失经 `getattr` 默认空元组安全跳过 |
+| 不误吞其他类型 | ✅ | :271 `isinstance(exc, OperationalError)`——链上 IntegrityError/普通异常跳过不返回；函数仅返回 OperationalError 或 None，外层分派结构未变 |
+| `raise busy from exc` 保原对象与链语义 | ✅ | :312 上抛的是链上命中的**原异常对象**（非副本），app handler 读 `busy.orig.args[0]`→1213/1205→409/9003 不变；合并态 `__cause__`=1305 保留诊断链 |
+| 直接命中行为等价 | ✅ | 命中首个即 `exc` 本身（busy is exc）；本审独立实测 `raise E from E` 对象身份不变、Python 3.12 `format_exception`/`TracebackException` 对自引用 cause 无 RecursionError；旧用例 `caught.value is injected`（[test_school_import.py:956](../../campus_backend/tests/test_school_import.py#L956)，原行号区段零改动）仍绿 |
+| 1305-only 不越界 | ✅ | 链无 busy errno → None → :314-315 维持 9005 兜底；新用例 :1674-1713 以 2013+1305 双故障钉死 |
+| rollback 一次语义 | ✅ | `db.session.rollback()` 仍在分派前单次执行（:306）；「尤其提交中 2013：回滚仅作清理，不能证明数据库没有提交」注释原样保留（:313） |
+
+**机制独立核验（本审自建最小复现，[mechanism-chain-check.py](/tmp/b5be2-review-r2.a7q3/mechanism-chain-check.py)）**：① `with` 体抛异常后 `__exit__` 期间抛新异常，新异常 `__context__` **is** 体异常（CPython 隐式链成立——begin_nested 退出清理恒发生在体异常在飞期，故沿 `__context__` 遍历对该机制充分）；② 将修复算法逐字复刻运行于自建 sqlalchemy 链（busy 1213 + 1305），归并结果 **is busy**（原对象）。补充观察（不计级）：遍历仅沿 `__context__` 不沿 `__cause__`——对 R10 记录的隐式替换机制充分（R10 events 链 + 本审复现 + 新用例三方一致）；真实 MySQL 复验由 R10 执行者确认最终形态。
+
+### 3. 行为保持 — ✅
+
+- 1205 现有行为、行级唯一→failure（IntegrityError 内层分派 :286-290 零改动）、其他完整性→整批 9005（:316-317 零改动）、成功 commit+日志（:296-302 零改动）——范围 diff 直接证明（恰两文件、其余九个关键面文件零 diff）。
+- 旧直接命中用例（1213/1205/1062/2013 参数化）原样在位并通过；R10 缺陷报告所述「三表零残留、无半批入库」在新用例以 `expire_all` 后三表零行断言保持（:1662-1663）。
+
+### 4. 新测试质量 — ✅
+
+- 3 用例（[test_school_import.py:1619-1713](../../campus_backend/tests/test_school_import.py#L1619-L1713)）：`before_cursor_execute` 钩子在 schools INSERT 抛 busy（1213/1205 真实消息串）、在 `ROLLBACK TO SAVEPOINT` 抛 1305——**双故障序列真实经过 SAVEPOINT 路径**，且以 `statements` 含 `SAVEPOINT` 与 `ROLLBACK TO SAVEPOINT` 语句在场断言钉死（:1658-1660，非恒真：无保存点机制即双双失败）。
+- 断言判别力：`caught.value is busy`（原 errno 原对象上抛，:1656）；`rollbacks == [True]`（服务级整事务回滚恰一次，:1657，零次/两次皆红）；9005 用例断言 code/http_status/data 三元组 + 回滚一次 + 三表零残留（:1705-1713）。
+- **SQLite/SQLAlchemy 2.x 连接状态机约束成立**：钩子注入的 1305 不破坏外层 rollback 收尾——同批 126 用例全部通过、会话可复用（用例内 expire 后查询正常）、全树 1247 无连带失败；事件监听 `finally` 移除 + `monkeypatch.context` 自动还原（:1653-1655），无残留钩子。
+
+### 5. 独立复跑与变异负控（本审实例自跑） — ✅
+
+| 项 | 结果 |
+| --- | --- |
+| `pytest tests/test_school_import.py` | **126 passed（33.83s，exit 0）**=开发上报一致 |
+| 全树 `pytest -q`（唯一 basetemp） | **1247 passed / 0 failed / 0 skipped（331.41s，exit 0）**=开发上报一致（T1 1244 + 新 3） |
+| ruff | All checks passed!（exit 0） |
+| 变异负控 | `busy = _busy_operational_error(exc)` → `busy = None`（单行移除链归并，cp 备份 SHA `3b883411…d89bd`）→ **busy 两用例恰红：`ApiError: 服务开小差了`（:314）= R10 §L-1213 缺陷形态逐字复现**；非 busy 9005 用例仍绿（2 failed / 1 passed，归因精确）→ cp 恢复 SHA256 逐字一致、`git diff` 空零留痕（未用 git reset/clean/stash）→ 恢复后同三用例 **3 passed** |
+
+### 6. 边界声明
+
+- 真实 MySQL 的 1213→1305 双故障终态复验由 R10 执行者另行进行，不在本复审；本审以 R10 事件链记录 + SQLite 事件注入 + 自建最小复现三方互证。
+- 本复审通过≠合并授权：由主 agent 向用户申请合并确认；G2/G3 不在范围。
+- 证据：`/tmp/b5be2-review-r2.a7q3/`（13 文件 + manifest.json，逐文件双 SHA256；archive PENDING COPY 待父代理迁移）。
