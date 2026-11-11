@@ -104,6 +104,49 @@ def create_app(config_object: object = None) -> Flask:
     return app
 
 
+def create_maintenance_app(lease, config_object: object = None) -> Flask:
+    """P2 受控维护专用工厂：显式接收本进程 lease，经守卫验证后复用。
+
+    （docs/plan/backend/05-管理模块.md P2 修订 :41/:42；维护模式，仅供
+    ``scripts/b5_audit_conversations.py`` 离线审计使用，不对外服务。）
+
+    与 ``create_app`` 的分野（既有段零触碰）：
+
+    - 复用而非另取锁：不调用 ``acquire_single_instance_lock``——lease
+      必须是调用方经守卫唯一接口在本进程取得的活跃唯一 lease，经
+      ``validate_single_instance_lease`` 全矩阵验证（类型/owner_pid/FD
+      有效性/规范路径/锁文件 st_dev+st_ino 身份/FD 锁定状态两步判据）
+      后原对象挂 ``app.extensions["single_instance_lock"]``，全程不对
+      同一锁文件另开 FD 取锁；
+    - 维护模式不接流：不注册业务路由（不 import router）、不接
+      Socket.IO（不 import ``src.common.socketio``——该模块导入即启动
+      Gate reaper/watchdog 线程）、不注册 JWT 钩子与 before_request、
+      不注册 errorhandler（无请求面；异常由脚本 fail-closed 处理）；
+    - 零后台：不启动向量补偿/支付超时扫描线程与启动任务（三处
+      MIGRATION_WINDOW 跳过段属 ``create_app``，本工厂完全不含），
+      不 fork、不启 reloader；
+    - fail-closed：无 lease、伪造对象、其他 PID、失效 FD、路径或文件
+      身份不符、锁空闲一律 ``RuntimeError`` 拒绝启动；环境开关不构成
+      凭证——lease 必须显式传入，无默认旁路。
+    """
+    from src.common.file_coordination import validate_single_instance_lease
+
+    if lease is None:
+        raise RuntimeError(
+            "维护工厂拒绝启动：未显式提供进程内 lease（环境开关不构成凭证；"
+            "请经 acquire_single_instance_lock 取得后传入）"
+        )
+    app = Flask(__name__)
+    app.config.from_object(config_object or get_config_class())
+    initialize_import_runtime(app.config)
+    canonical = validate_single_instance_lease(lease, app.config["UPLOAD_DIR"])
+    app.extensions["single_instance_lock"] = lease  # 复用同一对象，不另取锁
+    app.json.ensure_ascii = False
+    app.logger.info("维护工厂：lease 验证通过（复用不另取锁）lock=%s", canonical)
+    db.init_app(app)  # 仅供离线审计的应用上下文与 db.session；无路由/无流
+    return app
+
+
 def _backfill_indexes_if_pending() -> None:
     """S-3 请求路径兜底：索引待补建时按闸门重试（失败不上抛）。"""
     from src.services.events_subscribers import ensure_indexes_if_pending
