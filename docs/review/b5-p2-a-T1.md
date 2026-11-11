@@ -155,3 +155,58 @@
 2. **P2-b 与 int5 分账未清**：真实停写窗口端到端、在线恢复多 SID WS、真实 MySQL FOR UPDATE 串行与 Linux 侧 flock 复核均未发生；在上述完成前不得宣称「P2 离线核验全链路安全」。
 3. **运维前提不可省略**：审计脚本仅可在卡 :40 停服排空前提满足后运行；`OPENPYXL_DEFUSEDXML=True` 必须显式在位（§D-S4）；锁未释放不得启动应用。
 4. 建议 S1/S2 建议在 int5 真实 MySQL 复核前修复并补用例，避免台账语义与分支锚定问题带入真实停写窗口演练。
+
+---
+
+## H. R2 同源聚焦复审（修复环第二环）— ✅ 通过（0 新增阻断 / 0 新增建议）
+
+**同源声明：本节由 T1 原独审员（同一实例）执行，非新独审、非抽点——聚焦 42c24555 修复增量与接缝，§A–§G 原文零删改继续有效。** 修复提交恰一个（`42c24555`），基线为本报告提交 `66334944`（全等实测）；审查起止树干净，复审后树仍干净。
+
+### H1. 修复范围核验 — ✅
+
+- `git diff --name-only 66334944..HEAD` **恰三文件**：`scripts/b5_audit_conversations.py`（+26/−6）、`tests/test_file_coordination.py`（+33/−1）、`tests/test_p2_audit_script.py`（+57/−0）；**`campus_backend/src/` 零 diff（独立自核 0 行）**——S1/S2/S3 修复不触碰生产语义面（S1 常量与聚合逻辑在 `scripts/` 审计脚本内，属卡 L490 白名单文件）、`docs/`（除本报告追加节）零 diff、看板零触碰。
+- 提交信息逐项对应 S1–S4，无夹带改动（diff 逐 hunk 核对：脚本仅 S1 聚合+docstring/S4 用法块、测试仅 S1 两向用例+S2 新用例+S3 三行）。
+
+### H2. 逐项判定
+
+| # | 项 | 判定 | 核心证据（文件:行） |
+| --- | --- | --- | --- |
+| 1 | S1 修复正确性 | ✅ | 见 H3 |
+| 2 | S2 锚定有效性 | ✅ | 见 H4 |
+| 3 | S3/S4 兑现且无夹带 | ✅ | 见 H5 |
+| 4 | 独立复跑与负控 | ✅ | 见 H6 |
+
+### H3. S1 优先级聚合 — ✅（实现/语义/声明/用例四维）
+
+- **实现**：[b5_audit_conversations.py:102-107](../../campus_backend/scripts/b5_audit_conversations.py#L102-L107) `_VERDICT_PRIORITY = {"verified": 0, "manual_review": 1, "tombstone": 2}`；判定循环逐方赋局部 `branch`（[:236-243](../../campus_backend/scripts/b5_audit_conversations.py#L236-L243)），循环尾 `if _VERDICT_PRIORITY[branch] > _VERDICT_PRIORITY[verdict]: verdict = branch`（[:246-247](../../campus_backend/scripts/b5_audit_conversations.py#L246-L247)）——**严格只升不降聚合，与遍历顺序无关**；`continue`（非 audit 对象）在 branch 使用前发生，无未定义路径。
+- **卡 :42 语义一致性**：verified 仅当全部参与方无迁校可证（任何 manual_review/tombstone 均压过 verified）；任一方确凿迁校 → 整会话 tombstone 同事务写永久墓碑；unknown 不压过确凿证据——三句逐一对应卡面原文。docstring 取舍声明（[:46-51](../../campus_backend/scripts/b5_audit_conversations.py#L46-L51)）显式记录「卡 :42 未裁决混合场景，本实现显式选择并声明待独审确认」，其论据（「与既有 approve 异校分支『任一方异校即全部既有会话墓碑』同向」）**实证真实**：[certification_service.py:226-229](../../campus_backend/src/services/certification_service.py#L226-L229) 既有语义恰为异校 → 全部既有会话同事务置 `invalidated_at`——取舍与业务既有方向一致，T1 建议的「优先级判定或文档化选择」双轨兑现。
+- **两向用例真实钉死**（[test_p2_audit_script.py:431-487](../../campus_backend/tests/test_p2_audit_script.py#L431-L487)）：向 1（迁校在 a 位）+ 向 2（id 分配反转、迁校在 b 位）同一逻辑事实；断言 `tombstone == 2`（修复前向 1 恰为 1——**非恒真，精确命中旧缺陷**）、`manual_review == 0`、两会话 `invalidated_at` 已写且 `history_audit_state` 保持 pending（四态派生）、两 record `verdict == "tombstone"` 且 findings 同时含「迁校证据」与「证据缺失」——unknown 方证据项不因墓碑丢失（台账兜底保留）。**独立负控实证**：恢复旧逐方覆盖逻辑 → 仅本用例恰红（:464 `tombstone==2` 断言），三个单方既有用例（verified/tombstone/manual_review-only）仍绿——负控精确命中顺序依赖面而非误伤（cp+SHA256 恢复 `dbef66aa…` 对账一致、复绿、树干净）。
+- **既有用例零回归**：`test_pending_to_verified`/`test_migration_writes_permanent_tombstone`/`test_unknown_user_manual_review_keeps_pending`/`test_only_approved_side_audited`/`test_evidence_files_written` 全部在两文件 58 例与全树复跑中通过。
+
+### H4. S2 锚定 — ✅
+
+- 新用例 `test_validate_rejects_fully_unlocked_lease`（[test_file_coordination.py:281-308](../../campus_backend/tests/test_file_coordination.py#L281-L308)）：锁文件存在但**无任何 flock 持有者**（直接 `os.open` 创建、进程未 acquire）+ `__new__` 构造 lease（FD 有效/身份相符/owner_pid 本进程/路径正确）→ 断言 `RuntimeError, match="无持有者"`——精确锚定分支①拒绝文案（[file_coordination.py:316](../../campus_backend/src/common/file_coordination.py#L316)），非泛 match。场景构造正确（T1 负控 1a 缺口的本义场景）。
+- **锚定自证独立重做**：移除实现分支① → 本用例**恰红**（:303），同批「他人持锁」两用例仍绿（分支②拦截）——①②两分支现各被专属红锚定；恢复 SHA256 `6c8dac…` 对账一致、复绿、树干净。开发侧声称的自证闭环与本审独立重做等效成立。
+
+### H5. S3/S4 兑现且无夹带 — ✅
+
+- **S3**：[test_file_coordination.py:273-279](../../campus_backend/tests/test_file_coordination.py#L273-L279)——`fd_before = lease._fd` 记录 → `assert lease._fd == fd_before`（真实比较）+ `F_GETFD >= 0` 有效性补充断言；恒真自比消除。
+- **S4**：[b5_audit_conversations.py:10-15](../../campus_backend/scripts/b5_audit_conversations.py#L10-L15)——用法块补 `OPENPYXL_DEFUSEDXML=True` 前缀 + 启动前提说明段（含「.env 未含该变量、必须显式传入、缺省拒绝属正确行为」）；仅 docstring/注释，**行为零变化**（`git diff` 证实该 hunk 无代码语句改动）。
+- **无夹带**：src/ 零 diff（独立自核）；三文件 diff 逐 hunk 与四条建议一一对应，无超范围改动。
+
+### H6. 独立复跑与负控汇总 — ✅
+
+| 项 | 结果 |
+| --- | --- |
+| 两测试文件 | **58 passed**（预期 58；+2 恰为 S1/S2 新用例） |
+| 全树 | **1329 passed / 0 failed / 0 skipped**（363.36s，`OPENPYXL_DEFUSEDXML=True TMPDIR=/tmp`，唯一 basetemp `/tmp/b5p2-review-r2.a7f1e2/pytest`；= 1327 + 2） |
+| ruff | All checks passed（exit 0） |
+| 负控 R2-S1 | 恢复旧逐方覆盖 → 混合两向用例恰红（:464），单方 3 用例仍绿；恢复对账 `dbef66aa…` 一致复绿 |
+| 负控 R2-S2 | 移除分支① → 新用例恰红（:303），他人持锁 2 用例仍绿；恢复对账 `6c8dac…` 一致复绿 |
+| 树状态 | 两次负控恢复后 `git status` 均 0 行 |
+
+### H7. 边界与门禁（R2 重申）
+
+1. 本复审通过≠合并授权；真实 MySQL/停写窗口端到端仍归 P2-b/int5，合入 int5 确认由主 agent 按批次流程向用户申请。
+2. T1 的 §E 三项分账与 §G 门禁提示继续有效；S4 的运维前提（`OPENPYXL_DEFUSEDXML=True` 显式传入）已在脚本用法块固化为文档。
+3. R2 评审证据：`/tmp/b5p2-review-r2.a7f1e2/`（两负控变异前备份 + SHA256、manifest 含负控数字与对账记录；不含凭据/邮箱/学号/消息内容）。
