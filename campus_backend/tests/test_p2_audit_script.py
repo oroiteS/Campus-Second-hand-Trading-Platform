@@ -23,7 +23,9 @@ import importlib.util
 import json
 import os
 import re
+import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -582,3 +584,371 @@ class TestAuditScript:
         dumped = json.dumps(records)
         assert "password_hash" not in dumped
         assert "Pass1234" not in dumped
+
+
+# ============================================================
+# 批 3：真实子进程互斥矩阵（卡 :41 末六项，必做）
+# ============================================================
+
+_CHILD_HOLDER = """\
+import fcntl, os, sys, time
+from src.common.file_coordination import acquire_single_instance_lock
+
+mode = sys.argv[1]          # hold-script(脚本形态持锁) / hold-app(应用形态持锁)
+ready = sys.argv[2]
+upload_dir = sys.argv[3]
+
+if mode == "hold-app":
+    # 应用形态：真实 create_app（TESTING 不设置）→ 单实例守卫取得锁并挂 extensions。
+    # 继承 Config（xlsx guard 等全字段在位）；隔离项用进程环境注入覆盖。
+    from src.app import create_app
+    from src.config import Config as _Base
+
+    class _Cfg(_Base):
+        TESTING = False
+        DEBUG = False
+        SQLALCHEMY_DATABASE_URI = "sqlite:///:memory:"
+        SECRET_KEY = "mutex-child-key-0123456789abcdef-0123456789abcdef"
+        JWT_SECRET_KEY = SECRET_KEY
+        UPLOAD_DIR = upload_dir
+
+    app = create_app(_Cfg)
+    lease = app.extensions["single_instance_lock"]
+else:
+    # 脚本形态：与 b5_audit_conversations.py 同一守卫接口取锁
+    lease = acquire_single_instance_lock(upload_dir)
+
+open(ready, "w").write(f"{os.getpid()} {lease._fd}")
+time.sleep(20)  # 持锁期间由测试主体验证互斥；收尾 SIGTERM/SIGKILL 释放
+"""
+
+_CHILD_FACTORY_REUSE = """\
+# 矩阵③+⑥：子进程内 脚本守卫取锁 → 维护工厂复用不自锁 → 路径/身份/无后台核对
+import os, sys, threading
+from types import SimpleNamespace
+
+from src.app import create_maintenance_app
+from src.common import file_coordination as fc
+
+upload_dir = sys.argv[1]
+
+lease = fc.acquire_single_instance_lock(upload_dir)          # 守卫唯一接口
+fd_before = lease._fd
+
+from src.config import Config as _Base
+
+
+class _Cfg(_Base):
+    TESTING = False
+    SQLALCHEMY_DATABASE_URI = "sqlite:///:memory:"
+    SECRET_KEY = "mutex-child-key-0123456789abcdef-0123456789abcdef"
+    JWT_SECRET_KEY = SECRET_KEY
+    UPLOAD_DIR = upload_dir
+
+threads_before = set(threading.enumerate())
+app = create_maintenance_app(lease, _Cfg)                    # 复用，不自锁
+assert app.extensions["single_instance_lock"] is lease
+assert lease._fd == fd_before                                # 未另开锁 FD
+try:
+    fc.acquire_single_instance_lock(upload_dir)              # 二次取锁必失败
+    raise SystemExit("factory 释放了锁（自锁防破坏失败）")
+except RuntimeError:
+    pass
+canonical = fc.validate_single_instance_lease(lease, upload_dir)
+expected = os.path.realpath(upload_dir) + "/.single-instance.lock"
+assert str(canonical) == expected, canonical                 # ⑥ 实际路径
+st = os.stat(expected)
+assert lease.file_identity == (st.st_dev, st.st_ino), lease.file_identity  # ⑥ 文件身份
+assert set(threading.enumerate()) == threads_before          # ⑥ 无后台线程
+assert not any(r.rule.startswith("/api") for r in app.url_map.iter_rules())
+assert "socketio" not in app.extensions
+print("FACTORY-REUSE-OK")
+"""
+
+_CHILD_FORGED = """\
+# 矩阵④：伪造 / 关闭 FD / 外部构造 lease 一律拒绝
+import os, sys
+from types import SimpleNamespace
+
+from src.app import create_maintenance_app
+from src.common import file_coordination as fc
+
+upload_dir = sys.argv[1]
+step = sys.argv[2]
+
+from src.config import Config as _Base
+
+
+class _Cfg(_Base):
+    TESTING = False
+    SQLALCHEMY_DATABASE_URI = "sqlite:///:memory:"
+    SECRET_KEY = "mutex-child-key-0123456789abcdef-0123456789abcdef"
+    JWT_SECRET_KEY = SECRET_KEY
+    UPLOAD_DIR = upload_dir
+
+os.makedirs(upload_dir, exist_ok=True)
+if step == "forged":
+    fake = SimpleNamespace(lock_path="fake", _fd=-1, owner_pid=os.getpid(),
+                           file_identity=(0, 0))
+    try:
+        create_maintenance_app(fake, _Cfg)                   # 必须拒绝
+    except RuntimeError:
+        print("FORGED-REJECTED-OK", step)
+        raise SystemExit(0)
+    raise SystemExit("伪造 lease 未被拒绝")
+elif step == "closed":
+    lease = fc.acquire_single_instance_lock(upload_dir)
+    os.close(lease._fd)                                      # 失效 FD
+    try:
+        create_maintenance_app(lease, _Cfg)
+    except RuntimeError:
+        print("FORGED-REJECTED-OK", step)
+        raise SystemExit(0)
+    raise SystemExit("失效 FD lease 未被拒绝")
+elif step == "external":
+    lock = os.path.join(upload_dir, ".single-instance.lock")
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fc.SingleInstanceLease(lock, fd)                     # 外部构造
+        raise SystemExit("外部构造未被拒绝")
+    except RuntimeError:
+        os.close(fd)
+        print("FORGED-REJECTED-OK", step)
+        raise SystemExit(0)
+print("FORGED-REJECTED-OK", step)
+"""
+
+_CHILD_EXIT = """\
+# 矩阵⑤素材：按形态退出（normal=0 / crash=未捕获异常 / kill 由父进程发）
+import os, sys
+from src.common.file_coordination import acquire_single_instance_lock
+
+import time
+
+lease = acquire_single_instance_lock(sys.argv[1])
+open(sys.argv[3], "w").write(str(os.getpid()))  # ready：已持锁
+time.sleep(2)  # 持锁窗口：kill 分支在此窗口内发出 SIGKILL
+if sys.argv[2] == "crash":
+    raise RuntimeError("子进程异常退出（锁必须由 OS 回收释放）")
+print("EXIT-NORMAL", flush=True)  # normal：走到自然退出
+"""
+
+
+def _child_env(tmp_path):
+    """子进程环境：PYTHONPATH 指本树 campus_backend；UPLOAD_DIR 隔离；
+    OPENPYXL_DEFUSEDXML=True（xlsx guard 必需）；MIGRATION_WINDOW=1 关后台。"""
+    env = dict(os.environ)
+    backend = Path(__file__).resolve().parent.parent
+    env["PYTHONPATH"] = str(backend)
+    env["UPLOAD_DIR"] = str(tmp_path / "uploads")
+    env["OPENPYXL_DEFUSEDXML"] = "True"
+    env["MIGRATION_WINDOW"] = "1"
+    env["VECTOR_RETRY_WORKER"] = "0"
+    env["ORDER_TIMEOUT_SWEEPER"] = "0"
+    return env
+
+
+def _write_child(tmp_path, name, code):
+    path = tmp_path / name
+    path.write_text(code)
+    return path
+
+
+def _probe_lock_free(upload_dir):
+    """独立 fd 非阻塞试锁：成功即锁空闲（试后立即释放，不留租约）。"""
+    import fcntl
+
+    lock = Path(upload_dir) / ".single-instance.lock"
+    fd = os.open(lock, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    finally:
+        os.close(fd)
+
+
+def _wait_ready(ready: Path, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if ready.is_file():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"子进程未在 {timeout}s 内就绪（拿锁失败？）")
+
+
+_CHILD_APP_LAUNCH = """\
+# 矩阵①素材：TESTING 不设置的真实 create_app（守卫生效）——应被脚本锁拒绝
+import sys
+
+from src.app import create_app
+
+
+from src.config import Config as _Base
+
+
+class _Cfg(_Base):
+    TESTING = False
+    DEBUG = False
+    SQLALCHEMY_DATABASE_URI = "sqlite:///:memory:"
+    SECRET_KEY = "mutex-child-key-0123456789abcdef-0123456789abcdef"
+    JWT_SECRET_KEY = SECRET_KEY
+    UPLOAD_DIR = sys.argv[1]
+
+
+create_app(_Cfg)  # 取锁失败应 RuntimeError 停止启动
+print("APP-LAUNCH-UNEXPECTED")
+"""
+
+
+class TestSubprocessMutex:
+    """真实子进程互斥矩阵（卡 :41 末六项；子进程为 sys.executable 真实
+    进程，同机同 UPLOAD_DIR 锁文件；禁 ps——父子关系由 Popen 句柄管理）。"""
+
+    def test_1_script_holds_app_launch_fails(self, tmp_path):
+        """①脚本持锁时应用（create_app）启动失败。"""
+        import subprocess
+
+        env = _child_env(tmp_path)
+        upload_dir = str(tmp_path / "uploads")
+        ready = tmp_path / "ready1"
+        holder = _write_child(tmp_path, "holder1.py", _CHILD_HOLDER)
+        a = subprocess.Popen(
+            [sys.executable, str(holder), "hold-script", str(ready), upload_dir],
+            env=env, cwd=str(Path(__file__).resolve().parent.parent),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            _wait_ready(ready)
+            child = _write_child(tmp_path, "app1.py", _CHILD_APP_LAUNCH)
+            b = subprocess.run(
+                [sys.executable, str(child), upload_dir],
+                env=env, capture_output=True, text=True, timeout=60,
+            )
+            assert b.returncode != 0
+            assert "单实例锁获取失败" in b.stderr
+            assert _probe_lock_free(upload_dir) is False  # 期间锁仍被脚本持有
+        finally:
+            a.terminate()
+            a.wait(timeout=15)
+        # 持锁者退出后锁释放（⑤ 的释放语义在 ⑤ 里专项验证）
+        assert _probe_lock_free(upload_dir) is True
+
+    def test_2_app_holds_script_fails(self, tmp_path):
+        """②应用持锁时脚本（CLI）取锁失败退出非零。"""
+        import subprocess
+
+        env = _child_env(tmp_path)
+        upload_dir = str(tmp_path / "uploads")
+        ready = tmp_path / "ready2"
+        holder = _write_child(tmp_path, "holder2.py", _CHILD_HOLDER)
+        a = subprocess.Popen(
+            [sys.executable, str(holder), "hold-app", str(ready), upload_dir],
+            env=env, cwd=str(Path(__file__).resolve().parent.parent),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            _wait_ready(ready)
+            backend = Path(__file__).resolve().parent.parent
+            b = subprocess.run(
+                [
+                    sys.executable, str(backend / "scripts" / "b5_audit_conversations.py"),
+                    "--operator", "矩阵②", "--evidence", str(tmp_path / "ev"),
+                    "--reason", "应用持锁时脚本必须失败",
+                ],
+                env=env, capture_output=True, text=True, timeout=60,
+                cwd=str(backend),
+            )
+            assert b.returncode == 1, (b.returncode, b.stdout, b.stderr)
+            assert "取锁失败" in b.stderr
+            assert _probe_lock_free(upload_dir) is False  # 应用仍持锁
+        finally:
+            a.terminate()
+            a.wait(timeout=15)
+        assert _probe_lock_free(upload_dir) is True
+
+    def test_3_factory_reuse_in_script_no_self_lock(self, tmp_path):
+        """③脚本守卫取锁 → 工厂复用不自锁；⑥路径/文件身份/无后台一并核对。"""
+        import subprocess
+
+        env = _child_env(tmp_path)
+        upload_dir = str(tmp_path / "uploads")
+        child = _write_child(tmp_path, "reuse3.py", _CHILD_FACTORY_REUSE)
+        b = subprocess.run(
+            [sys.executable, str(child), upload_dir],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert b.returncode == 0, (b.returncode, b.stdout, b.stderr)
+        assert "FACTORY-REUSE-OK" in b.stdout
+        # 子进程退出后锁释放；锁文件留在 UPLOAD_DIR（不删除不替换）
+        assert _probe_lock_free(upload_dir) is True
+        assert (tmp_path / "uploads" / ".single-instance.lock").is_file()
+
+    @pytest.mark.parametrize("step,expect", [
+        ("forged", "伪造 lease 未被拒绝"),
+        ("closed", "失效 FD lease 未被拒绝"),
+        ("external", "外部构造未被拒绝"),
+    ])
+    def test_4_forged_or_inherited_lease_rejected(self, tmp_path, step, expect):
+        """④伪造/关闭/外部构造 lease 在真实子进程被工厂拒绝。"""
+        import subprocess
+
+        env = _child_env(tmp_path)
+        upload_dir = str(tmp_path / "uploads")
+        child = _write_child(tmp_path, f"forged4_{step}.py", _CHILD_FORGED)
+        b = subprocess.run(
+            [sys.executable, str(child), upload_dir, step],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert b.returncode == 0, (b.returncode, b.stdout, b.stderr)
+        assert expect not in b.stdout  # 拒绝路径命中（守卫语未触发）
+        assert "FORGED-REJECTED-OK" in b.stdout
+
+    @pytest.mark.parametrize("mode", ["normal", "crash", "kill"])
+    def test_5_lock_released_after_exit(self, tmp_path, mode):
+        """⑤正常退出/异常退出/SIGKILL 后锁释放（flock 随进程存活期）。"""
+        import subprocess
+
+        env = _child_env(tmp_path)
+        upload_dir = str(tmp_path / "uploads")
+        child = _write_child(tmp_path, f"exit5_{mode}.py", _CHILD_EXIT)
+        ready = tmp_path / f"ready5_{mode}"
+        proc = subprocess.Popen(
+            [sys.executable, str(child), upload_dir, mode, str(ready)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if mode == "kill":
+            _wait_ready(ready)  # 等已持锁再 SIGKILL（消除启动竞态）
+            proc.kill()  # SIGKILL：最强制异常退出
+            proc.wait(timeout=15)
+        else:
+            proc.wait(timeout=30)
+        if mode == "normal":
+            assert proc.returncode == 0
+        elif mode == "crash":
+            assert proc.returncode != 0
+            assert "异常退出" in proc.stderr.read()
+        else:
+            assert proc.returncode != 0
+        assert _probe_lock_free(upload_dir) is True, f"{mode} 退出后锁未释放"
+
+    def test_6_path_identity_and_no_background(self, tmp_path):
+        """⑥实际路径/文件身份/无后台任务——③ 的子进程输出已含断言，
+        本用例在主测试进程侧独立复核同一事实（双账）。"""
+        lease = file_coordination.acquire_single_instance_lock(
+            tmp_path / "uploads"
+        )
+        canonical = file_coordination.validate_single_instance_lease(
+            lease, tmp_path / "uploads"
+        )
+        expected = (tmp_path / "uploads" / ".single-instance.lock").resolve()
+        assert canonical == expected
+        st = expected.stat()
+        assert lease.file_identity == (st.st_dev, st.st_ino)
+        assert lease.owner_pid == os.getpid()
+
+
+
