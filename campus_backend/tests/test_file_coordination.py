@@ -270,10 +270,42 @@ class TestSingleInstanceLeaseGuard:
 
     def test_validate_twice_stable_while_held(self, tmp_path):
         lease = self._acquire(tmp_path)
+        fd_before = lease._fd  # S3：记录验证前 FD，比较而非自比自
         first = file_coordination.validate_single_instance_lease(lease, tmp_path)
         second = file_coordination.validate_single_instance_lease(lease, tmp_path)
         assert first == second == lease.lock_path.resolve()
-        assert lease._fd == lease._fd  # 守卫独占同一 FD（未另开/未更换）
+        # 守卫独占同一 FD：两次验证后 FD 未被另开/更换，且仍然有效开放
+        assert lease._fd == fd_before
+        assert fcntl.fcntl(lease._fd, fcntl.F_GETFD) >= 0
+
+    def test_validate_rejects_fully_unlocked_lease(self, tmp_path):
+        """S2 锚定两步判据分支①：锁完全空闲 + FD 有效且身份相符 +
+        lease 未持锁 → validate 拒绝（FD 存在≠持锁的本义场景）。
+
+        现有「未持锁」用例均处「他人持锁」场景被分支②拦截（独审负控
+        1a：移除实现分支①后仍全绿）；本用例钉死分支①——临时移除
+        实现①分支后本用例必须恰红（锚定自证见修复证据）。
+        """
+        upload_dir = tmp_path / "uploads"
+        lock = upload_dir / ".single-instance.lock"
+        lock.parent.mkdir(parents=True)
+        # 锁文件存在但**无任何 flock 持有者**（本进程未 acquire）
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        forged = file_coordination.SingleInstanceLease.__new__(
+            file_coordination.SingleInstanceLease
+        )
+        forged._lock_path = lock
+        forged._fd = fd
+        forged._owner_pid = os.getpid()
+        st = os.fstat(fd)
+        forged._identity = (st.st_dev, st.st_ino)  # FD 有效且身份相符
+        try:
+            with pytest.raises(RuntimeError, match="无持有者"):
+                file_coordination.validate_single_instance_lease(
+                    forged, upload_dir
+                )
+        finally:
+            os.close(fd)
 
 
 class TestUploadsExclusiveSave:

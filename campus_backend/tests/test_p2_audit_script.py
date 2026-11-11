@@ -428,6 +428,63 @@ class TestAuditScript:
         with app.app_context():
             assert db.session.get(Conversation, conv.id).history_audit_state == "verified"
 
+    def test_mixed_tombstone_and_unknown_order_independent(
+        self, audit_env, script, app, tmp_path
+    ):
+        """S1 混合场景两向一致性（独审 REPRODUCED 缺陷的回归锚定）：
+        一方确凿迁校 + 另一方 unknown——无论迁校方处于 user_a 位还是
+        user_b 位（id 分配顺序反转），会话判定必须一致为 tombstone
+        （优先级聚合 tombstone > manual_review > verified，修复前
+        「逐个直接赋值覆盖」使向 1 被后判的 manual_review 覆盖而红）。
+        """
+        from src.model import Conversation, db
+
+        # 向 1：迁校方在 a 位、unknown 方在 b 位
+        a_moved = audit_env.user(
+            school=audit_env.school_y, last_school=audit_env.school_y
+        )
+        b_unknown = audit_env.user(school=None, history="unknown", last_school=None)
+        audit_env.approved_row(a_moved, audit_env.school_x)
+        audit_env.approved_row(b_unknown, audit_env.school_x)
+        c1 = audit_env.conversation(a_moved, b_unknown, audit_env.school_x)
+        # 向 2：id 分配反转——unknown 方在 a 位、迁校方在 b 位
+        a_unknown = audit_env.user(school=None, history="unknown", last_school=None)
+        b_moved = audit_env.user(
+            school=audit_env.school_y, last_school=audit_env.school_y
+        )
+        audit_env.approved_row(a_unknown, audit_env.school_x)
+        audit_env.approved_row(b_moved, audit_env.school_x)
+        c2 = audit_env.conversation(a_unknown, b_moved, audit_env.school_x)
+        audit_env.commit()
+
+        evidence = tmp_path / "evidence"
+        with app.app_context():
+            summary = self._run(script, tmp_path)
+
+        assert summary["tombstone"] == 2  # 两向一致：确凿迁校压过 unknown
+        assert summary["manual_review"] == 0
+        with app.app_context():
+            for conv_id in (c1.id, c2.id):
+                refreshed = db.session.get(Conversation, conv_id)
+                assert refreshed.invalidated_at is not None  # 墓碑已写
+                assert refreshed.history_audit_state == "pending"  # 派生失效
+        records = [
+            json.loads(line)
+            for line in (evidence / "audit-records.jsonl")
+            .read_text()
+            .splitlines()
+            if line.strip()
+        ]
+        by_id = {r["conversation_id"]: r for r in records}
+        assert len(records) == 2
+        for conv_id in (c1.id, c2.id):
+            record = by_id[conv_id]
+            assert record["verdict"] == "tombstone"  # 审计在册一致
+            findings = {e["user_id"]: e["finding"] for e in record["evidence"]}
+            # unknown 方证据项仍完整在册（台账兜底），不因墓碑丢失
+            assert any("证据缺失" in f for f in findings.values())
+            assert any("迁校证据" in f for f in findings.values())
+
     def test_lock_order_users_then_conversations_ascending(
         self, audit_env, script, app, tmp_path, monkeypatch
     ):

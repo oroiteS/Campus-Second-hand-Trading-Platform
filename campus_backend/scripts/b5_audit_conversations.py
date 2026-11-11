@@ -7,8 +7,14 @@
 
 用法（工作目录 ``campus_backend``；与既有脚本同款 ``PYTHONPATH=.``）::
 
-    PYTHONPATH=. .venv/bin/python scripts/b5_audit_conversations.py \
+    OPENPYXL_DEFUSEDXML=True PYTHONPATH=. .venv/bin/python \
+        scripts/b5_audit_conversations.py \
         --operator <操作者标识> --evidence <审计证据目录> --reason <理由>
+
+``OPENPYXL_DEFUSEDXML=True`` 是**启动前提**（独审 S4）：维护工厂调用
+xlsx guard（app.py ``initialize_import_runtime``），该变量非字面
+``"True"`` 即 fail-closed 拒启动；本树 ``.env`` 未含该变量，**必须
+显式前缀传入**，缺省拒绝启动属正确行为（解析安全基线不得省略）。
 
 流程（卡 :40/:42/:43）：
 
@@ -34,8 +40,13 @@
      墓碑**（``invalidated_at``；state 不动——四态派生 invalidated 优先，
      不清旧墓碑）并审计；
    - 证据缺失（``unknown``：有 approved 历史但 ``last_approved_school_id``
-     为空）→ 不能证明无迁校 → 保持 pending 人工核（manual_review 台账），
-     不猜测修复；
+     为空）→ 不能证明无迁校 → manual_review 候选；
+   - **混合场景优先级聚合**（tombstone > manual_review > verified；
+     卡 :42 未裁决混合场景，本实现显式选择并声明待独审确认）：任一
+     参与方确凿迁校 → 整会话 tombstone 同事务写永久墓碑（会话失效是
+     双方共同事实，与既有 approve 异校分支「任一方异校即全部既有会话
+     墓碑」同向）；否则任一 unknown → manual_review 不写状态（不猜测
+     修复），其证据项仍完整在册兜底人工复核；
    - 数据矛盾（曾 approved 行存在但 ``school_history_state='never_approved'``、
      ``school_id`` 与 ``last_approved_school_id`` 组合不可能、锁后状态
      漂移、双方均无 approved 行）一律 ``RuntimeError`` fail-closed 停机。
@@ -86,6 +97,12 @@ _USER_BACKUP_FIELDS = (
 
 class AuditIntegrityError(RuntimeError):
     """锁后复核/证据矛盾——fail-closed 停机（禁止猜测修复）。"""
+
+
+# verdict 优先级（独审 S1）：聚合判定取整会话最高——确凿迁校证据压过
+# 证据缺失，证据缺失压过无迁校证明；与 docstring「混合场景优先级聚合」
+# 同源，改动须两处同步并重新声明待独审确认。
+_VERDICT_PRIORITY = {"verified": 0, "manual_review": 1, "tombstone": 2}
 
 
 def _snapshot(obj, fields) -> dict:
@@ -210,8 +227,8 @@ def run_audit(*, operator: str, evidence_dir: str | Path, reason: str) -> dict:
                         "school_history_state=never_approved——状态矛盾，停机"
                     )
                 if user.school_history_state == "unknown":
-                    # 有 approved 历史但证据缺失：不能证明无迁校 → 人工核
-                    verdict = "manual_review"
+                    # 有 approved 历史但证据缺失：不能证明无迁校 → 人工核候选
+                    branch = "manual_review"
                     item["finding"] = "证据缺失（unknown）——保持 pending 人工核"
                 elif user.last_approved_school_id == conv.school_id:
                     if user.school_id not in (None, conv.school_id):
@@ -221,10 +238,13 @@ def run_audit(*, operator: str, evidence_dir: str | Path, reason: str) -> dict:
                             f"{user.last_approved_school_id} 组合矛盾"
                             "（approve 同步语义破坏），停机"
                         )
+                    branch = "verified"
                     item["finding"] = "无迁校证据（最近认证校=会话校）"
                 else:
-                    verdict = "tombstone"
+                    branch = "tombstone"
                     item["finding"] = "迁校证据（最近认证校≠会话校）"
+                if _VERDICT_PRIORITY[branch] > _VERDICT_PRIORITY[verdict]:
+                    verdict = branch  # 优先级聚合，不顺序覆盖（S1）
                 evidence_items.append(item)
             after = dict(before)
             if verdict == "verified":
