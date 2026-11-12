@@ -1,15 +1,21 @@
 /* 聊天气泡（pages/chat 两页共用；颜色/间距/圆角全部走 tokens） */
 
+/* 列表（.chat-window__list）是纵向 flex，默认 cross 轴 stretch；
+   li 必须 align-self 贴边 + width: fit-content，否则会撑成 78% 宽、短消息被拉长，
+   mine 的 flex-end 也只会在"那个 78% 盒子"内部右对齐而非贴容器右缘。 */
 .chat-bubble {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  align-self: flex-start;
+  width: fit-content;
   max-width: min(78%, 34rem);
   min-width: 0;
   list-style: none;
 }
 
 .chat-bubble--mine {
+  align-self: flex-end;
   align-items: flex-end;
 }
 

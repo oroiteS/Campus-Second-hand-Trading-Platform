@@ -90,6 +90,11 @@
 
 .admin-layout__main {
   flex: 1;
+  /* 与用户端 .page-container 同一 --container-max 居中容器；width:100% 防止 column flex
+     中的 auto 外边距把主轴尺寸压成 fit-content；<768 时仍为 100% 宽 */
+  width: 100%;
+  max-width: var(--container-max);
+  margin-inline: auto;
   padding: var(--space-4);
 }
 
