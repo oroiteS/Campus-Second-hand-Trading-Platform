@@ -21,3 +21,11 @@
   font-size: var(--text-sm);
   line-height: var(--leading-relaxed);
 }
+
+/* 登录 / 注册 / 找回密码：页头 + 表单 + 辅助链接组成 26rem 单列并水平居中。
+   26rem 沿用 .auth-form 原上限；width: 100% 保证窄屏只受容器 padding 限制而不溢出。 */
+.auth-page > * {
+  width: 100%;
+  max-width: 26rem;
+  margin-inline: auto;
+}

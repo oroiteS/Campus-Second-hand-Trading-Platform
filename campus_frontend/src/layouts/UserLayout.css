@@ -20,7 +20,20 @@
   width: 100%;
   max-width: var(--container-max);
   margin: 0 auto;
+  /* 左右内边距必须与 .page-container 同口径，否则 ≥768 起头部内容比页面内容外扩 8/16px */
   padding: var(--space-2) var(--space-4);
+}
+
+@media (min-width: 768px) {
+  .user-layout__header-inner {
+    padding-inline: var(--space-6);
+  }
+}
+
+@media (min-width: 1024px) {
+  .user-layout__header-inner {
+    padding-inline: var(--space-8);
+  }
 }
 
 .user-layout__brand {
