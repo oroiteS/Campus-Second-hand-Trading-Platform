@@ -144,3 +144,68 @@ A docs/review/b5-fe-走查布局修复-T1.md
 ## 12. 写权限
 
 本报告为唯一新增文件，单独提交；提交后 `git status` 干净。审查结束时已释放该工作树写入 owner。
+
+---
+
+# R2 复审：S1 补修 e6cb66ed
+
+- 复审对象：`e6cb66ed`。**实际父提交是 `da6f629a`（R1 报告提交），不是任务描述里的 `fd0c12bb`**；链路为 `c5eedf93 → fd0c12bb → da6f629a → e6cb66ed`，属正常叠加，不影响范围判定。
+- 范围：仅 `campus_frontend/src/layouts/AdminLayout.css` 与 `docs/review/b5-fe-走查布局修复-T1.md` 两个文件；无 TS/JS/测试/mock/接口/package 改动（`git show --name-status` 实证）。
+- 结论：**0 阻断 / 1 建议**（建议仅为新写报告文字订正，代码通过）。
+
+## R2-1. padding 公式的百分比基准与五档对齐（必查 1）
+
+**百分比基准**：`padding` 的百分比按**包含块的 inline-size（width）**解析，既不是元素自身内容宽，也不是视口。`.admin-layout__header` 是 `.admin-layout__content`（column flex）的 flex 子项，其包含块是 flex 容器的 content box，宽 `W` = 视口 − 侧栏 224px（`<768` 时 frame 纵排，W = 视口宽）。本例 header 为 cross 轴 stretch、无 width/max-width/auto margin，其 border-box 宽也恰为 `W`，因此"自身宽度"与"包含块宽度"数值重合；若未来给 header 加自动外边距或显式宽度，公式需重推。
+
+**恒等推导**：main 宽 `min(W, 1200)`，`margin-inline:auto` → 左偏移 `o = max(0, (W − 1200)/2)`，main 内容左缘 = `o + p_main`；header `padding-inline = max(p_main, (W − 1200)/2 + p_main) = p_main + max(0, (W − 1200)/2) = o + p_main`。两侧对称，右缘同理，故任意 W 下同值。
+
+| 视口 | 内容列 W | main 左偏移 o | p_main | main 内容左缘（相对 W） | header padding-inline | 同值 | 绝对 x（含 224 侧栏） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1440（≥1024） | 1216 | 8 | 32 | 8 + 32 = **40** | max(32, 40) = **40** | 是 | 224 + 40 = **264** |
+| 1920（≥1024） | 1696 | 248 | 32 | 248 + 32 = **280** | max(32, 280) = **280** | 是 | 224 + 280 = **504** |
+| 1024（≥1024） | 800 | 0 | 32 | **32** | max(32, −168) = **32** | 是 | 224 + 32 = **256** |
+| 768（768–1023） | 544 | 0 | 16 | **16** | max(16, −312) = **16** | 是 | 224 + 16 = **240** |
+| 375（<768） | 375 | 0 | 16 | **16** | max(16, −396.5) = **16** | 是 | **16**（侧栏横排，无 224 偏移） |
+
+- 1440/1920 由居中项主导；1024/768/375 由 `max()` 的 token 兜底项主导。
+- 该修法同时补齐了 1024–1423 档：改前 header 固定 16px 而 main 在 ≥1024 是 32px，两者本就差 16px；改后一致（1440 的 40 已包含这一项）。
+- 数值假设 `1rem = 16px`、macOS overlay 滚动条（不占宽）。经典滚动条会同时缩小两侧的 `W`（整体数值偏移约半个滚动条宽），但 header 与 main 共用同一个 `W`，**对齐关系不变**。
+
+## R2-2. 副作用核查（必查 2）
+
+- **横向滚动：无。** `box-sizing:border-box`（`global.css:10-13`），padding 计入 header 宽度。W > 1200 时两侧 padding 之和 = `(W − 1200) + 2·p_main`，内容宽 = `1200 − 2·p_main`（≥1136px）；W ≤ 1200 时两侧之和仅 32/64px，320px 视口仍余约 288px。任何 W 下 padding 总和 < W。
+- **sticky：N/A。** 管理端 header 本就没有 `position: sticky`（`AdminLayout.css` 全文无 `sticky`/`position`/`overflow` 规则），本次也未新增；用户端 `.user-layout__header` 的 sticky 未被触碰。
+- **border-bottom：仍通栏。** header 仍由 column flex stretch 撑满内容列（未加 width/max-width/负 margin），padding 在 border box 内侧，底边仍横贯内容列；"通栏"指内容列（侧栏右侧），改前改后一致。
+- **<768：无变化。** 侧栏横排规则未动；base 仍为 `padding-block: 8px` + `padding-inline: 16px`（`max()` 在 W<1200 时取 16），与改前 `8px 16px` 完全相同。
+- 768–1023：仍 16px，与改前一致（该档 main 也是 16px，本就对齐）。
+- ≥1024：header 左右由 16px → 32px（1024–1423 可见右移 16px），是与 main 的 ≥1024 padding 对齐的**预期变化**；header 内只有一个短文本 span（`AdminLayout.tsx:47`），无换行/溢出路径。
+
+## R2-3. 报告订正核对（必查 3）
+
+- **44px 出处：已订正且属实。** `order.css:297-299` 的 `.order-detail__actions .ant-btn { min-height: var(--touch-target) }` 才是 44px 来源；T1 现写 `order.css:297`，并明确"不是 antd 自带"。antd 只提供 `inline-flex + align-items:center`（`antd/es/button/style/index.js:24-26`）。
+- **cross 轴表述：已订正且属实。** T1:89 改为"cross 轴（交叉轴，水平方向）…注意是 cross 轴，不是主轴"，与 column flex 的宽度方向一致。
+- **token 数值：已订正且属实。** `tokens.css:56/57`：`--space-6 = 2rem/32px`、`--space-8 = 3rem/48px`；T1 将 P4 头部内缩由错误的 8/16px 改为 16/32px，正确。
+- **代码注释"主轴"遗留：已如实记录，但定位信息过期。** `AdminLayout.css` 现 **:98** 仍写"auto 外边距把主轴尺寸压成 fit-content"，T1 §5 第 3 条已记录为未修遗留；但 T1 写的是 `:93-94`（本次在 header 处插入 6 行后已下移到 :97-98）。同句"按'只改报告文字、不改代码'的要求未改动"与本次同时改了 CSS 的事实相左，准确说法应是"本次未顺手改该注释"。
+- **新发现（S5）**：T1:205 的 S4 段落把方向写反——admin padding 为 16/32，用户端为 32/48，管理端是**少内缩 16px**（内容更靠近容器边缘），不是"多内缩 16px"；括号"32 vs 16、48 vs 32"把用户端断点错位了一档，应为"16 vs 32、32 vs 48"。"若要求像素级一致需把 admin ≥1024 padding 改为 `--space-8`"这一结论方向正确，但只改 ≥1024 仍会留下 768–1023 的 16px 差，需同时补 `≥768: --space-6` 才真正同口径。
+- 其他小偏差：T1:194 的 `:105-115` 实际媒体查询到 `:114`；"共 3 处规则"实为 2 条 header 规则（main 规则未动）。均不影响结论。
+
+## R2-4. 范围与复跑（必查 4）
+
+- 提交仅 2 文件：`AdminLayout.css`（+11/−1）、T1 报告（文字）。无业务逻辑/接口/mock/测试/package 变更。
+- 复跑（`env -u NODE_OPTIONS`）：`tsc -b` exit 0；`oxlint src` 0 warnings / 0 errors（102 files）；六测全 exit 0（order-checkout / chat-capability / order-privacy / error-mapping / text-roundtrip / mock-contract）。输出与我 R1 轮一致。
+- 测试仍不加载/断言任何 CSS（R1 §7 结论不变）：上述全绿只证明 JS 行为零回归，**不构成视觉通过**。
+
+## R2-5. 建议（1 条，纯文档）
+
+- **S5**：订正 T1 §5 的三处文字——S4 段"多内缩 16px / 32 vs 16 / 48 vs 32"应改为"少内缩 16px / 16 vs 32 / 32 vs 48"并补 768–1023 档；"主轴"注释的定位 `:93-94` 应改为 `:98`；"只改报告文字、不改代码"改为"本次未顺手改该注释"。不影响 `e6cb66ed` 的代码通过。
+
+## R2-6. 残余风险
+
+- 五档数值为盒模型推导，未做浏览器 computed layout/截图验收；经典滚动条、字体缩放（浏览器最小字号/200% zoom）下绝对值会变，但 header/main 共用同一 `W` 的对齐关系不变；zoom 会同时缩放 rem 与 px 表达式，理论上仍恒等，但建议实机看一眼。
+- 1024–1423 顶栏文字右移 16px 属预期，但需走查确认观感。
+- R1 的 S2（用户端 768/1024 头部导航换行）仍未浏览器复测；S4 的 admin/user padding 16px 差仍在。
+- 管理端宽表在 1200px 容器内的横向滚动表现仍未实机确认。
+
+## R2-7. 边界与写权限
+
+本节同样**未做浏览器视觉验收**，jsdom 不参与样式计算。R2 仅追加本节到 R1 报告并单独提交；提交后 `git status` 干净，释放该工作树写入 owner。
