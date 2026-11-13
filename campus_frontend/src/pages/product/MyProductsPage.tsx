@@ -220,7 +220,7 @@ function MyProducts() {
         cancelText="取消"
         cancelButtonProps={{ autoFocus: true }}
         confirmLoading={deleting}
-        focusTriggerAfterClose
+        focusable={{ focusTriggerAfterClose: true }}
       >
         <p>
           确定删除「{deleteTarget?.title}」吗？删除后商品不可再展示，图片与收藏记录将保留但不可见。

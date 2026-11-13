@@ -55,6 +55,17 @@
 }
 
 /* 图片消息：尺寸上限 + 等比缩放（URL 失败占位见组件内 state） */
+.chat-bubble__image-link {
+  display: block;
+  cursor: zoom-in;
+  border-radius: var(--radius-md);
+}
+
+.chat-bubble__image-link:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
 .chat-bubble__image {
   display: block;
   max-width: 100%;
