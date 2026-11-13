@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Button, Input, Modal, Popconfirm, Select, Space, Table, Tabs, Tag, Tooltip } from 'antd'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Button, Input, Modal, Pagination, Popconfirm, Select, Space, Table, Tabs, Tag, Tooltip } from 'antd'
 import { deleteAdminProduct, listAdminProducts, listSchools, takedownProduct } from '../../api/admin'
 import type { components, operations } from '../../api/types'
 import { PageHeader } from '../../components/PageHeader'
@@ -20,15 +20,6 @@ export function ProductDisposePage() {
   const [page, setPage] = useState(1)
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
-  const tableContainer = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    const scroll = tableContainer.current?.querySelector<HTMLElement>('.ant-table-content')
-    if (scroll) {
-      scroll.tabIndex = 0
-      scroll.setAttribute('role', 'region')
-      scroll.setAttribute('aria-label', '商品表格，可横向滚动')
-    }
-  })
   const [message, setMessage] = useState('')
   const [notice, setNotice] = useState('')
   const [dialog, setDialog] = useState<{ item: Item; action: 'force_off' | 'delete' } | null>(null)
@@ -64,8 +55,8 @@ export function ProductDisposePage() {
     {schools.error && <p role="alert">学校加载失败：{schools.error} <Button onClick={schools.retry}>重试</Button></p>}
     {(message || error) && <p role="alert">{message || error} {error && <Button onClick={retry}>重试</Button>}</p>}{notice && <p role="status">{notice}</p>}
     {!privacyReadAllowed && <p role="alert">封面暂无法安全读取，请关闭此页面并使用无离线控制的新页面重试。</p>}
-    <div ref={tableContainer}>
-      <Table<Item> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} scroll={{ x: 1200 }} pagination={{ current: page, pageSize: 20, total: data?.total ?? 0, onChange: setPage, showSizeChanger: false }} columns={[
+    <div className="admin-scroll-region admin-table-1200" role="region" aria-label="商品表格，可纵向与横向滚动" tabIndex={0}>
+      <Table<Item> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} pagination={false} columns={[
         { title: '封面', render: (_, row) => row.cover_image ? (privacyReadAllowed ? <img src={row.cover_image.url} alt={`${row.title}封面`} width={56} height={56} loading="lazy" decoding="async" /> : '封面不可安全读取') : '无封面' },
         { title: '标题', dataIndex: 'title' }, { title: '价格', render: (_, row) => `¥${row.price.toFixed(2)}` }, { title: '成色', render: (_, row) => CONDITION_TEXT[row.condition] },
         { title: '状态', render: (_, row) => PRODUCT_STATUS_TEXT[row.status] }, { title: '复核', render: (_, row) => <Tag>{MODERATION_STATUS_TEXT[row.moderation_status]}</Tag> }, { title: '卖家', render: (_, row) => row.seller.display_name }, { title: '学校', render: (_, row) => row.school.name },
@@ -77,6 +68,7 @@ export function ProductDisposePage() {
         </Space> },
       ]} />
     </div>
+    <Pagination current={page} pageSize={20} total={data?.total ?? 0} onChange={setPage} showSizeChanger={false} />
     <Modal title={dialog?.action === 'delete' ? '删除商品' : '强制下架'} destroyOnHidden open={dialog !== null} confirmLoading={busy} onCancel={() => !busy && setDialog(null)} onOk={submit} okText="确认" cancelText="取消"><label htmlFor="product-reason">处置原因（必填，1–200 字）</label><Input.TextArea id="product-reason" autoFocus value={reason} onChange={e => setReason(e.target.value)} required aria-invalid={Boolean(message)} aria-describedby={message ? 'product-reason-count product-reason-error' : 'product-reason-count'} /><p id="product-reason-count">{Array.from(reason).length}/200 字</p>{message && <p id="product-reason-error" role="alert">{message}</p>}</Modal>
   </section>
 }

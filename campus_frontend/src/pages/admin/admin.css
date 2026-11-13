@@ -45,6 +45,14 @@
   outline-offset: calc(-1 * var(--focus-offset));
 }
 
+/* 宽表横向滚动：改造前 UserManagePage / ProductDisposePage 为 <Table scroll={{ x: 1200 }}>、
+   AdminLogPage 为 scroll={{ x: 800 }}；@rc-component/table 据 scroll.x 会给
+   .ant-table-content 写内联 overflow-x:auto;overflow-y:hidden 压过上面的规则（限高却不给纵向滚）。
+   现删除 scroll.x、由外层 .admin-scroll-region 两轴承担滚动，改用 <table> 的 min-width 保留原阈值
+   宽度（px，来源即各页原 scroll.x），窄屏在 region 内部横向滚动，不让整页横向溢出。 */
+.admin-layout .admin-scroll-region.admin-table-1200 .ant-table table { min-width: 1200px; }
+.admin-layout .admin-scroll-region.admin-table-800 .ant-table table { min-width: 800px; }
+
 @media (max-width: 767px) {
   .admin-layout__nav {
     max-width: 100%;
