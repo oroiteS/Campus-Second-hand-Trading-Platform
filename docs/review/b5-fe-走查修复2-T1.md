@@ -136,7 +136,7 @@ antd 实际 token 值（`theme.getDesignToken` 读取，非估算）：深色 `c
 | B-1 / S-3 | 同上 | `:55-70`、`:84-105` | 仅 http(s)/站内绝对路径渲染 `<a>`；`data:`/`blob:` 只渲染 `<img>`，无链接/提示 |
 | S-1 | `campus_frontend/src/pages/admin/StatsPage.tsx` | `:32-46` | `axisStyle` 增加 `tickStroke`/`tickOpacity`、`gridStroke`/`gridStrokeOpacity`（`lineStroke`/`lineStrokeOpacity` 经第五轮 S-4 复核为死键，已删除，详见 6.3） |
 | S-2 | 同上 | `:47-57` | 仅 `restCategories.length > 1` 合并；剩 1 类保留真名（最多 11 项真实分类），`aria-label` 同步 |
-| S-3 | `campus_frontend/src/components/ChatBubble.tsx` | `:56-58`、`:97-98` | `title` 与 `aria-label` 共用同一 `imageLinkLabel`；链接内 `img alt=""` |
+| S-3 | `campus_frontend/src/components/ChatBubble.tsx` | `:56-58`、`:97-98` | `title` 与 `aria-label` 共用同一 `imageLinkLabel`；链接内 `img alt=""`（第五轮 S-5，`c93e339`：已把 `title` 改短为「在新标签打开」，`aria-label` 继续独自承担完整可读名称，对应 `ChatBubble.tsx:97-98`；`img alt=""` 装饰语义不变） |
 
 ### 6.2 B-1（阻断）mock `data:` 图片点击无效
 

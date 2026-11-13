@@ -41,7 +41,7 @@ campus_backend: diff=0 untracked=0
 campus_frontend/node_modules -> /Users/syn/my/projects/Campus-Second-hand-Trading-Platform/.worktree/int5/campus_frontend/node_modules
 ```
 
-工作树变动文件仅 7 个（5 改 + 2 新增），全部为前端页面/组件/CSS/纯函数/测试/文档，无契约、接口、mock、依赖、后端、数据库文件。
+上述「零改动核对」是**提交前**的工作树快照：当时变动 7 个文件（5 改 + 2 新增：`schoolFilter.ts`、`b5-admin-school-search.mjs`），本报告当时尚未落盘。计入本报告自身后，提交 `c93e339` 共 **8 个文件**（`git show --stat` 实证：5 改 + 3 新增）——即源码/测试/样式/上一轮报告订正 7 个 + 本报告 1 个 = 8 个；全部为前端页面/组件/CSS/纯函数/测试/文档，无契约、接口、mock、依赖、后端、数据库文件。
 
 ## 3. 改动清单（文件:行）
 
