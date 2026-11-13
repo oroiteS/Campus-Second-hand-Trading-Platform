@@ -29,6 +29,7 @@ export default function SchoolManagePage() {
   useLayoutEffect(() => {
     const scroll = importTableContainer.current?.querySelector<HTMLElement>('.ant-table-content')
     if (scroll) {
+      scroll.classList.add('admin-scroll-region')
       scroll.tabIndex = 0
       scroll.setAttribute('role', 'region')
       scroll.setAttribute('aria-label', '学校导入结果表格，可横向滚动')
@@ -113,7 +114,7 @@ export default function SchoolManagePage() {
       {importError && <Alert type="error" role="alert" message={importError} />}
       {result && <div ref={importTableContainer}><p role="status">共 {result.total_rows} 行，成功 {result.success_count} 行，失败 {result.failure_count} 行</p><Table size="small" pagination={false} rowKey={(row) => String(row.row)} dataSource={result.failures} columns={[{ title: '原始结束行号', dataIndex: 'row' }, { title: '原因', dataIndex: 'reason' }]} scroll={{ x: true }} /></div>}
     </Card>
-    <div className="school-manage__list">{loading ? <p role="status">加载中…</p> : schools.length === 0 ? <p>暂无学校</p> : schools.map(s => <Card key={s.id} className={s.status === 'disabled' ? 'school-manage__disabled' : ''} title={s.name} extra={<Button onClick={() => begin(s)}>编辑</Button>}><p>{s.multi_campus ? '多校区' : '单校区'} · {s.status === 'enabled' ? '启用' : '停用'}</p><p>{s.campuses.map(c => <Tag key={c.id}>{c.name}{c.status === 'disabled' ? '（停用）' : ''}</Tag>)}</p><Switch checked={s.status === 'enabled'} disabled={busy} aria-label={`${s.name}启用状态`} onChange={v => void toggle(s, v)} /></Card>)}</div>
+    <div className="school-manage__list admin-scroll-region" role="region" aria-label="学校列表，可纵向滚动" tabIndex={0}>{loading ? <p role="status">加载中…</p> : schools.length === 0 ? <p>暂无学校</p> : schools.map(s => <Card key={s.id} className={s.status === 'disabled' ? 'school-manage__disabled' : ''} title={s.name} extra={<Button onClick={() => begin(s)}>编辑</Button>}><p>{s.multi_campus ? '多校区' : '单校区'} · {s.status === 'enabled' ? '启用' : '停用'}</p><p>{s.campuses.map(c => <Tag key={c.id}>{c.name}{c.status === 'disabled' ? '（停用）' : ''}</Tag>)}</p><Switch checked={s.status === 'enabled'} disabled={busy} aria-label={`${s.name}启用状态`} onChange={v => void toggle(s, v)} /></Card>)}</div>
     {error && !loading && <Button onClick={() => void load()}>重试加载</Button>}
     <Modal title={editing ? '编辑学校' : '新增学校'} open={open} onCancel={() => setOpen(false)} onOk={() => form.submit()} confirmLoading={busy} destroyOnHidden>
       {error && <Alert type="error" role="alert" message={error} />}
