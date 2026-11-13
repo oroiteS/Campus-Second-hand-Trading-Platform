@@ -147,3 +147,41 @@
 - **建议并入 int5**：主项实现正确、契约零改动、业务零回归、新增测试真实有效且独立负控可翻红、DOM 探针已独立复现、六测试/静态检查全绿；2 条建议不影响功能，可并入时顺手订正或留作后续文档整理。
 - 本报告单独一个 commit：`review(b5-fe): 学校管理搜索独立审查——0 阻断/2 建议`。
 - `git status` 干净后**释放 `b5fe-school-search` 写入 owner**。
+
+## 14. R2 复审：S-1/S-2 文档订正（针对 `66b4073`）
+
+| 项 | 值 |
+| --- | --- |
+| 复审对象 | 提交 `66b40739457482dc2aabf8062102099d69d1216a`（父 `26ad404`），`docs(review): 学校管理搜索报告口径订正（审查 S-1/S-2）` |
+| 角色与范围 | 同一独立审查员之 R2 复审；**只复审这一笔文档订正，不重开 R1 的 9 项** |
+| 改动面 | 仅两份 `.md`，各 1 行（`2 files changed, 2 insertions(+), 2 deletions(-)`） |
+| 结论 | **通过：0 阻断 / 0 建议**；可以并入 int5 |
+
+### 14.1 第 1 点 · T1 报告 `:44` 的 S-1 订正 —— 通过
+
+- **口径与 `git show --stat c93e339` 一致**：该提交为 `8 files changed, 391 insertions(+), 21 deletions(-)`；`git diff --name-status` 逐项为 **5 改**（`ChatBubble.tsx`、`SchoolManagePage.css`、`SchoolManagePage.tsx`、`StatsPage.tsx`、`b5-fe-走查修复2-T1.md`）+ **3 新增**（`schoolFilter.ts`、`tests/b5-admin-school-search.mjs`、`b5-fe-学校管理搜索-T1.md`）= 8。订正后文字「共 **8 个文件**（`git show --stat` 实证：5 改 + 3 新增）」逐项吻合，旧口径「仅 7 个」已消除。
+- **「提交前 7 个 / 提交后 8 个」解释清楚**：订正文字按时点区分为——「提交前」工作树快照（本报告尚未落盘）变动 7 个（5 改 + 2 新增：`schoolFilter.ts`、`b5-admin-school-search.mjs`）；「计入本报告自身后」提交 `c93e339` 为 8 个。分类加总「源码/测试/样式/上一轮报告订正 7 个 + 本报告 1 个 = 8 个」核对无误：源码 4（`ChatBubble.tsx` / `SchoolManagePage.tsx` / `StatsPage.tsx` / `schoolFilter.ts`）+ 样式 1（`SchoolManagePage.css`）+ 测试 1（`b5-admin-school-search.mjs`）+ 上一轮报告订正 1（`走查修复2-T1.md`）= 7，+ 本报告 = 8，无重复无遗漏。
+- **无新自相矛盾**：全文 Grep「7 个 / 8 个 / 变动文件 / 5 改 / 2 新增 / 3 新增 / 共 8 / 仅 7」仅命中 `:44` 一处，无残留旧口径数字；第 3 节改动清单恰为提交前 7 行（不含报告自身），第 10 节 `:216`「一个 commit（含本报告）」与「提交后 8 个含本报告」自洽；`:32-42` 的「零改动核对」（冻结路径 diff=0）与「变动文件数」是两件事，订正未把两者数字混为一谈。
+- 备注（**非阻断、非建议、不构成矛盾**）：「上述『零改动核对』是提交前的工作树快照」把「零改动核对」与「变动文件快照」两个概念并称，措辞略不精确；但数字、分类与结论均正确，不影响判定，不另立建议以免扩大复审范围。
+
+### 14.2 第 2 点 · `走查修复2-T1.md` 6.1 的 S-3 行 —— 通过
+
+- **只追加、历史结论原文未改写**：diff 显示原行 `| S-3 | ... | \`title\` 与 \`aria-label\` 共用同一 \`imageLinkLabel\`；链接内 \`img alt=""\` |` 仅在句末**追加**括号注记「（第五轮 S-5，`c93e339`：…）」，`:139` 历史原文一字未动；体例与同表 S-1 行「加注 S-4 复核」一致。历史结论记录 R1 当时状态、注记标明后续变更，时序清楚，不构成自相矛盾。
+- **注记内容与实际源码逐条一致**（当前 HEAD `66b4073` 实读 + `git show c93e339 -- ChatBubble.tsx` 复核）：
+  - `title` 改短为「在新标签打开」→ `ChatBubble.tsx:97` `title="在新标签打开"`；`c93e339` 的 diff 正是 `title={imageLinkLabel}` → `title="在新标签打开"`，改动确在该提交。
+  - `aria-label` 继续独自承担完整可读名称 → `:98` `aria-label={imageLinkLabel}` 不变；`:58` `imageLinkLabel` 为「查看我/对方发送的图片原图（在新标签打开）」完整名称。
+  - 对应 `ChatBubble.tsx:97-98` → 行号属实；`img alt=""` 装饰语义不变 → `:65` `alt={imageOpenable ? '' : imageAlt}` 未改。
+  - 第 3 节 `:55` 的 S-5 处置描述与注记相互印证。
+
+### 14.3 第 3 点 · 范围与「无需重跑六测试」—— 通过
+
+- `git show --stat 66b4073`：仅两份 md（`b5-fe-学校管理搜索-T1.md`、`b5-fe-走查修复2-T1.md`），各 1 行；`git diff --name-status 26ad404 66b4073` 无其它文件。
+- 冻结路径 `git diff 26ad404 66b4073 -- <p>` 全为 0：`campus_frontend/src`=0、`campus_frontend/tests`=0、`docs/api`=0、`campus_backend`=0、`package.json`=0、`pnpm-lock.yaml`=0、`node_modules`=0；`66b4073` 亦未动 `ChatBubble.tsx`。源码/测试/契约/依赖零改动。
+- `git diff --check`（工作树）与 `git diff --check 26ad404 66b4073` 均 `exit=0`；`git status --short --branch` 仅分支行，干净。
+- **「无需重跑六测试」判断成立**：本笔只改 `docs/review/` 下两份 md，`campus_frontend/src` 与 `campus_frontend/tests` diff=0；Grep `campus_frontend/tests` 无 `docs/review` / 两份 md / `.md` 引用，测试不读审查报告；代码零改动 → 六测试结果不可能变化，R1 第 9 节「六测试与 base 日志逐字节一致」的结论继续有效。
+
+### 14.4 R2 结论与交付
+
+- **0 阻断 / 0 建议**：S-1（数字口径）、S-2（S-3 行注记）两条建议均已正确订正，范围、空白、工作树状态均合规。
+- **可以并入 int5**：本笔为纯文档订正、零代码/契约/依赖改动，且订正后口径与提交事实完全一致。
+- 本 R2 追加节单独一个 commit：`review(b5-fe): R2 复审报告订正——通过（0 阻断）`；`git status` 干净后**释放 `b5fe-school-search` 写入 owner**。
