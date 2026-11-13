@@ -122,3 +122,99 @@ antd 实际 token 值（`theme.getDesignToken` 读取，非估算）：深色 `c
 
 - 测试统一使用 `env -u NODE_OPTIONS node tests/<file>.mjs`：剥离宿主注入的 `NODE_OPTIONS` require 钩子，避免其 broker fs 钩子与聊天测试的禁网护栏冲突；改动前后命令完全相同，基线可比。
 - 基线（`7c52fa0e`，改动前）：六个测试 exit 0；改动后同命令复跑全部 exit 0 且输出逐字节一致。
+
+## 6. R1 独立审查处置（B-1 / S-1 / S-2 / S-3）
+
+- R1 报告：`docs/review/b5-fe-走查修复2-R1.md`（commit `ab64cecc`），结论 1 阻断 / 3 建议。
+- 本节记录四项处置，并**取代**第 3.3 节中仅含文字/图例的对比度表（本轮补入轴线/刻度/网格）；第 2 节 P2 关于 mock 环境可点性的描述以本节 B-1 为准。
+
+### 6.1 改动清单（R1 增量）
+
+| 项 | 文件 | 关键行 | 内容 |
+| --- | --- | --- | --- |
+| B-1 | `campus_frontend/src/components/ChatBubble.tsx` | `:24-36` | `isNewTabOpenableUrl` 判定函数 + 注释（浏览器禁止顶层导航到 `data:`） |
+| B-1 / S-3 | 同上 | `:55-70`、`:84-105` | 仅 http(s)/站内绝对路径渲染 `<a>`；`data:`/`blob:` 只渲染 `<img>`，无链接/提示 |
+| S-1 | `campus_frontend/src/pages/admin/StatsPage.tsx` | `:32-46` | `axisStyle` 增加 `lineStroke`/`lineStrokeOpacity`、`tickStroke`/`tickOpacity`、`gridStroke`/`gridStrokeOpacity` |
+| S-2 | 同上 | `:47-57` | 仅 `restCategories.length > 1` 合并；剩 1 类保留真名（最多 11 项真实分类），`aria-label` 同步 |
+| S-3 | `campus_frontend/src/components/ChatBubble.tsx` | `:56-58`、`:97-98` | `title` 与 `aria-label` 共用同一 `imageLinkLabel`；链接内 `img alt=""` |
+
+### 6.2 B-1（阻断）mock `data:` 图片点击无效
+
+根因：mock 聊天图片是 `data:image/svg+xml,…`（`src/api/mock/conversations.ts` 的 `svgDataUrl`、`src/api/mock/imageData.ts`），Chrome 60+/Firefox 59+/Safari 均禁止顶层导航到 `data:`；`target="_blank"` 指向 data URI 时点击/回车被浏览器拦下，新标签不会出现图片。原实现因此在走查所用 mock 环境下提供了"假的可点"。
+
+修法（白名单，非黑名单）：
+
+```tsx
+function isNewTabOpenableUrl(url: string): boolean {
+  const value = url.trim()
+  return /^https?:\/\//i.test(value) || (value.startsWith('/') && !value.startsWith('//'))
+}
+```
+
+- 只放行 `http(s)://` 与站内绝对路径（如 `/api/images/{id}`）；`data:`、`blob:`、`javascript:`、协议相对 `//host` 一律不渲染链接。
+- 不可打开时退回普通 `<img>`：没有 `<a>`、没有 `title`/`aria-label`、`cursor` 保持默认，不再承诺"可点开"；图片本身仍可正常查看缩略图。
+- 未引入依赖、未改 mock 数据、未改图片失败 fallback（`onError` → `role="img" aria-label="图片加载失败"` 的 span）。
+- 影响：mock 演示下图片不再可放大（符合"宁可不放大也不给假承诺"）；真实后端 `/api/images/{id}` 与任何 http(s) 图源保留新标签打开能力。
+
+### 6.3 S-1（建议）深色轴线/刻度/网格仍是黑色
+
+根因同 P1：G2 浅色主题默认 `lineStroke`/`tickStroke` = `#000` × 0.45、`gridStroke` = `#000` × 0.10（`@antv/g2/lib/theme/create.js:191-210`），深色下分别约 1.07:1 / 1.02:1，实际不可见。
+
+修法（`axisStyle` 同时传给分类 Column、趋势 Column、趋势 Line）：
+
+```tsx
+lineStroke: token.colorTextTertiary,   lineStrokeOpacity: 1,
+tickStroke: token.colorTextTertiary,   tickOpacity: 1,
+gridStroke: token.colorTextQuaternary, gridStrokeOpacity: 1,
+```
+
+- 键名出处：`@antv/component/src/ui/axis/types.ts:168` 的 `AxisBaseStyleProps` 以 `PrefixStyleProps<…, 'line' | 'tick' | 'grid'>` 生成；`AxisLineStyleProps`/`AxisTickStyleProps` 继承 `LineStyleProps`（含 `stroke`/`strokeOpacity`/`opacity`），`AxisGridStyleProps` 继承 `GridStyleProps`，故实际键为 `lineStroke`/`lineStrokeOpacity`/`tickStroke`/`tickOpacity`/`gridStroke`/`gridStrokeOpacity`。运行时：`@antv/g2/lib/component/axis.js:342-345` 把未识别键并入 `userDefinitions` 并覆盖主题，`:375-383` 交给 `new Axis({ style })`。
+- 深浅两端都取自 antd `theme.useToken()`：深色 `colorTextTertiary = rgba(255,255,255,0.45)`、`colorTextQuaternary = rgba(255,255,255,0.25)`；浅色 `rgba(0,0,0,0.45)` / `rgba(0,0,0,0.25)`。
+- 层次：轴线/刻度比轴文字（`colorTextSecondary`）弱一档，网格再弱一档，保证可读但不抢眼；未改 `lineLineWidth`（默认 0.5）与 `gridLineDash`（默认 `[3,4]`）。
+
+### 6.4 S-2（建议）恰 11 个分类时第 11 个真分类被改名
+
+修法：`shouldMergeRest = restCategories.length > 1`，只有剩余 **> 1 类**才生成「其他（N 类）」；剩余恰 1 类时 `chartDistribution = distribution`，该分类保留原名（图例最多 11 项真实分类）。`aria-label` 同步改为：
+
+- 合并时：`共 X 个分类，图中显示商品数最多的 10 项，其余 N 类合并为「其他（N 类）」`；
+- 不合并时（≤11 类）：`共 X 个分类，图中全部展示`。
+
+两种分支下"图例项 ↔ 文案"均逐项对得上；数值表仍全量、未截断。合并项总和仍为剩余分类 `product_count` 之和。
+
+### 6.5 S-3（建议）链接与图片可访问名重复
+
+修法：`imageLinkLabel` 一条文案同时用于 `title` 与 `aria-label`（如「查看我发送的图片原图（在新标签打开）」）；链接存在时 `img alt=""`，可访问名只由链接承担，读屏播报一次且包含"谁发送 / 查看原图 / 新标签"信息。不可打开（`data:`/`blob:`）时不渲染链接，`img alt` 保留「我/对方发送的图片消息」，同样只播一次。
+
+### 6.6 对比度（R1 后完整重算）
+
+WCAG 2.x 相对亮度；半透明前景先与底色合成。深色分别对 `tokens.css` `--color-surface` `#1a1d26` 与 antd 实际 Card 底 `#141414` 计算：
+
+| 外观 | 元素 | token / 透明度 | 合成色 | 底色 | 对比度 |
+| --- | --- | --- | --- | --- | --- |
+| 深色 | 图例文字 | `colorText`@0.85 | `#ddddde` | `#1a1d26` | **12.40:1** |
+| 深色 | 轴文字 | `colorTextSecondary`@0.65 | `#afb0b3` | `#1a1d26` | **7.76:1** |
+| 深色 | 轴线/刻度 | `colorTextTertiary`@0.45 | `#818388` | `#1a1d26` | **4.44:1** |
+| 深色 | 网格 | `colorTextQuaternary`@0.25 | `#53565c` | `#1a1d26` | **2.29:1** |
+| 深色 | 图例文字 | `colorText`@0.85 | `#dcdcdc` | `#141414` | 13.43:1 |
+| 深色 | 轴文字 | `colorTextSecondary`@0.65 | `#adadad` | `#141414` | 8.21:1 |
+| 深色 | 轴线/刻度 | `colorTextTertiary`@0.45 | `#7e7e7e` | `#141414` | 4.54:1 |
+| 深色 | 网格 | `colorTextQuaternary`@0.25 | `#4f4f4f` | `#141414` | 2.25:1 |
+| 浅色 | 图例文字 | `colorText`@0.88 | `#1f1f1f` | `#ffffff` | 16.48:1 |
+| 浅色 | 轴文字 | `colorTextSecondary`@0.65 | `#595959` | `#ffffff` | 7.00:1 |
+| 浅色 | 轴线/刻度 | `colorTextTertiary`@0.45 | `#8c8c8c` | `#ffffff` | 3.36:1 |
+| 浅色 | 网格 | `colorTextQuaternary`@0.25 | `#bfbfbf` | `#ffffff` | 1.84:1 |
+
+修复前对照（同一深色底）：轴线 `#000`@0.45 在 `#141414` → `#0b0b0b` **1.07:1**、`#1a1d26` → `#0e1015` **1.13:1**；网格 `#000`@0.10 → **1.02:1 / 1.03:1**；浅色轴线保持 3.36:1（未变），浅色网格由 1.25:1 提升到 1.84:1。
+
+说明：轴线/刻度/网格是结构性图形而非文本，WCAG 未要求 4.5:1；本轮目标为"可见且弱于文字"。轴线/刻度（≥3.36:1）清晰可辨，网格（1.84–2.29:1）保持背景层次；图例与轴文字仍远高于 AA 4.5:1。
+
+### 6.7 验证（R1 后）
+
+| 项 | 结果 |
+| --- | --- |
+| 六测试（`env -u NODE_OPTIONS node tests/<f>.mjs`） | 全部 exit 0；输出与 R1 前一轮逐字节一致 |
+| 断言调整 | **无**。六测试不渲染图片消息（R1 报告 §8 已证），`data:` 分支与 `<a>` 分支均未被测试执行，不存在 DOM 断言冲突 |
+| `tsc -b` / `tsc -b --force` | exit 0 |
+| `oxlint src` | 0 warnings / 0 errors（102 files / 116 rules） |
+
+仍未做浏览器视觉验收：以上为 token 取值 + G2 组件源码路径 + WCAG 手算，不代表深色实际观感；轴线/网格粗细、图例 11 项排布、mock 下图片缩略图与真实后端图片的新标签打开，均需真实浏览器复核。
