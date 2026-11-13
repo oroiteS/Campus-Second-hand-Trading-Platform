@@ -6,6 +6,8 @@
 - 范围：管理端长内容纵向滚动、保留横向滚动、粘性表头、桌面侧栏固定。
 - 未改业务逻辑、接口、分页参数、mock、测试及断言；未安装/升级依赖，未改 `package.json`、`pnpm-lock.yaml`、`node_modules` 符号链接或其他工作树。
 
+> **返工说明：** 第 5 节取代第 1.1、1.2、4.3 节中关于「分类表/学校导入结果表把滚动类加在 `.ant-table-content`」的旧描述；该做法已在浏览器实测中失败，最终实现与证据以第 5 节为准。
+
 ## 1. 实现与页面判定
 
 ### 1.1 共用规则
@@ -119,6 +121,103 @@ footer 顶 = 800 - 69 = 731px
 
 ### 4.3 明确边界
 
-jsdom 不实现布局，上述测试不加载或计算这些 CSS；全绿只证明本轮 JS/TS 零回归，不能证明滚动条外观、sticky 表头叠层、焦点环或侧栏实际视觉效果。盒模型算术也只是静态推导。
+jsdom 不实现布局，上述六项测试不加载或计算这些滚动 CSS；测试全绿不能证明表格可滚动，也不能证明滚动条外观、sticky 表头叠层、焦点环或侧栏实际视觉效果。盒模型算术也只是静态推导。
 
 **未做浏览器视觉验收，最终观感由用户确认。** 建议重点确认：188 类时表头与横向滚动、学校导入结果与学校卡片双滚动区、统计 details 展开后的高度，以及 767/768px 临界宽度下侧栏形态。
+
+## 5. 返工：分类表格改用外层滚动容器
+
+- 返工基线：干净 HEAD `ef42a3920dd65cd5f71ddc618914643b06c6e5b1`（含 T1 与独立审查 R1）。
+- 用户浏览器实测：分类管理只显示前 11 行，下面被裁掉，无纵向滚动条。上一轮结论作废，不以 R1 的静态通过为依据。
+
+### 5.1 根因已复核
+
+安装链实际为 `antd@6.6.6` → `@rc-component/table@1.11.1`。其 `es/Table.js:243-267` 在 `horizonScroll` 且没有 `fixHeader` 时生成：
+
+```js
+scrollXStyle = { overflowX: 'auto' }
+scrollYStyle = { overflowY: 'hidden' }
+```
+
+随后 `es/Table.js:552-558` 把这两组样式以内联 `style` 写到 `.ant-table-content` 上。上一轮把 `.admin-scroll-region` 加到这个内部节点，`max-height` 能生效，但 `overflow-y: hidden` 是内联样式，压过类规则的 `overflow: auto`；因此只裁切、不滚动。`!important` 不是本轮采用的修复，因为它会继续与 antd 内部横向 scroller 及 sticky 定位祖先打架。
+
+DOM 复核也打印了旧结构等价表：`.ant-table-content inline style=overflow-x: auto; overflow-y: hidden;`，见 5.4 原始输出。
+
+### 5.2 本轮结构修法
+
+| 文件 | 改动 |
+| --- | --- |
+| `CategoryManagePage.tsx` | 删除 `useLayoutEffect`、内部节点 `classList.add` / `setAttribute` / `tabIndex` hack；删除 `scroll={{ x: true }}`；把 `<Table>` 包进普通 `<div className="admin-scroll-region" role="region" aria-label="分类表格，可纵向与横向滚动" tabIndex={0}>` |
+| `CategoryManagePage.css` | 删除失效的 `.ant-table-content:focus-visible` 选择器；给分类 `<table>` 设 `min-width: 48rem`，窄屏由外层 div 横向滚动，不引入 antd 内部 scroller |
+| `SchoolManagePage.tsx` | 导入失败表也使用同样的 antd `<Table scroll={{ x: true }}>` + 内部节点 hack，存在同一内联 `overflow-y:hidden` 风险；一并删除该 hack，改用外层 region div 并去掉 `scroll` prop。学校卡片列表仍是普通 div region |
+| `admin.css` | 共用规则改为更高权重的 `.admin-layout [role='region'].admin-scroll-region`，显式声明 `overflow-x:auto; overflow-y:auto`；sticky 规则继续命中 `.admin-scroll-region .ant-table-thead > tr > th`，不透明背景仍为 `var(--color-surface)` |
+| `StatsPage.tsx` / `SchoolManagePage` 卡片列表 | 无需改 DOM：它们本来就是原生 table/Card 外层 region；DOM 证据确认共用规则权重订正后两轴仍为 `auto` |
+| 四个分页页面 | `UserManagePage`、`ProductDisposePage`、`AdminLogPage`、`CertificationQueuePage` 继续不动 |
+
+共用规则权重：`.admin-layout [role='region']` 为 (0,2,0)，返工后的 `.admin-layout [role='region'].admin-scroll-region` 为 (0,3,0)，且位于其后；显式 `overflow-y:auto` 使 jsdom CSSOM 和浏览器都不依赖 shorthand 展开。焦点轮廓继续由高权重共用规则收进盒内。
+
+去掉 `scroll.x` 后，`.ant-table-content` 不再生成内联 overflow，表头到外层滚动 div 之间没有中间滚动祖先，因此 `position:sticky; top:0` 相对外层 div 定位。
+
+### 5.3 验证边界
+
+`vite build + jsdom` 临时脚本位于 `/tmp/b5-scroll-dom-check.mjs`，**未提交**。它构建并挂载真实的 `CategoryManagePage`（API 桩返回 188 行），同时渲染 `Table scroll={{x:true}}` 旧结构作为根因对照，并注入当前 `tokens.css`、`admin.css`、三个页面 CSS 让 jsdom 计算 CSS 级联。
+
+jsdom 没有布局引擎，所以 `clientHeight=480`、`scrollHeight=7576` 是按 CSS 上限和 188 行确定性设置的布局桩；`overflow-x/overflow-y`、`position`、`top`、祖先 overflow 链由真实 CSSOM `getComputedStyle` 计算。脚本对内层的内联 overflow、外层两轴 computed style、sticky 与中间 scroller 均做了断言。
+
+**jsdom 不算布局，测试全绿不证明可滚动；浏览器最终由用户确认。未做浏览器视觉验收。**
+
+### 5.4 DOM 实测原始输出
+
+命令：`env -u NODE_OPTIONS B5_EXPECT_FIX=1 node /tmp/b5-scroll-dom-check.mjs`
+
+```text
+根因复核（旧结构 Table scroll={{ x: true }}）
+旧结构 .ant-table-content className=ant-table-content
+旧结构 .ant-table-content inline style=overflow-x: auto; overflow-y: hidden;
+旧结构 .ant-table-content getComputedStyle overflow-y=hidden
+返工后真实 CategoryManagePage DOM
+外层滚动 div 存在=true
+外层 className=admin-scroll-region
+外层 role=region aria-label=分类表格，可纵向与横向滚动 tabIndex=0
+外层 inline style=(none)
+外层 getComputedStyle overflow-x=auto
+外层 getComputedStyle overflow-y=auto
+外层 getComputedStyle max-height=calc(100svh - 320px)
+外层 table rows=188
+外层 clientHeight=480 (jsdom 布局桩)
+外层 scrollHeight=7576 (jsdom 布局桩)
+外层 scrollHeight > clientHeight=true
+.ant-table-content className=ant-table-content
+.ant-table-content inline style=(none)
+.ant-table-content inline overflow=overflow=(none) overflow-x=(none) overflow-y=(none)
+.ant-table-content hasInlineOverflow=false
+表头 th getComputedStyle position=sticky top=0px background-color=var(--color-surface)
+表头 th 到外层滚动 div 之间的祖先 overflow=["TR: overflow-x=visible/overflow-y=visible","ant-table-thead: overflow-x=visible/overflow-y=visible","TABLE: overflow-x=visible/overflow-y=visible","ant-table-content: overflow-x=visible/overflow-y=visible","ant-table-container: overflow-x=visible/overflow-y=visible","ant-table css-var-root ant-table-css-var css-dev-only-do-not-override-jdb7z4: overflow-x=visible/overflow-y=visible","ant-spin-container: overflow-x=visible/overflow-y=visible","ant-spin css-dev-only-do-not-override-jdb7z4 css-var-root: overflow-x=visible/overflow-y=visible","css-var-root ant-table-css-var ant-table-wrapper css-dev-only-do-not-override-jdb7z4: overflow-x=visible/overflow-y=visible"]
+SchoolManagePage 列表等价节点 className=school-manage__list admin-scroll-region
+SchoolManagePage 列表等价节点 getComputedStyle overflow-x=auto overflow-y=auto
+SchoolManagePage 列表等价节点 clientHeight=480 scrollHeight=1200 (jsdom 布局桩)
+StatsPage 数值表等价节点 className=admin-stats__table admin-scroll-region
+StatsPage 数值表等价节点 getComputedStyle overflow-x=auto overflow-y=auto
+StatsPage 数值表等价节点 clientHeight=480 scrollHeight=1256 (jsdom 布局桩)
+判据断言=PASS（外层 overflow-y=auto、scrollHeight>clientHeight、表头 sticky 且无中间 scroller、内层无 overflow 内联）
+说明=jsdom 不计算布局；clientHeight/scrollHeight 为确定性桩，computed style 为真实 CSS 级联；未做浏览器视觉验收。
+```
+
+### 5.5 返工前后回归
+
+命令均为 `env -u NODE_OPTIONS node tests/<f>.mjs`，返工前基线为 `ef42a392`，返工后为本次代码。
+
+| 测试 | 返工前 | 返工后 | 输出 |
+| --- | --- | --- | --- |
+| `b5-order-checkout` | exit 0 | exit 0 | 一致 |
+| `b5-chat-capability` | exit 0 | exit 0 | 一致，含既有两条 mock connection 日志 |
+| `b5-order-privacy` | exit 0 | exit 0 | 一致 |
+| `b5-error-mapping` | exit 0 | exit 0 | 一致 |
+| `b5-text-roundtrip` | exit 0 | exit 0 | 一致 |
+| `b5-mock-contract` | exit 0 | exit 0 | 一致 |
+
+- `node_modules/.bin/tsc -b`：exit 0，零错误。
+- `node_modules/.bin/oxlint src`：`Found 0 warnings and 0 errors`（102 files / 116 rules）。
+- `git diff --check`：exit 0；测试、依赖清单、锁文件与符号链接均未改。
+
+以上六项测试和静态检查全绿只表示既有流程未出现测试可观察回归，不覆盖 CSS 滚动行为；滚动结论以 5.4 的 DOM/CSS 级联证据为限，最终仍以用户浏览器确认为准。

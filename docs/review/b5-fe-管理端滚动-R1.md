@@ -173,3 +173,44 @@ overflow-y: auto;
 ## 9. 边界声明
 
 本审查未修改任何业务代码、测试、断言、接口、分页、mock、package/lock 或 `node_modules` 符号链接；未安装/升级依赖，未执行 reset/clean/stash/切分支，未写其他工作树。唯一新增交付物为本 R1 报告，并按要求单独提交。
+
+## 10. R2 返工复审（仅审 `ce226d50`）
+
+- 对象：`ce226d50fbb42a73c29ac2ba1875575dc85d243`，父提交 `ef42a3920dd65cd5f71ddc618914643b06c6e5b1`，分支 `fix/fe/b5-admin-scroll`。
+- 背景：用户浏览器实测上一轮实现「分类表只显示前 11 行、下面被裁掉、无纵向滚动条」，因此 R1 第 2–4 节关于「把滚动类加在 `.ant-table-content`」的静态结论就本问题作废；T1 第 5 节取代其旧描述。
+- 复审范围：`ef42a392..ce226d50` 共 5 个文件，其中前端代码 4 个、T1 报告 1 个；`StatsPage.tsx`、`AdminLayout.css`、四个分页页面、测试、mock、依赖清单、锁文件和 `node_modules` 符号链接均不在 diff 中。
+- **总结：代码级复审通过，建议并入 int5；R2 阻断 0 条，建议 2 条。** 仍须把用户浏览器复测作为最终关闭条件，不能用 jsdom 或六测试全绿替代。
+
+### 10.1 七项逐项判定
+
+| 必查 | 判定 | 依据 |
+| --- | --- | --- |
+| 1. 根因 | **属实** | 实际安装链为 `antd@6.6.6` → `@rc-component/table@1.11.1`（经 `.worktree/int5/campus_frontend/node_modules/.pnpm` 解析）。`es/Table.js:141,158,221-222` 定义 `fixHeader=scroll && validateValue(scroll.y)`、`horizonScroll=scroll && validateValue(mergedScrollX) || Boolean(expandableConfig.fixed)`；`es/Table.js:243-267` 在 `horizonScroll && !fixHeader` 时生成 `scrollXStyle={overflowX:'auto'}` 与 `scrollYStyle={overflowY:'hidden'}`；`es/Table.js:479,550-560` 在 unique-table 分支把二者展开为 `.ant-table-content` 的 React 内联 `style`。`validateValue` 只判断非 null/undefined（`es/utils/valueUtil.js:25-27`），故旧 `scroll={{x:true}}` 且无 `scroll.y`、无 fixed/sticky 列时必然命中。返工后 `CategoryManagePage.tsx:60` 与 `SchoolManagePage.tsx:105` 均不再传 `scroll`，`horizonScroll` 为假，独立 DOM 复跑也得到 `.ant-table-content hasInlineOverflow=false`。 |
+| 2. DOM 证据 | **可信，且有明确边界** | T1 第 5.4 节输出不是手写常量：临时脚本 `/tmp/b5-scroll-dom-check.mjs`（SHA-256 `8b8c2346414d32c7a75a79109faf8fcbc7df59a4797ebd69eac648b09573d06c`）用 Vite `build({ssr:entry,outDir:temp,cacheDir:temp})` 构建真实 `CategoryManagePage` 并用 jsdom `createRoot/act` 挂载，API 桩返回 188 行；脚本注入当前 `tokens.css`、`admin.css` 与三个页面 CSS，通过 `getComputedStyle` 得到外层 `overflow-y=auto`、内层无内联 overflow、sticky 与祖先 overflow 链。脚本仅位于 `/tmp`，临时构建目录在 `finally` 删除，不在提交 diff 中，复跑后 `git status --short` 仍干净。`clientHeight=480` 是直接写入 `HTMLElement.prototype.clientHeight` getter 的桩值，`scrollHeight=7576` 由 `56 + 188×40` 的桩公式得出；T1 第 165、187–188、203 行及脚本第 47–62 行均如实标为「jsdom 布局桩」，因此 `scrollHeight>clientHeight` 只能证明判据在桩条件下成立，不能当作浏览器实测高度。 |
+| 3. 结构正确性 | **通过（静态/CSSOM；375px 未浏览器实测）** | 分类外层 div 具备 `role="region"`、`aria-label="分类表格，可纵向与横向滚动"`、`tabIndex={0}`（`CategoryManagePage.tsx:60`），没有重复嵌套 region。375px 时 `<768` 侧栏为横排、main 内容宽约 `375-32=343px`；外层 region 受 `max-width:100%`、`overflow-x:auto` 约束，且其 `overflow` 非 `visible` 使 grid item 自动最小宽度为 0；`.admin-layout__content{min-width:0}`、`.admin-layout__main{width:100%}`、`.category-manage{min-width:0}` 进一步阻止向祖先传递 768px 最小宽度（`CategoryManagePage.css:1,5`）。因此 `min-width:48rem=768px` 的 `<table>` 应由外层 region 内部横向滚动，而不是把整页撑宽。T1 的祖先链从 `th` 到外层 div 全部为 `overflow-x/y=visible`，无中间 scrolling ancestor，sticky `top:0` 的相对滚动容器就是外层 div。 |
+| 4. 连带改动 | **通过** | 学校导入失败表改为外层 `admin-scroll-region` div，保留 `role=region`、`aria-label="学校导入结果表格，可横向滚动"` 与 `tabIndex=0`，并删除 `scroll={{x:true}}` 和内部节点 hack（`SchoolManagePage.tsx:105`）；外层 `overflow-x:auto` 保留横向滚动能力，但不强制 min-width，何时出现横滚由两列表格内容决定；学校卡片列表仍是独立 region（`SchoolManagePage.tsx:107`）。可访问名未丢失，但仍只写「可横向滚动」、未提纵向，属于措辞保守而非功能缺失。StatsPage 两个原生数值表本来就是外层 region，无 antd 内部 scroller，T1 的等价节点 CSSOM 为 `auto/auto`，未改正当；四个分页页仍固定 `page_size:20`/`pageSize:20`，且没有把 `.admin-scroll-region` 加到其 `.ant-table-content`，故 rc-table 的 `overflow-y:hidden` 内联没有配合 `max-height` 裁切 20 行，未改正当。 |
+| 5. 优先级 | **通过** | `.admin-layout [role='region']` 权重 (0,2,0)，只设 `max-width:100%` 与 `overflow-x:auto`；新版 `.admin-layout [role='region'].admin-scroll-region` 权重 (0,3,0) 且位于其后，设 `overflow:auto; overflow-x:auto; overflow-y:auto`（`admin.css:19-32`）。`StatsPage.css:3` 的 `.admin-stats__table{overflow-x:auto}` 仅 (0,1,0)，虽按组件加载顺序可能后到，也不能覆盖；全量 CSS 搜索没有别的规则对匹配元素设置 `overflow-y`。独立 DOM 脚本中外层无 `style` 属性，computed `overflow-x/y` 均为 `auto`，学校列表与统计等价 region 也为 `auto/auto`，因此显式 `overflow-y:auto` 未被覆盖。 |
+| 6. 复跑与范围 | **通过** | 六项 `env -u NODE_OPTIONS node tests/<f>.mjs` 均 exit 0；`tsc -b` exit 0；`oxlint src` exit 0（0 warnings/0 errors，102 files/116 rules）；`git diff --check ef42a392..ce226d50` exit 0。`ef42a392..ce226d50` 只涉及 `CategoryManagePage.css/.tsx`、`SchoolManagePage.tsx`、`admin.css` 与 T1 报告，无断言、测试、mock、API、依赖清单、lock 或符号链接改动；复跑后工作树保持干净。 |
+| 7. 证据强弱 | **明显强于 R1 的「测试全绿」，仍不等价于浏览器验收** | R1 的六测试、tsc、oxlint 完全不加载这些管理端 CSS/DOM；返工证据则真实构建并挂载 `CategoryManagePage`、渲染 antd Table、对照旧 `scroll.x` 结构的内联样式、用 CSSOM 计算两轴 `overflow`、检查 188 行与 sticky 祖先链，并直接定位并消除了上一轮的具体冲突。它仍缺少 jsdom 不具备的真实布局、滚动条、鼠标/滚轮/键盘交互、sticky 绘制、焦点环、字体换行、暗色叠层、375px 宽与 375px 高视口，以及浏览器兼容性；`scrollHeight>clientHeight` 是布局桩，因此不能证明「滚轮真的能滚到底」。 |
+
+### 10.2 独立复跑记录
+
+- `env -u NODE_OPTIONS B5_EXPECT_FIX=1 node /tmp/b5-scroll-dom-check.mjs`：exit 0；输出与 T1 第 5.4 节逐行一致，包含旧结构内联 `overflow-x:auto; overflow-y:hidden`、新结构 `hasInlineOverflow=false`、外层 `overflow-x/y=auto`、`position=sticky top=0px`、188 行、全 `visible` 的中间祖先链，以及 `判据断言=PASS`。
+- `b5-order-checkout`、`b5-chat-capability`、`b5-order-privacy`、`b5-error-mapping`、`b5-text-roundtrip`、`b5-mock-contract`：均 exit 0；聊天测试仍输出既有两条 `mock connection not registered` 日志，与 T1 第 5.5 节一致。
+- `node_modules/.bin/tsc -b`：exit 0；`node_modules/.bin/oxlint src`：`Found 0 warnings and 0 errors`，102 files / 116 rules。
+- 独立复跑后 `git status --short` 无输出；临时 DOM 脚本与临时 Vite 构建目录均未进入工作树或提交。
+
+### 10.3 R2 发现与残余风险
+
+**阻断项：0。** 本轮正确识别了上一轮浏览器失败的根因，把滚动容器移到 antd 内部 scroller 之外，避免继续用类规则与内联 `overflow-y:hidden` 对抗，并且在真实组件渲染的 DOM/CSSOM 层面验证了关键不变量；未发现本轮代码层面的新阻断。
+
+**建议项：2。**
+
+1. **必须完成用户浏览器复测后再关闭问题。** 重点复测 1280×800 下 188 分类能滚轮/拖动纵向滚动、sticky 表头不叠字、宽表横滚、学校导入结果与统计 details，以及 767/768px 和 375px 窄屏；上一轮正是静态通过而浏览器失败，本轮 jsdom 仍没有布局引擎。
+2. **把 DOM/CSSOM 断言与窄屏/低高度布局纳入长期回归。** `/tmp` 脚本目前未提交，建议后续整理为仓库内自动检查或浏览器 E2E；375px 的「内部横滚而非整页横滚」和 R1 第 8 节提出的低高度视口（如 375px 高时滚动区仅 55px）仍只有静态推导，没有真实布局测量。
+
+**其他残余风险：** 学校导入结果的可访问名仍只描述横向滚动；`scrollHeight/clientHeight` 是桩而非浏览器尺寸；SchoolManagePage 与 StatsPage 的 DOM 证据为「等价节点」而非完整页面挂载；四个分页页仍依赖后端每页返回不超过 20 项；R1 的学校/统计整页可高于一屏、极矮桌面侧栏需内部滚动等边界继续有效。
+
+### 10.4 边界声明
+
+R2 只复审 `ce226d50` 这一笔返工，未修改任何业务代码、测试、断言、接口、分页、mock、package/lock 或 `node_modules` 符号链接；未安装/升级依赖，未执行 reset/clean/stash/切分支，未写其他工作树；唯一新增内容为追加到本文件的 R2 报告并单独提交。是否并入 int5 的结论是代码级建议，最终观感与可操作性以用户浏览器验收为准。
