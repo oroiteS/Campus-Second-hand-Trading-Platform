@@ -29,14 +29,14 @@ export default function StatsPage() {
   const points = trend?.points || []
   const counts = points.flatMap(p => [{ date: p.date, metric: '新增用户', value: p.new_users }, { date: p.date, metric: '新增商品', value: p.new_products }, { date: p.date, metric: '新增订单', value: p.new_orders }])
   const palette = [token.colorPrimary, token.colorSuccess, token.colorWarning]
-  // 图表文字与线条配色跟随 antd 主题（浅色/深色算法各自的 colorTextSecondary /
-  // colorText / colorTextTertiary / colorTextQuaternary），并显式把默认 0.45/0.9/0.45/
-  // 0.45/0.10 的不透明度压回 1，避免深色下二次减淡后不可读；线条比文字弱一档，不抢眼。
+  // 图表刻度/网格/文字配色跟随 antd 主题（浅色/深色算法各自的 colorTextSecondary /
+  // colorText / colorTextTertiary / colorTextQuaternary），并把 G2 轴文字/刻度/网格默认
+  // 偏低的不透明度压回 1，避免深色下二次减淡后不可读；刻度/网格比文字弱一档，不抢眼。
+  // G2 5.4.8 默认 axis.line=false：component/axis.js 据其注入 lineOpacity:0 使整条轴线不可见，
+  // 故 lineStroke / lineStrokeOpacity 是无效死键，这里不再配置；可见结构线只有刻度与网格。
   const axisStyle = {
     labelFill: token.colorTextSecondary,
     labelOpacity: 1,
-    lineStroke: token.colorTextTertiary,
-    lineStrokeOpacity: 1,
     tickStroke: token.colorTextTertiary,
     tickOpacity: 1,
     gridStroke: token.colorTextQuaternary,
