@@ -58,16 +58,25 @@ export function ChatBubble({
               图片加载失败
             </span>
           ) : (
-            <img
-              className="chat-bubble__image"
-              src={image.url}
-              alt={mine ? '我发送的图片消息' : '对方发送的图片消息'}
-              loading="lazy"
-              decoding="async"
-              onError={() => {
-                setImageBroken(true)
-              }}
-            />
+            <a
+              className="chat-bubble__image-link"
+              href={image.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="查看原图（在新标签打开）"
+              aria-label={mine ? '查看原图：我发送的图片消息' : '查看原图：对方发送的图片消息'}
+            >
+              <img
+                className="chat-bubble__image"
+                src={image.url}
+                alt={mine ? '我发送的图片消息' : '对方发送的图片消息'}
+                loading="lazy"
+                decoding="async"
+                onError={() => {
+                  setImageBroken(true)
+                }}
+              />
+            </a>
           )
         ) : (
           <p className="chat-bubble__text">{content}</p>
