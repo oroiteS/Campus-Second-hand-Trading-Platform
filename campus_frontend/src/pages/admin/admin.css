@@ -53,6 +53,15 @@
 .admin-layout .admin-scroll-region.admin-table-1200 .ant-table table { min-width: 1200px; }
 .admin-layout .admin-scroll-region.admin-table-800 .ant-table table { min-width: 800px; }
 
+/* S-2（审查建议 2）：独立 <Pagination> 移到滚动 region 外后，不再受 region 的
+   overflow-x 兜底；页数多或 375px 窄屏时分页 <ul> 可能把整页撑出横向溢出。
+   给三页共用的分页 <nav> 包装层限宽并在其内部横滚；nav 同时以 aria-label 提供
+   读屏可访问名（隐式 role=navigation，不与滚动 div 的 role=region 重复）。 */
+.admin-layout .admin-pagination {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 @media (max-width: 767px) {
   .admin-layout__nav {
     max-width: 100%;

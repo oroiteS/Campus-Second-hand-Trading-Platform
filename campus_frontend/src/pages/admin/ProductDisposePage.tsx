@@ -68,7 +68,9 @@ export function ProductDisposePage() {
         </Space> },
       ]} />
     </div>
-    <Pagination current={page} pageSize={20} total={data?.total ?? 0} onChange={setPage} showSizeChanger={false} />
+    <nav className="admin-pagination" aria-label="商品列表分页">
+      <Pagination current={page} pageSize={20} total={data?.total ?? 0} onChange={setPage} showSizeChanger={false} />
+    </nav>
     <Modal title={dialog?.action === 'delete' ? '删除商品' : '强制下架'} destroyOnHidden open={dialog !== null} confirmLoading={busy} onCancel={() => !busy && setDialog(null)} onOk={submit} okText="确认" cancelText="取消"><label htmlFor="product-reason">处置原因（必填，1–200 字）</label><Input.TextArea id="product-reason" autoFocus value={reason} onChange={e => setReason(e.target.value)} required aria-invalid={Boolean(message)} aria-describedby={message ? 'product-reason-count product-reason-error' : 'product-reason-count'} /><p id="product-reason-count">{Array.from(reason).length}/200 字</p>{message && <p id="product-reason-error" role="alert">{message}</p>}</Modal>
   </section>
 }

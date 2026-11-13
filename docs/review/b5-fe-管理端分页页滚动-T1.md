@@ -421,3 +421,226 @@ docs/review/b5-fe-管理端分页页滚动-T1.md   （本文件）
 - 单 commit：`fix(admin): 用户管理/商品处置/操作日志统一外层滚动容器`（含本报告）。
 - `git status` 干净（仅本 commit，无未跟踪/未提交改动）；`/tmp` 临时脚本与日志不进仓库。
 - **声明释放 owner**：b5 第四轮前端修复 owner 在本独立工作树的交付完成，工作树可释放，不再占用。
+
+---
+
+## 9. S-2 处置（审查 R1 建议 2，追加节）
+
+> 本节为 T1 交付后独立审查 R1（`047d803d`，**0 阻断 / 3 建议**）中 **S-2** 的处置记录，对应**第二个 commit**。
+> 第 1–8 节为 T1 原始交付记录，**原文未改动**（保留历史记录）。按要求**只处理 S-2**：**S-1**（用户浏览器实测）与 **S-3**（`20rem` 预留按页微调 / 证据沉淀进仓库）**均不动**——故 `/tmp` 探针仍不提交、`admin.css` 的 `20rem` 高度口径不变。
+
+### 9.1 问题
+
+方案 A 把 `<Pagination>` 移到滚动 region 外后，它不再受 `[role='region']` 规则里 `overflow-x:auto` 的兜底（R1 `:130`、`:218`、`:225`）。审查探针实测：分页 `ul` 无 `aria-label`/`role`；页数多或 375px 窄屏时分页可能在 `<section>` 内被撑出整页横溢；prev/next `tabindex="-1"` 属 antd 禁用态正常表现，按 S-2 要求**不改**。
+
+### 9.2 读类型确认：antd 等价写法存在，但采用 `<nav>` 语义包装
+
+已读类型与实现确认「antd 支持的等价写法」确实存在：
+
+| 依据 | 事实 |
+| --- | --- |
+| `antd/es/pagination/Pagination.d.ts:17,23` | `PaginationProps extends Omit<RcPaginationProps, …>` 保留 `React.AriaAttributes`；另显式 `role?: string` |
+| `@rc-component/pagination@1.4.0/es/interface.d.ts:49,54` | `PaginationProps extends Partial<PaginationData>, React.AriaAttributes`（`aria-label` 来自此）、`role?: React.AriaRole` |
+| `@rc-component/pagination/es/Pagination.js:210,421-425` | `pickAttrs(props, { aria: true, data: true })` 把 `aria-*` 挑出并展开到根 `<ul>` |
+| `antd/es/pagination/Pagination.js:195-197` | `…restProps` 透传给 `RcPagination` |
+
+即 `<Pagination aria-label="分页" />` / `role="navigation"` 可把可访问名落到 `ul.ant-pagination`，类型与实现都支持。另注意 `antd/es/pagination/Pagination.js:98,124` 的 `'aria-label'` 只服务于 **sizeChanger 下拉**，本三页 `showSizeChanger={false}` 不走该分支，不构成可访问名来源。
+
+**仍选择 `<nav aria-label>` 语义包装**，理由：① `<nav>` 是原生 navigation landmark（隐式 `role=navigation`），`aria-label` 为其命名，读屏可明确识别「这是分页导航」，比给无 role 的 `<ul>` 加 label 更标准；② 不依赖 antd 是否把 `aria-*` 透传到内部 `<ul>` 的实现细节，探针实测 `ul.ant-pagination` 的 `aria-label`/`role` 均为 `null`，可访问名稳定落在 `nav` 上；③ 一个 `<nav>` 同时承担「横滚兜底容器」与「语义命名」，DOM 最少、改动最小；④ 未显式写 `role`，故**不重复**滚动 div 的 `role="region"`（navigation 与 region 是两个不同 landmark，不冲突）。
+
+### 9.3 改动（三页一致，最小）
+
+- 三页各自把 `<Pagination … />` 包一层 `<nav className="admin-pagination" aria-label="…">`：
+  - `UserManagePage` → `用户列表分页`
+  - `ProductDisposePage` → `商品列表分页`
+  - `AdminLogPage` → `操作日志分页`
+- `<Pagination>` 的五个 props（`current` / `pageSize={20}` / `total` / `onChange` / `showSizeChanger={false}`）**一字未改**，翻页行为、当前页、总条数、每页 20 条不变。
+- `admin.css` 新增**一个三页共用类**（含 S-2 来源注释），无每页内联样式：
+
+```css
+.admin-layout .admin-pagination {
+  max-width: 100%;
+  overflow-x: auto;
+}
+```
+
+`max-width:100%` 令 `nav` 不超过父 `<section>` 宽度，`overflow-x:auto` 让超宽的分页 `ul` 在 `nav` 内部横滚，避免把整页撑出横向溢出；`nav` 为 block 且成为滚动容器，不向上撑宽。
+
+### 9.4 DOM/CSSOM 证据（临时探针 `/tmp/.../s2-probe.mjs`，不提交）
+
+方法沿用第 5.1 节：**vite build**（SSR、`preserveSymlinks`、`VITE_USE_MOCK='true'`）打三页真实组件 → **jsdom** 注入改动后的真实 `tokens.css` + `admin.css`（含 S-2 规则）→ `createRoot().render()` 真实挂载三页 → 逐页打印分页外层容器 CSSOM 与可访问名，并复验方案 A 的 `region.contains(pagination)=false`。命令：
+
+```text
+env -u NODE_OPTIONS node /tmp/b5fe-pages-scroll-evidence/s2-probe.mjs
+```
+
+另设**负控**：不带 `.admin-pagination` 的普通 `<div>` computed `overflow-x=visible`（`max-width=none`），与各页 `nav` 的 `auto`/`100%` 对照，证明新规则确实生效、检查非恒真 PASS。
+
+#### 原始输出（脚本 stdout 逐字粘贴）
+
+```text
+==============================================================================
+S-2 处置探针：分页外层 <nav> 横滚兜底 + 可访问名 + region.contains(pagination)
+==============================================================================
+admin.css 含 .admin-pagination { max-width:100%; overflow-x:auto } : true
+注入的 admin.css 为改动后真实文件（含 S-2 注释）                   : true
+负控 <div class="s2-no-class-control"> computed overflow-x        : visible  (期望 visible)
+负控 computed max-width                                          : none
+
+==============================================================================
+PAGE: UserManagePage
+==============================================================================
+------------------------------------------------------------------------------
+[分页外层容器 nav.admin-pagination]
+    tagName / className                   = NAV / "admin-pagination"
+    inline style attr                     = null
+    getComputedStyle overflow-x           = auto
+    getComputedStyle overflow-y           = visible
+    getComputedStyle max-width            = 100%
+    aria-label                            = "用户列表分页"
+    显式 role 属性                        = null  (null=未重复 region 的 role；nav 隐式 role=navigation)
+------------------------------------------------------------------------------
+[方案 A 仍成立：分页在滚动 region 之外]
+    region 存在                           = true
+    .ant-pagination 存在                  = true
+    region.contains(pagination)           = false  (期望 false)
+    pagination.parentElement === nav      = true
+    nav 与 region 同父（兄弟）            = true
+------------------------------------------------------------------------------
+[可访问名落在 nav，antd 内部 ul 仍无标签（印证采用 nav 而非依赖 ul）]
+    ul.ant-pagination 的 aria-label       = null
+    ul.ant-pagination 的 role             = null
+------------------------------------------------------------------------------
+[翻页行为 / props 未改：当前页、每页 20、总数、showSizeChanger]
+    当前页 .ant-pagination-item-active    = "1"
+    showSizeChanger 关闭（无 options）    = true
+    页码项数（total 驱动）                = 1
+------------------------------------------------------------------------------
+    PASS  容器 overflow-x=auto
+    PASS  容器 max-width=100%
+    PASS  容器 aria-label=用户列表分页
+    PASS  容器 tagName=NAV
+    PASS  未显式重复 region 的 role
+    PASS  region.contains(pagination)=false
+    PASS  pagination 是 nav 的子节点
+    PASS  nav 与 region 同父（兄弟，方案 A）
+    ==> UserManagePage S-2 判据总评：PASS ✔
+
+==============================================================================
+PAGE: ProductDisposePage
+==============================================================================
+------------------------------------------------------------------------------
+[分页外层容器 nav.admin-pagination]
+    tagName / className                   = NAV / "admin-pagination"
+    inline style attr                     = null
+    getComputedStyle overflow-x           = auto
+    getComputedStyle overflow-y           = visible
+    getComputedStyle max-width            = 100%
+    aria-label                            = "商品列表分页"
+    显式 role 属性                        = null  (null=未重复 region 的 role；nav 隐式 role=navigation)
+------------------------------------------------------------------------------
+[方案 A 仍成立：分页在滚动 region 之外]
+    region 存在                           = true
+    .ant-pagination 存在                  = true
+    region.contains(pagination)           = false  (期望 false)
+    pagination.parentElement === nav      = true
+    nav 与 region 同父（兄弟）            = true
+------------------------------------------------------------------------------
+[可访问名落在 nav，antd 内部 ul 仍无标签（印证采用 nav 而非依赖 ul）]
+    ul.ant-pagination 的 aria-label       = null
+    ul.ant-pagination 的 role             = null
+------------------------------------------------------------------------------
+[翻页行为 / props 未改：当前页、每页 20、总数、showSizeChanger]
+    当前页 .ant-pagination-item-active    = "1"
+    showSizeChanger 关闭（无 options）    = true
+    页码项数（total 驱动）                = 4
+------------------------------------------------------------------------------
+    PASS  容器 overflow-x=auto
+    PASS  容器 max-width=100%
+    PASS  容器 aria-label=商品列表分页
+    PASS  容器 tagName=NAV
+    PASS  未显式重复 region 的 role
+    PASS  region.contains(pagination)=false
+    PASS  pagination 是 nav 的子节点
+    PASS  nav 与 region 同父（兄弟，方案 A）
+    ==> ProductDisposePage S-2 判据总评：PASS ✔
+
+==============================================================================
+PAGE: AdminLogPage
+==============================================================================
+------------------------------------------------------------------------------
+[分页外层容器 nav.admin-pagination]
+    tagName / className                   = NAV / "admin-pagination"
+    inline style attr                     = null
+    getComputedStyle overflow-x           = auto
+    getComputedStyle overflow-y           = visible
+    getComputedStyle max-width            = 100%
+    aria-label                            = "操作日志分页"
+    显式 role 属性                        = null  (null=未重复 region 的 role；nav 隐式 role=navigation)
+------------------------------------------------------------------------------
+[方案 A 仍成立：分页在滚动 region 之外]
+    region 存在                           = true
+    .ant-pagination 存在                  = true
+    region.contains(pagination)           = false  (期望 false)
+    pagination.parentElement === nav      = true
+    nav 与 region 同父（兄弟）            = true
+------------------------------------------------------------------------------
+[可访问名落在 nav，antd 内部 ul 仍无标签（印证采用 nav 而非依赖 ul）]
+    ul.ant-pagination 的 aria-label       = null
+    ul.ant-pagination 的 role             = null
+------------------------------------------------------------------------------
+[翻页行为 / props 未改：当前页、每页 20、总数、showSizeChanger]
+    当前页 .ant-pagination-item-active    = "1"
+    showSizeChanger 关闭（无 options）    = true
+    页码项数（total 驱动）                = 1
+------------------------------------------------------------------------------
+    PASS  容器 overflow-x=auto
+    PASS  容器 max-width=100%
+    PASS  容器 aria-label=操作日志分页
+    PASS  容器 tagName=NAV
+    PASS  未显式重复 region 的 role
+    PASS  region.contains(pagination)=false
+    PASS  pagination 是 nav 的子节点
+    PASS  nav 与 region 同父（兄弟，方案 A）
+    ==> AdminLogPage S-2 判据总评：PASS ✔
+
+==============================================================================
+静态核对：三页 <Pagination> props（current/pageSize/total/onChange/showSizeChanger）一字未改
+==============================================================================
+  UserManagePage       nav+aria-label: true  Pagination props 原样: true  无内联 style: true
+  ProductDisposePage   nav+aria-label: true  Pagination props 原样: true  无内联 style: true
+  AdminLogPage         nav+aria-label: true  Pagination props 原样: true  无内联 style: true
+
+==============================================================================
+局限声明：jsdom 不算布局，窄屏最终由用户浏览器确认。
+本探针只证明 DOM 结构 / 可访问名 / CSS 级联层面的事实；max-width:100% 与 overflow-x:auto
+在 375px 真实视口下是否产生横向滚动条、是否避免整页横溢，不由 jsdom 断言，需浏览器实测。
+==============================================================================
+```
+
+### 9.5 判据汇总与局限声明
+
+- 三页「S-2 判据总评」均 `PASS ✔`（每页 8 条 PASS，0 FAIL）；静态核对三页 `nav+aria-label` / `Pagination props 原样` / `无内联 style` 均 `true`。
+- 关键输出：三页 `nav.admin-pagination` 的 `getComputedStyle overflow-x = auto`、`max-width = 100%`、`aria-label` 分别为 `用户列表分页` / `商品列表分页` / `操作日志分页`、`显式 role 属性 = null`；`region.contains(pagination) = false`、`pagination.parentElement === nav = true`、`nav 与 region 同父 = true`（**方案 A 仍成立**）；`ul.ant-pagination` 的 `aria-label`/`role` 均为 `null`（可访问名来自 `nav`）；当前页 `1`、`showSizeChanger` 关闭、页码项数 `1/4/1`（`total` 仍驱动）。
+- 负控 `overflow-x=visible` / `max-width=none` 与带类 `nav` 的 `auto` / `100%` 形成对照，证明 `.admin-pagination` 规则生效。
+- stderr 3 行 `Not implemented: Window's getComputedStyle() method: with pseudo-elements` 为 jsdom 对 antd CSS-in-JS 伪元素查询的已知桩限制，与本节断言（真实元素、无伪元素）无关。
+
+> **明确声明：jsdom 不算布局，窄屏最终由用户浏览器确认。** 本证据只证明 DOM 结构 / 可访问名 / CSS 级联层面：分页外层容器具有 `max-width:100%` 与 `overflow-x:auto`、`aria-label` 落在 `nav`、方案 A 的 `region.contains(pagination)=false` 仍成立。375px 真实视口下是否出现横向滚动条、是否确实避免整页横溢、读屏对 `nav` landmark 的实际播报，均不由 jsdom 断言，需用户浏览器实测（与 S-1 一致，本轮不替代）。
+
+### 9.6 其余验证（改动前 = `047d803d`；改动后 = S-2）
+
+| 检查 | 结果 |
+| --- | --- |
+| 六测试 `b5-order-checkout / chat-capability / order-privacy / error-mapping / text-roundtrip / mock-contract` | 改动前 exit 0 ×6、改动后 exit 0 ×6；`before2`/`after2` 日志**逐字一致**，且与 T1 基线日志亦逐字一致（跨轮无回归） |
+| `tsc -b` | exit 0 |
+| `oxlint src` | `Found 0 warnings and 0 errors`（102 files / 116 rules），exit 0 |
+| `git diff --check` | exit 0 |
+
+未改接口、数据、筛选、业务逻辑、mock、测试文件与断言；未安装/升级依赖，未改 `package.json` / `pnpm-lock.yaml` / `node_modules` 符号链接，未 `reset`/`clean`/`stash`/切分支，未写其他工作树。
+
+### 9.7 提交与状态
+
+- 单 commit：`fix(admin): 分页控件补可访问名与窄屏横滚兜底（审查 S-2）`（含本追加节）。
+- 本轮源码改动 `4 files, 18 insertions(+), 3 deletions(-)`（3 页 + `admin.css`），另本报告追加节。
+- `git status` 干净；`/tmp` 探针与日志不进仓库。
+- **声明释放 owner**：S-2 处置交付完成，本独立工作树不再占用。

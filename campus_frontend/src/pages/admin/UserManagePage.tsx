@@ -48,7 +48,9 @@ export function UserManagePage() {
         { title: '操作', render: (_, row) => <Space wrap><Popconfirm title={row.status === 'active' ? '封禁后其所有登录立即失效；解封后需重新登录' : '确认解封？解封后需重新登录'} onConfirm={() => run(() => setUserStatus(row.id, { action: row.status === 'active' ? 'ban' : 'unban' }))}><Button disabled={busy}>{row.status === 'active' ? '封禁' : '解封'}</Button></Popconfirm>{row.role === 'student' && <Button disabled={busy} onClick={() => setRevoke(row)}>撤销认证</Button>}</Space> },
       ]} />
     </div>
-    <Pagination current={page} pageSize={20} total={data?.total ?? 0} onChange={setPage} showSizeChanger={false} />
+    <nav className="admin-pagination" aria-label="用户列表分页">
+      <Pagination current={page} pageSize={20} total={data?.total ?? 0} onChange={setPage} showSizeChanger={false} />
+    </nav>
     <Modal title="撤销认证" open={revoke !== null} confirmLoading={busy} onCancel={() => !busy && setRevoke(null)} onOk={() => { if (revoke) void run(() => revokeCertification(revoke.id)) }} okText="确认撤销" cancelText="取消"><p>其名下在售商品将全部下架。确认撤销 {revoke?.display_name} 的认证？</p>{message && <p role="alert">{message}</p>}</Modal>
   </section>
 }

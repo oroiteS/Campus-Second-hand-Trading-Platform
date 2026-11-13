@@ -33,6 +33,8 @@ export function AdminLogPage() {
         { title: '原因', render: (_, row) => row.reason ? <Tooltip title={row.reason}>{row.reason}</Tooltip> : '—' },
       ]} />
     </div>
-    <Pagination current={page} pageSize={20} total={data?.total ?? 0} onChange={setPage} showSizeChanger={false} />
+    <nav className="admin-pagination" aria-label="操作日志分页">
+      <Pagination current={page} pageSize={20} total={data?.total ?? 0} onChange={setPage} showSizeChanger={false} />
+    </nav>
   </section>
 }
