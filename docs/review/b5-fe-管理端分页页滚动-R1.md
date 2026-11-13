@@ -238,3 +238,72 @@ getComputedStyle overflow-x/y     = visible / visible
 
 - 本 R1 报告单独 commit；提交后 `git status` 干净，无未跟踪/未提交改动。
 - **声明释放 owner**：本独立审查工作树的交付完成，`b5fe-pages-scroll` 工作树可释放，不再占用；可并入 `int5` 的结论为代码级建议。
+
+---
+
+## 14. R2 S-2 复审（仅审 `4a11fb0a`）
+
+- 对象：`4a11fb0aeab48132d63cad1922a3b2a014892a77`，父 `047d803d942fce9213515f8c3f8a117e9864b892`（即本 R1 报告提交）；实际链路 `2b381208 → efcc4ce7 → 047d803d → 4a11fb0a`，HEAD 即该笔，`git status` 干净。
+- 范围：`git diff --name-status 4a11fb0a^ 4a11fb0a` 恰好 5 文件（三页 `.tsx` + `campus_frontend/src/pages/admin/admin.css` + T1 报告追加节），源码净 `18 insertions(+), 3 deletions(-)`。实现者 T1 第 9 节声明 **S-1**（用户浏览器实测）与 **S-3**（`20rem` 预留按页微调 / 证据入库）**均不动**；本复审按指令**只审这一笔、不重开其他项**。
+- 审查方式：独立读 diff 与当前三页/CSS，全量 CSS 检索选择器覆盖，用 `git show` 两版本逐字比对 `<Pagination>` props，自读并**独立复跑** `/tmp/b5fe-pages-scroll-evidence/s2-probe.mjs`，复跑六测试与全部静态检查。
+- **结论：阻断 0 条，建议 0 条；建议并入 int5（代码级）。** 四点全部通过；浏览器实测仍是 S-1 的既有最终关闭条件，本轮不重开为建议。
+
+### 14.1 四点逐项判定
+
+| 只查 | 判定 | 依据 |
+| --- | --- | --- |
+| 1. 外层容器 / 优先级 / 无第三套样式 | **通过** | 三页共用 `<nav className="admin-pagination">` 一条规则，`max-width:100%`+`overflow-x:auto` 均生效，(0,2,0) 优先级无覆盖，负控非恒真 |
+| 2. 可访问名 / region 语义 | **通过** | 三页 `<nav aria-label>` 文案与页面一致且不与 region 重复；nav 未显式 role；`role=region` 仍在表格滚动 div |
+| 3. 翻页零改动 / DOM 探针 | **通过** | 五 props 跨版本逐字一致；`region.contains(pagination)=false` 三页成立；探针复跑三方逐字一致 |
+| 4. 复跑与范围纪律 | **通过** | 六测试 / `tsc -b` / `oxlint src` / `git diff --check` 全 0；无断言/依赖/lock/符号链接改动 |
+
+#### 点 1：外层容器、优先级、无第三套样式
+
+三页均为 `<nav className="admin-pagination" aria-label="…"><Pagination … /></nav>`；`admin.css:56-63` 仅新增**一个三页共用类** `.admin-layout .admin-pagination { max-width:100%; overflow-x:auto }`（含 S-2 来源注释）。全量 `*.css` 检索确认：`.admin-pagination` 只在 `admin.css:60` 定义一次，三页无专属 CSS 文件、无内联 `style`（探针 `inline style attr = null`，静态核对「无内联 style: true」），**没有另造第三套样式**。
+
+优先级 `.admin-layout .admin-pagination` 权重 (0,2,0)：全量检索无其它规则对该 nav 设 `max-width`/`overflow-x`——`global.css:34` 是 `img,svg,video { max-width:100% }`，`admin.css:19-22` 的 `[role='region']` 不命中 nav（nav 无 `role=region`），`admin.css:65-69` 的 `.admin-layout__nav` 是不同类名且仅在 ≤767px。探针 computed 实测三页 `overflow-x=auto`、`max-width=100%`；**负控**（不带类的 `<div class="s2-no-class-control">`）为 `overflow-x=visible`、`max-width=none`，证明新规则确实生效、检查非恒真 PASS。优先级足够且实际生效。
+
+观察（非建议）：单设 `overflow-x:auto` 时真实浏览器按 CSS 规范把 `overflow-y:visible` 计算为 `auto`，jsdom 打印 `overflow-y=visible` 是其级联桩行为；`nav` 为 block、高度自适应内容，不产生纵向滚动条，不影响本项判定。
+
+#### 点 2：可访问名与 region 语义
+
+三页 `<nav aria-label>` 齐备且与页面/内容一致：`用户列表分页`（用户管理）、`商品列表分页`（商品处置）、`操作日志分页`（操作日志）；与 region 的 `aria-label`（`用户/商品/操作日志表格，可纵向与横向滚动`）语义不同、**不重复**。`nav` **未显式写 `role`**（探针 `显式 role 属性 = null`），采用隐式 `role=navigation`，与表格滚动 div 的 `role=region` 是两个不同 landmark、各有独立标签；加上 `AdminLayout.tsx:24` 既有 `<nav aria-label="管理端导航">`，两个 navigation landmark 各有唯一可访问名，**不冲突**。antd 内部 `ul.ant-pagination` 的 `aria-label`/`role` 仍为 `null`（探针实测），可访问名稳定落在 `nav` 上。
+
+`role="region"` / `aria-label` / `tabIndex={0}` **仍在三页表格滚动 div**（`UserManagePage.tsx:43`、`ProductDisposePage.tsx:58`、`AdminLogPage.tsx:26`），S-2 diff 未触及该 div。
+
+#### 点 3：翻页零改动与 DOM 探针真实性
+
+用 `git show 047d803d:` 与 `4a11fb0a:` 提取三页 `<Pagination … />` 并逐字比对，**三页字符串完全一致**：`current={page} pageSize={20} total={data?.total ?? 0} onChange={setPage} showSizeChanger={false}`，与 R1 第 3.1/3.2 节审过的版本零差异（重载链路 `setPage → fetcher → useQueryList` 亦未动）。
+
+`region.contains(pagination)=false` 三页仍成立（探针第 91/130/169 行）；分页现为 `nav` 的子节点（`pagination.parentElement === nav = true`），`nav` 与 region 同父（`= true`）——即 R1 中「分页与 region 同父」自然变为「nav 与 region 同父」，**方案 A（分页在滚动 region 之外）仍成立**；当前页 `1`、`showSizeChanger` 关闭、页码项数 `1/4/1`（`total` 仍驱动）。
+
+探针真实性：读 `/tmp/b5fe-pages-scroll-evidence/s2-probe.mjs` 源码确认是 vite `build({ssr:entry,…})` + jsdom `createRoot().render()` 挂载三页真实组件、注入**改动后真实** `tokens.css`/`admin.css`（第 43-64 行），非手写常量。我自己复跑 `env -u NODE_OPTIONS node /tmp/b5fe-pages-scroll-evidence/s2-probe.mjs`：exit 0、stdout **137 行**、PASS **27** / FAIL **0**、stderr 3 行 `Not implemented: getComputedStyle with pseudo-elements`（已知 jsdom 桩）；与实现者 `s2-probe.out`、`s2-embedded.txt`、T1 报告内嵌最后一个 ```text 块**三方逐字一致**（未裁剪/伪造）。
+
+#### 点 4：复跑与范围纪律
+
+| 检查 | 我的复跑 | 对照 |
+| --- | --- | --- |
+| 六测试 `env -u NODE_OPTIONS node tests/<f>.mjs` | 6/6 exit 0 | 与 `before2-*.log`、`after2-*.log`、T1 基线 `after-*.log` **三方逐字一致** |
+| `node_modules/.bin/tsc -b` | exit 0 | 一致 |
+| `node_modules/.bin/oxlint src` | `Found 0 warnings and 0 errors`（102 files / 116 rules），exit 0 | 一致 |
+| `git diff --check 4a11fb0a^ 4a11fb0a`（及工作区） | exit 0 / exit 0 | 一致 |
+
+改动文件仅 5 个，`grep` 核对**无** `package.json` / `pnpm-lock.yaml` / `node_modules` / `tests/` / `docs/api` / 断言或 mock 改动；`campus_frontend/node_modules` 仍为指向 `.worktree/int5/campus_frontend/node_modules` 的符号链接；`/tmp` 的 `s2-probe.mjs` 等证据与 `/tmp/r2-*` 日志均未进仓库（`git ls-files` 核对）；复跑后 `git status --porcelain` 无输出。
+
+### 14.2 发现
+
+- **阻断项：0。** 四点全部通过，S-2 补修正确、最小、未越界。
+- **建议项：0。** 按「只复审这一笔、别重开其他项」的指令，S-1 / S-3 及 R1 其余建议不在本轮重开；四点范围内亦无新的实质问题。
+
+### 14.3 残余风险与边界声明
+
+- jsdom 不算布局：`max-width:100%` + `overflow-x:auto` 在 375px 真实视口是否出现横滚条、是否确实避免整页横溢、读屏对 `nav` landmark 的实际播报，仍由 **S-1 浏览器实测**确认（本轮按指令不重开为建议）；探针第 199-202 行与 T1 第 9.5 节已如实声明。
+- `overflow-y` 在真实浏览器计算为 `auto`、jsdom 打印 `visible` 为桩（见点 1 观察）。
+- 本复审**只覆盖四点与 `4a11fb0a` 这一笔**；R1 第 11 节其余残余风险（低高度视口、20rem 预留、每页 20 项后端约定等）及 S-3 继续有效，不在本轮复述为结论或重开。
+- 受「禁止切分支/reset/clean/stash」纪律约束，未签出父提交重新执行六测试；「改动前一致」通过与 `before2-*.log` / 基线日志逐字比对**间接**确认。
+- 只审不改业务代码：唯一仓库内交付物为本追加节并单独提交；未安装/升级依赖，未改 `package.json`/lock/`node_modules` 符号链接，未 `reset`/`clean`/`stash`/切分支，未写其他工作树；`/tmp` 证据脚本与日志不进仓库。结论为**代码级**建议，最终观感以用户浏览器验收为准。
+
+### 14.4 提交与状态
+
+- 本追加节单独 commit；提交后 `git status` 干净。
+- **声明释放 owner**：R2 S-2 复审交付完成，`b5fe-pages-scroll` 工作树可释放，不再占用。
