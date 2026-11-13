@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Button, Form, Input, InputNumber, Modal, Space, Switch, Table } from 'antd'
 import { createCategory, listAdminCategories, updateCategory } from '../../api/admin'
 import type { components } from '../../api/types'
@@ -15,17 +15,6 @@ export default function CategoryManagePage() {
   const [open, setOpen] = useState(false)
   const [form] = Form.useForm<Values>()
   const reordering = useRef(false)
-  const tableContainer = useRef<HTMLDivElement>(null)
-  // Ant Design 的横向滚动发生在内部 content，而不是 Table 外层。
-  useLayoutEffect(() => {
-    const scroll = tableContainer.current?.querySelector<HTMLElement>('.ant-table-content')
-    if (scroll) {
-      scroll.classList.add('admin-scroll-region')
-      scroll.tabIndex = 0
-      scroll.setAttribute('role', 'region')
-      scroll.setAttribute('aria-label', '分类表格，可横向滚动')
-    }
-  })
   const load = useCallback(async () => { setLoading(true); setError(''); try { setItems(await listAdminCategories()) } catch (e) { setError(e instanceof Error ? e.message : '加载失败') } finally { setLoading(false) } }, [])
   useEffect(() => { let active = true; void Promise.resolve().then(() => { if (active) void load() }); return () => { active = false } }, [load])
   const begin = (item: Category | null) => { setEditing(item); form.resetFields(); form.setFieldsValue(item ? { name: item.name, sort_order: item.sort_order } : { name: '', sort_order: 0 }); setOpen(true) }
@@ -68,7 +57,7 @@ export default function CategoryManagePage() {
     <header><h1>分类管理</h1><Button type="primary" onClick={() => begin(null)}>新增分类</Button></header>
     <p>停用分类不影响已有商品引用；排序值越小越靠前。上下移会依次调整多个分类的排序值，不是原子操作；请避免多人同时排序。</p>
     {error && <Alert type="error" role="alert" message={error} showIcon closable onClose={() => setError('')} />}
-    <div ref={tableContainer}><Table<Category> rowKey="id" loading={loading} dataSource={items} pagination={false} scroll={{ x: true }} locale={{ emptyText: '暂无分类' }} columns={[
+    <div className="admin-scroll-region" role="region" aria-label="分类表格，可纵向与横向滚动" tabIndex={0}><Table<Category> rowKey="id" loading={loading} dataSource={items} pagination={false} locale={{ emptyText: '暂无分类' }} columns={[
       { title: '名称', dataIndex: 'name', rowScope: 'row' },
       { title: '排序值', dataIndex: 'sort_order' },
       { title: '在售数 / 全部', render: (_, item) => `${item.on_sale_count} / ${item.product_count}` },

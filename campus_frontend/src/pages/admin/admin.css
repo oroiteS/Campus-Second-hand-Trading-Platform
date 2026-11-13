@@ -23,10 +23,12 @@
 
 /* 管理端长内容共用一个高度口径：100svh 减去顶栏 3.5rem、main 上下 padding
    共 4rem（≥1024 的宽屏上限），再为标题/说明/筛选/分页预留 12.5rem。
-   实际滚动节点复用各页已有 region；内容不足时 max-height 不产生滚动条。 */
-.admin-scroll-region {
+   选择器权重高于上面的 [role='region']；显式声明两轴，且不使用 antd 内部滚动节点。 */
+.admin-layout [role='region'].admin-scroll-region {
   max-height: calc(100svh - 20rem);
   overflow: auto;
+  overflow-x: auto;
+  overflow-y: auto;
 }
 
 /* antd 与原生数值表共用的粘性表头；实色背景避免滚动时透出数据行。 */
