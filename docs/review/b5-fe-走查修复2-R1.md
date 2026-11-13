@@ -157,3 +157,92 @@ T1 报告所述版本链与实测一致。
 - 读 `antd/es/modal/{interface.d.ts,Modal.js}` 与 `antd/es/drawer/useFocusable.d.ts`。
 - 读 `StatsPage.tsx`、`ChatBubble.tsx/.css`、`MyProductsPage.tsx`、`tokens.css`、`theme.ts`、`App.tsx`、`useSystemDark.ts`，以及后端 `stats_service.py`、`model.py`、`routes/images.py`、`common/auth.py` 与前端 mock `admin.ts`、`categories.ts`、`conversations.ts`、`imageData.ts`、`uploads.ts`。
 - 六测试 + `tsc -b` + `tsc -b --force` + `oxlint src` 独立复跑，逐条记录退出码。
+
+---
+
+## 七、R2 复审（`d0a1fbf3`）
+
+_2026-11-13 · 同一审查实例续审（只复审这一笔，不重开 R1 其他项）· 受验 `d0a1fbf3`_
+
+### 7.1 结论
+
+**0 阻断 / 2 建议 —— 通过，建议并入 int5。** R1 唯一阻断（B-1）已实质闭合，S-1/S-2/S-3 处置有效；新增两条低危建议均为文档口径/细节层，不阻塞合入。
+
+| 级别 | 编号 | 一句话 |
+| --- | --- | --- |
+| 建议 | S-4 | `lineStroke`/`lineStrokeOpacity` 是死配置：G2 浅色主题 `line:false` 会在运行时强制 `lineOpacity:0`，轴线根本不画，T1 "轴线 4.54:1" 实为刻度 |
+| 建议 | S-5 | `title` 与 `aria-label` 完全同文，NVDA/JAWS 可能把 `title` 当 description 再读一遍同一句；建议 `title` 改短（如"在新标签打开"）或去掉 |
+
+**范围**：`git show --stat d0a1fbf3` 恰 3 文件（`ChatBubble.tsx`、`StatsPage.tsx`、T1 报告追加 96 行），累计 `67806b44..d0a1fbf3` 无测试、无 `package.json`/lock、无依赖/符号链接、无 CSS 变更，无断言改动。
+
+> 口径更正：任务书写父提交 `67806b44`，实际父提交为 `ab64cecc`（本 R1 报告提交）。对代码而言差异仍只在 `67806b44..d0a1fbf3` 的两个源码文件，结论不受影响。
+
+### 7.2 B-1 —— 通过
+
+- **白名单**（`ChatBubble.tsx:33-36`）：`/^https?:\/\//i` 放行 http(s)（大小写不敏感），或"以 `/` 开头且不以 `//` 开头"放行站内绝对路径；`trim()` 处理首尾空白。我用等价函数跑了绕过用例：`data:image/svg+xml,…`、`DATA:image/png;base64,…`、` blob:http://… `、`javascript:alert(1)`、`\u0000javascript:…`、`//evil.com/a.png`、`../x`、`./x`、`x.png`、`http:/x`、`https:\\x` **全部拒绝**；`/api/images/42`、`  /api/images/7  `、`HTTPS://EXAMPLE.COM/a.png` 放行。属白名单而非黑名单，"漏一个协议就放行"的风险已消除。
+- **无可点暗示**：`data:`/`blob:` 走 `ChatBubble.tsx:101-102` 的 `imageEl` 分支，只渲染 `<img>`——无 `<a>`、无 `title`、无 `aria-label`；`cursor: zoom-in` 只挂在 `.chat-bubble__image-link`（本次未改 CSS），普通图片无该样式。假承诺已清除。
+- **fallback 仍工作**：`imageBroken || !image` 仍是最先判定（`:87-90`），`onError` 仍 `setImageBroken(true)`；出错时 `<a>` 与 `<img>` 一并卸载，换成 `role="img" aria-label="图片加载失败"` 的 span，不会留下死链。
+- **残余（非本轮可控）**：`/\evil.com/a` 能通过白名单，而浏览器按 WHATWG 规则把它归一为 `http://evil.com/a`；`http://`/`https://` 空主机也放行（会得到不可用链接）。当前 `image.url` 由服务端生成（`/api/images/{id}`）或来自 mock 的 `data:`，**不可被上传方或用户控制**，故不构成越权面；若未来 url 由用户输入，应改为 `new URL(value, location.origin)` + origin 校验。
+- **行为取舍已明示**：mock 演示下图片不再可放大（宁可不放大也不给假承诺）。这与 R1 阻断的验收标准一致，但意味着**"聊天图片可放大"这条走查项在 mock 环境仍未闭环**，需在真实后端或后续灯箱任务复核（见 7.7）。
+
+### 7.3 S-1 —— 通过（附 S-4）
+
+键名逐条落到安装版本的类型与运行时，标准同 R1（不依赖 `tsc`）：
+
+| key | 类型出处 | 运行时 |
+| --- | --- | --- |
+| `lineStroke` / `lineStrokeOpacity` | `AxisLineStyleProps = Omit<LineStyleProps,…>`（`@antv/component/lib/ui/axis/types.d.ts:65`）+ `PrefixStyleProps<…,'line'>`（`:145`） | `@antv/g2/lib/component/axis.js:342-345` 并入 `userDefinitions` 覆盖主题；`@antv/component/lib/ui/axis/guides/line.js:220` `subStyleProps(attr,'line')` |
+| `tickStroke` / `tickOpacity` | `AxisTickStyleProps ∩ LineStyleProps`（`types.d.ts:80-95`）+ 前缀 `tick`（`:145`） | `axis/guides/ticks.js:57` `subStyleProps(attr,'tick')` |
+| `gridStroke` / `gridStrokeOpacity` | `AxisGridStyleProps = Omit<GridStyleProps,…>`，`GridStyleProps = BaseStyleProps`（`ui/grid/types.d.ts:5-6`），`BaseStyleProps` 含 `stroke`/`strokeOpacity`（`@antv/g-lite/types/types.d.ts:82,121`） | `axis/guides/grid.js:64` `subStyleProps(attr,'grid')` |
+
+**但 `lineStroke`/`lineStrokeOpacity` 不生效（S-4）**：G2 浅色主题 `axis.line = false`（`@antv/g2/lib/theme/create.js:203`），`axis.js:363` 因此追加 `{ lineOpacity: 0 }`，最终样式里 `line:true` + `lineOpacity:0` —— 轴线以零不透明度绘制，等于不画（浅色同样如此，并非本轮回归）。所以 T1 §6.6 的"轴线/刻度 4.54:1 / 3.36:1"只在**刻度**上成立；这两个 key 属无害死配置，建议删除，或确需基线时显式 `line: true` 并另评对比度。
+
+**对比度复算**（与 T1 完全一致，深色对 antd Card `#141414`）：刻度 `#7e7e7e` **4.54:1**、网格 `#4f4f4f` **2.25:1**；对 `--color-surface #1a1d26`：4.44 / 2.29；浅色：刻度 `#8c8c8c` **3.36:1**、网格 `#bfbfbf` **1.84:1**。修复前深色为 1.07 / 1.02。
+
+**是否影响读数**：不影响。网格是辅助结构、不是数据载体——柱色（`colorPrimary` 等）与轴文字（7.76/8.21:1）远高于阈值，精确值另有全量表格；2.25:1 的网格"可见但不抢眼"，符合设计意图。需要留意的是**浅色网格由 `#e6e6e6`（1.25:1）变成 `#bfbfbf`（1.84:1）**，比 G2/antd 默认明显加重，是否过密只能靠浏览器观感判断（见 7.7）。
+
+### 7.4 S-2 —— 通过
+
+按实现原样复演 `shouldMergeRest = restCategories.length > 1` 分支（同一表达式，非阅读推断）：
+
+| 输入分类数 | 图例/柱数 | 末项 | 求和 = 总数 | aria-label 关键句 |
+| --- | --- | --- | --- | --- |
+| 1 / 9 | 1 / 9 | 真名 | ✔ | 共 N 个分类，图中全部展示 |
+| **10** | 10 | 真名 | ✔ | 共 10 个分类，图中全部展示 |
+| **11** | **11** | 真名（不再被改名） | ✔ | 共 11 个分类，图中全部展示 |
+| **12** | 11 | 其他（2 类） | ✔ | 显示前 10 项，其余 2 类合并为「其他（2 类）」 |
+| 13 / 30 | 11 | 其他（3 类）/ 其他（20 类） | ✔ | N 与剩余类数逐字一致 |
+
+三种指定输入下"柱数 ↔ 文案 ↔ N 口径"全部自洽：11 类走"全部展示"且保留 11 个真名；12 类起才产生合并项，N = 剩余类数 = 被合并的类数，`product_count` 取剩余之和，合并前后总和不变。数值表仍遍历全量（`StatsPage.tsx:63`），未截断。
+
+### 7.5 S-3 —— 通过（附 S-5）
+
+- **名称链路只一次**：有链接时链接 `aria-label` 承担可读名称（含"谁发送 / 查看原图 / 在新标签"三要素），`img alt=""` 作为装饰不参与可访问名（`ChatBubble.tsx:65`、`:92-100`）；无链接（`data:`/`blob:`）时 `img alt` 回落到「我/对方发送的图片消息」，图片自身有可读名称（`:65`、`:101-102`）。
+- **信息完整**：`title` 与 `aria-label` 共用 `imageLinkLabel` 一条文案，不再出现两套说法。
+- **S-5**：两者完全同文时，NVDA/JAWS 常把 `title` 作为 description 在名称后再播一遍同一句；信息不丢但偏啰嗦。建议 `title` 改短（例如只写"在新标签打开"）或直接去掉，`aria-label` 独自承担名称。
+
+### 7.6 复跑与范围
+
+| 项 | 命令 | 本轮结果 |
+| --- | --- | --- |
+| 六测试 | `env -u NODE_OPTIONS node tests/<f>.mjs` ×6 | 全部 `exit 0`，且与 R1 轮日志 **`diff` 逐字节一致**（6/6 identical） |
+| 类型 | `tsc -b` / `tsc -b --force` | 均 `exit 0` |
+| Lint | `oxlint src` | `Found 0 warnings and 0 errors`（102 files / 116 rules） |
+| 范围 | `git show --stat d0a1fbf3` | 3 文件（2 源码 + 报告）；无测试断言、无 `package.json`/lock/依赖/符号链接变更 |
+| 工作树 | `git status --porcelain` | 复跑前后均干净 |
+
+与 T1 结论一致：六测试输出与上一轮逐字节相同，说明测试仍未执行本次三处改动（`data:`/链接分支、图表配置、11 类边界），"全绿"依旧只证明无回归，不证明改动正确——与 R1 §8 判断相同，不再展开。
+
+### 7.7 残余风险
+
+1. **mock 下图片仍不可放大**：这是本轮的有意取舍（不给假承诺），但 P2 走查条目应记为"待真实后端或灯箱方案复核"，**不因 B-1 关闭而视为该体验项已修复**。
+2. `lineStroke`/`lineStrokeOpacity` 死配置（S-4）与 T1 表中"轴线"口径偏差。
+3. `title` 与 `aria-label` 同文可能被读屏器复读（S-5）。
+4. 浅色网格加重到 `#bfbfbf`（1.84:1）、深色网格 2.25:1 的实际观感，以及 11 项图例在 320/768 宽下的排布，均未做浏览器验收。
+5. 白名单对 `/\host` 与空主机 `http://` 的放行（当前 url 源不可控，风险低）；若 url 将来可被用户影响需改 origin 校验。
+6. 三条改动仍无自动化覆盖（R1 §8 结论不变）。
+
+### 7.8 边界与并入建议
+
+- 未做浏览器视觉验收、未运行后端；判定依据为源码/类型/运行时链路、token 取值复算、分支复演与命令复跑。未修改任何业务代码、测试、依赖、契约；仅追加本节。
+- **建议并入 int5**：R1 唯一阻断已闭合且无回归，两条建议均为文档/细节层。建议随合并记账三项：① mock 图片不可放大（P2 条目待真实后端复核）；② `lineStroke*` 死键清理与"轴线"口径更正；③ `title`/`aria-label` 同文复读，择机收窄。
