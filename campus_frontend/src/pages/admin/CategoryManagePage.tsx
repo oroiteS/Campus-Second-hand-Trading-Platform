@@ -20,6 +20,7 @@ export default function CategoryManagePage() {
   useLayoutEffect(() => {
     const scroll = tableContainer.current?.querySelector<HTMLElement>('.ant-table-content')
     if (scroll) {
+      scroll.classList.add('admin-scroll-region')
       scroll.tabIndex = 0
       scroll.setAttribute('role', 'region')
       scroll.setAttribute('aria-label', '分类表格，可横向滚动')
