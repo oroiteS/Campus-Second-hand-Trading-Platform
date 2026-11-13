@@ -126,7 +126,7 @@ antd 实际 token 值（`theme.getDesignToken` 读取，非估算）：深色 `c
 ## 6. R1 独立审查处置（B-1 / S-1 / S-2 / S-3）
 
 - R1 报告：`docs/review/b5-fe-走查修复2-R1.md`（commit `ab64cecc`），结论 1 阻断 / 3 建议。
-- 本节记录四项处置，并**取代**第 3.3 节中仅含文字/图例的对比度表（本轮补入轴线/刻度/网格）；第 2 节 P2 关于 mock 环境可点性的描述以本节 B-1 为准。
+- 本节记录四项处置，并**取代**第 3.3 节中仅含文字/图例的对比度表（本轮补入刻度/网格）；第 2 节 P2 关于 mock 环境可点性的描述以本节 B-1 为准。
 
 ### 6.1 改动清单（R1 增量）
 
@@ -134,9 +134,9 @@ antd 实际 token 值（`theme.getDesignToken` 读取，非估算）：深色 `c
 | --- | --- | --- | --- |
 | B-1 | `campus_frontend/src/components/ChatBubble.tsx` | `:24-36` | `isNewTabOpenableUrl` 判定函数 + 注释（浏览器禁止顶层导航到 `data:`） |
 | B-1 / S-3 | 同上 | `:55-70`、`:84-105` | 仅 http(s)/站内绝对路径渲染 `<a>`；`data:`/`blob:` 只渲染 `<img>`，无链接/提示 |
-| S-1 | `campus_frontend/src/pages/admin/StatsPage.tsx` | `:32-46` | `axisStyle` 增加 `lineStroke`/`lineStrokeOpacity`、`tickStroke`/`tickOpacity`、`gridStroke`/`gridStrokeOpacity` |
+| S-1 | `campus_frontend/src/pages/admin/StatsPage.tsx` | `:32-46` | `axisStyle` 增加 `tickStroke`/`tickOpacity`、`gridStroke`/`gridStrokeOpacity`（`lineStroke`/`lineStrokeOpacity` 经第五轮 S-4 复核为死键，已删除，详见 6.3） |
 | S-2 | 同上 | `:47-57` | 仅 `restCategories.length > 1` 合并；剩 1 类保留真名（最多 11 项真实分类），`aria-label` 同步 |
-| S-3 | `campus_frontend/src/components/ChatBubble.tsx` | `:56-58`、`:97-98` | `title` 与 `aria-label` 共用同一 `imageLinkLabel`；链接内 `img alt=""` |
+| S-3 | `campus_frontend/src/components/ChatBubble.tsx` | `:56-58`、`:97-98` | `title` 与 `aria-label` 共用同一 `imageLinkLabel`；链接内 `img alt=""`（第五轮 S-5，`c93e339`：已把 `title` 改短为「在新标签打开」，`aria-label` 继续独自承担完整可读名称，对应 `ChatBubble.tsx:97-98`；`img alt=""` 装饰语义不变） |
 
 ### 6.2 B-1（阻断）mock `data:` 图片点击无效
 
@@ -156,21 +156,21 @@ function isNewTabOpenableUrl(url: string): boolean {
 - 未引入依赖、未改 mock 数据、未改图片失败 fallback（`onError` → `role="img" aria-label="图片加载失败"` 的 span）。
 - 影响：mock 演示下图片不再可放大（符合"宁可不放大也不给假承诺"）；真实后端 `/api/images/{id}` 与任何 http(s) 图源保留新标签打开能力。
 
-### 6.3 S-1（建议）深色轴线/刻度/网格仍是黑色
+### 6.3 S-1（建议）深色刻度/网格仍是黑色
 
-根因同 P1：G2 浅色主题默认 `lineStroke`/`tickStroke` = `#000` × 0.45、`gridStroke` = `#000` × 0.10（`@antv/g2/lib/theme/create.js:191-210`），深色下分别约 1.07:1 / 1.02:1，实际不可见。
+根因同 P1：G2 浅色主题默认 `tickStroke` = `#000` × 0.45、`gridStroke` = `#000` × 0.10（`@antv/g2@5.4.8` 的 `lib/theme/create.js:195-210`），深色下分别约 1.07:1 / 1.02:1，实际不可见。（轴线 `lineStroke` 同处默认，但见下方 S-4 复核：轴线默认不显示，不参与可见性。）
 
 修法（`axisStyle` 同时传给分类 Column、趋势 Column、趋势 Line）：
 
 ```tsx
-lineStroke: token.colorTextTertiary,   lineStrokeOpacity: 1,
 tickStroke: token.colorTextTertiary,   tickOpacity: 1,
 gridStroke: token.colorTextQuaternary, gridStrokeOpacity: 1,
 ```
 
-- 键名出处：`@antv/component/src/ui/axis/types.ts:168` 的 `AxisBaseStyleProps` 以 `PrefixStyleProps<…, 'line' | 'tick' | 'grid'>` 生成；`AxisLineStyleProps`/`AxisTickStyleProps` 继承 `LineStyleProps`（含 `stroke`/`strokeOpacity`/`opacity`），`AxisGridStyleProps` 继承 `GridStyleProps`，故实际键为 `lineStroke`/`lineStrokeOpacity`/`tickStroke`/`tickOpacity`/`gridStroke`/`gridStrokeOpacity`。运行时：`@antv/g2/lib/component/axis.js:342-345` 把未识别键并入 `userDefinitions` 并覆盖主题，`:375-383` 交给 `new Axis({ style })`。
+- 键名出处：`@antv/component@2.1.12` 的 `AxisBaseStyleProps` 以 `PrefixStyleProps<…, 'line' | 'tick' | 'grid'>` 生成；`AxisTickStyleProps` 继承 `LineStyleProps`（含 `stroke`/`strokeOpacity`/`opacity`），`AxisGridStyleProps` 继承 `GridStyleProps`，故有效键为 `tickStroke`/`tickOpacity`/`gridStroke`/`gridStrokeOpacity`。运行时：`@antv/g2@5.4.8` 的 `lib/component/axis.js` 把配置交给 `new Axis({ style })`。
 - 深浅两端都取自 antd `theme.useToken()`：深色 `colorTextTertiary = rgba(255,255,255,0.45)`、`colorTextQuaternary = rgba(255,255,255,0.25)`；浅色 `rgba(0,0,0,0.45)` / `rgba(0,0,0,0.25)`。
-- 层次：轴线/刻度比轴文字（`colorTextSecondary`）弱一档，网格再弱一档，保证可读但不抢眼；未改 `lineLineWidth`（默认 0.5）与 `gridLineDash`（默认 `[3,4]`）。
+- 层次：刻度比轴文字（`colorTextSecondary`）弱一档，网格再弱一档，保证可读但不抢眼；`gridLineDash`（默认 `[3,4]`）未改。
+- 口径订正（第五轮 S-4）：安装版 `@antv/g2@5.4.8` 的 `lib/theme/create.js:203` 默认 `axis.line = false`；`lib/component/axis.js:361-363` 据此注入 `lineOpacity: 0`（同时强制 `line: true` 仅为让标题对齐而建轴线 shape），`lib/component/utils.js:137-162` 的 adaptor 把 `lineOpacity` 原样传给 `@antv/component@2.1.12`；后者 `lib/ui/axis/guides/line.js:217-222` 将 `line*` 样式应用到轴线 shape，但 `lineOpacity → opacity: 0` 使整条轴线不可见。因此 `lineStroke`/`lineStrokeOpacity` 为无效死键，已从 `axisStyle` 删除；真正可见的结构线只有刻度与网格，故全文「轴线」口径统一订正为「刻度」。
 
 ### 6.4 S-2（建议）恰 11 个分类时第 11 个真分类被改名
 
@@ -193,20 +193,20 @@ WCAG 2.x 相对亮度；半透明前景先与底色合成。深色分别对 `tok
 | --- | --- | --- | --- | --- | --- |
 | 深色 | 图例文字 | `colorText`@0.85 | `#ddddde` | `#1a1d26` | **12.40:1** |
 | 深色 | 轴文字 | `colorTextSecondary`@0.65 | `#afb0b3` | `#1a1d26` | **7.76:1** |
-| 深色 | 轴线/刻度 | `colorTextTertiary`@0.45 | `#818388` | `#1a1d26` | **4.44:1** |
+| 深色 | 刻度 | `colorTextTertiary`@0.45 | `#818388` | `#1a1d26` | **4.44:1** |
 | 深色 | 网格 | `colorTextQuaternary`@0.25 | `#53565c` | `#1a1d26` | **2.29:1** |
 | 深色 | 图例文字 | `colorText`@0.85 | `#dcdcdc` | `#141414` | 13.43:1 |
 | 深色 | 轴文字 | `colorTextSecondary`@0.65 | `#adadad` | `#141414` | 8.21:1 |
-| 深色 | 轴线/刻度 | `colorTextTertiary`@0.45 | `#7e7e7e` | `#141414` | 4.54:1 |
+| 深色 | 刻度 | `colorTextTertiary`@0.45 | `#7e7e7e` | `#141414` | 4.54:1 |
 | 深色 | 网格 | `colorTextQuaternary`@0.25 | `#4f4f4f` | `#141414` | 2.25:1 |
 | 浅色 | 图例文字 | `colorText`@0.88 | `#1f1f1f` | `#ffffff` | 16.48:1 |
 | 浅色 | 轴文字 | `colorTextSecondary`@0.65 | `#595959` | `#ffffff` | 7.00:1 |
-| 浅色 | 轴线/刻度 | `colorTextTertiary`@0.45 | `#8c8c8c` | `#ffffff` | 3.36:1 |
+| 浅色 | 刻度 | `colorTextTertiary`@0.45 | `#8c8c8c` | `#ffffff` | 3.36:1 |
 | 浅色 | 网格 | `colorTextQuaternary`@0.25 | `#bfbfbf` | `#ffffff` | 1.84:1 |
 
-修复前对照（同一深色底）：轴线 `#000`@0.45 在 `#141414` → `#0b0b0b` **1.07:1**、`#1a1d26` → `#0e1015` **1.13:1**；网格 `#000`@0.10 → **1.02:1 / 1.03:1**；浅色轴线保持 3.36:1（未变），浅色网格由 1.25:1 提升到 1.84:1。
+修复前对照（同一深色底）：刻度 `#000`@0.45 在 `#141414` → `#0b0b0b` **1.07:1**、`#1a1d26` → `#0e1015` **1.13:1**；网格 `#000`@0.10 → **1.02:1 / 1.03:1**；浅色刻度保持 3.36:1（未变），浅色网格由 1.25:1 提升到 1.84:1。
 
-说明：轴线/刻度/网格是结构性图形而非文本，WCAG 未要求 4.5:1；本轮目标为"可见且弱于文字"。轴线/刻度（≥3.36:1）清晰可辨，网格（1.84–2.29:1）保持背景层次；图例与轴文字仍远高于 AA 4.5:1。
+说明：刻度/网格是结构性图形而非文本，WCAG 未要求 4.5:1；本轮目标为"可见且弱于文字"。刻度（≥3.36:1）清晰可辨，网格（1.84–2.29:1）保持背景层次；图例与轴文字仍远高于 AA 4.5:1。
 
 ### 6.7 验证（R1 后）
 
@@ -217,4 +217,4 @@ WCAG 2.x 相对亮度；半透明前景先与底色合成。深色分别对 `tok
 | `tsc -b` / `tsc -b --force` | exit 0 |
 | `oxlint src` | 0 warnings / 0 errors（102 files / 116 rules） |
 
-仍未做浏览器视觉验收：以上为 token 取值 + G2 组件源码路径 + WCAG 手算，不代表深色实际观感；轴线/网格粗细、图例 11 项排布、mock 下图片缩略图与真实后端图片的新标签打开，均需真实浏览器复核。
+仍未做浏览器视觉验收：以上为 token 取值 + G2 组件源码路径 + WCAG 手算，不代表深色实际观感；刻度/网格粗细、图例 11 项排布、mock 下图片缩略图与真实后端图片的新标签打开，均需真实浏览器复核。

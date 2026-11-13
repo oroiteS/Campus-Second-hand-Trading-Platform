@@ -94,7 +94,7 @@ export function ChatBubble({
               href={image.url}
               target="_blank"
               rel="noopener noreferrer"
-              title={imageLinkLabel}
+              title="在新标签打开"
               aria-label={imageLinkLabel}
             >
               {imageEl}

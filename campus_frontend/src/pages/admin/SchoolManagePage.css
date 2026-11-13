@@ -4,3 +4,9 @@
 .school-manage__disabled { background: var(--color-surface-variant); color: var(--color-text-secondary); }
 .school-manage input[type='file'] { max-width: 100%; }
 .school-manage button:focus-visible, .school-manage a:focus-visible, .school-manage input:focus-visible { outline: var(--focus-outline); outline-offset: var(--focus-offset); }
+/* 搜索栏常驻在滚动列表（.admin-scroll-region）之外：列表内部纵向滚动时不会把搜索框带走，
+   输入框焦点轮廓也不被滚动容器的 overflow 裁切。深浅两色由令牌覆盖，窄屏 flex-wrap 换行不溢出。 */
+.school-manage__search { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; }
+.school-manage__search .ant-input-affix-wrapper { flex: 1 1 18rem; min-width: 0; max-width: 24rem; }
+.school-manage__count { margin: 0; color: var(--color-text-secondary); font-size: var(--text-sm); }
+.school-manage__empty { display: grid; gap: var(--space-3); justify-items: start; }
