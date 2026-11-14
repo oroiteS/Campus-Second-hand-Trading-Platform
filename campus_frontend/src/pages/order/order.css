@@ -284,6 +284,8 @@
 .order-detail__actions {
   display: flex;
   flex-wrap: wrap;
+  /* 纯 <Link> 的行高盒子比按钮矮，缺省 stretch 会让它被拉高且文字顶对齐；居中对齐后文字基线一致 */
+  align-items: center;
   gap: var(--space-2);
   margin-top: var(--space-3);
 }
@@ -293,6 +295,13 @@
 }
 
 .order-detail__actions .ant-btn {
+  min-height: var(--touch-target);
+}
+
+/* 文字链按 --touch-target 口径撑到与按钮同高（不伪装按钮外观） */
+.order-detail__actions > a {
+  display: inline-flex;
+  align-items: center;
   min-height: var(--touch-target);
 }
 

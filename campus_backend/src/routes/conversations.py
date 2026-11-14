@@ -12,7 +12,6 @@ from src.common import responses
 from src.common.auth import verified_required
 from src.common.errors import ApiError, ErrorCode
 from src.common.pagination import parse_pagination
-from src.common.socketio import socketio
 from src.services import conversation_service
 
 bp = Blueprint("conversations", __name__)
@@ -75,16 +74,11 @@ def mark_read(conversation_id: int):
     data, conversation = conversation_service.mark_read(
         g.current_user, conversation_id, _json_payload(optional=True)
     )
-    socketio.emit(
-        "conversation:read",
-        {
-            "conversation_id": conversation.id,
-            "reader_id": g.current_user.id,
-            "last_read_message_id": data["last_read_message_id"],
-            "read_at": data["read_at"],
-        },
-        to=f"conv:{conversation.id}",
-    )
+    # 已读同步经门控逐 SID 投递（契约「已读 commit 后经门控向对端同步，
+    # 不向全部房间裸广播」；实现与 WS message:read 同一助手，B1 单一出口）
+    from src.routes.chat_ws import ws_emit_conversation_read
+
+    ws_emit_conversation_read(g.current_user, conversation, data)
     return responses.success(
         {
             "conversation_id": data["conversation_id"],

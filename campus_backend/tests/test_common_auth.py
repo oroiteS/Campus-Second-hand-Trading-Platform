@@ -189,7 +189,7 @@ class TestJwtErrorCodes:
 
         user = user_factory()
         with probe_routes.app_context():
-            token, _ = issue_token(SimpleNamespace(id=user["id"]))
+            token, _ = issue_token(SimpleNamespace(id=user["id"], token_version=0))
             fake_redis.setex(scoped_key("auth:blacklist", get_jti(token)), 600, "1")
         res = client.get(
             "/api/__probe_login", headers={"Authorization": f"Bearer {token}"}
@@ -208,3 +208,109 @@ class TestBlocklistFailOpen:
             "/api/__probe_login", headers=make_auth_header(user["id"])
         )
         assert res.status_code == 200
+
+
+class TestAuthConvergencePoint:
+    """b5 汇合点权威层（R2/B1 + R5/B7 + R9/裁定 4）：status 先于 tv。
+
+    单元面钉住：①封禁 + 未登记令牌 → 403/2006（此时 tv 必然落后——返回
+    2006 而非 1003 即证明汇合点内 status 先于 tv）；②status 正常但 tv
+    落后 → 401/1003；③存量无 tv 声明令牌 → 401/1003；④封禁 + 已登记
+    令牌 → 黑名单层先行 401/1003（顺序不被前移）。封禁两链的完整链路
+    （登录登记 / revoke_all / 多设备）在 test_admin_users 钉。
+    """
+
+    @pytest.mark.parametrize("decorator_probe", ("login", "verified", "admin"))
+    def test_banned_unregistered_token_returns_2006(
+        self,
+        db_create_all,
+        probe_routes,
+        client,
+        user_factory,
+        fake_redis,
+        decorator_probe,
+    ):
+        """封禁 + 未登记令牌 → 2006（覆盖 inject_scope 先填缓存的真实路径）。"""
+        from flask_jwt_extended import create_access_token
+
+        user = user_factory()
+        # 登录**前**直签（jti 未登记），随后封禁（token_version 同事务自增）
+        with probe_routes.app_context():
+            stale = create_access_token(identity=str(user["id"]), additional_claims={"tv": 0})
+        from src.model import User
+        from src.model import db as _db
+
+        with probe_routes.app_context():
+            row = _db.session.get(User, user["id"])
+            row.status = "banned"
+            row.token_version += 1
+            _db.session.commit()
+        res = client.get(
+            f"/api/__probe_{decorator_probe}", headers={"Authorization": f"Bearer {stale}"}
+        )
+        assert (res.status_code, res.get_json()["code"]) == (403, 2006)
+
+    def test_active_but_stale_tv_returns_1003(
+        self, db_create_all, probe_routes, client, user_factory, fake_redis
+    ):
+        """status=active 且 tv 落后（无 tv 声明 / 未回退）→ 401/1003。"""
+        from flask_jwt_extended import create_access_token
+
+        user = user_factory()
+        with probe_routes.app_context():
+            stale = create_access_token(identity=str(user["id"]), additional_claims={"tv": 0})
+        from src.model import User
+        from src.model import db as _db
+
+        with probe_routes.app_context():
+            row = _db.session.get(User, user["id"])
+            row.token_version = 1  # 解封后不回退形态：tv 落后但账号 active
+            _db.session.commit()
+        res = client.get(
+            "/api/__probe_login", headers={"Authorization": f"Bearer {stale}"}
+        )
+        assert (res.status_code, res.get_json()["code"]) == (401, 1003)
+
+    def test_legacy_token_without_tv_claim_returns_1003(
+        self, db_create_all, probe_routes, client, user_factory, fake_redis
+    ):
+        """存量令牌（无 tv 声明）：None ≠ 0 → 版本比对拒绝并强制重登。"""
+        user = user_factory()
+        with probe_routes.app_context():
+            legacy = create_access_token(identity=str(user["id"]))
+        res = client.get(
+            "/api/__probe_login", headers={"Authorization": f"Bearer {legacy}"}
+        )
+        assert (res.status_code, res.get_json()["code"]) == (401, 1003)
+
+    def test_banned_registered_token_blocked_at_loader_1003(
+        self, db_create_all, probe_routes, client, user_factory, fake_redis
+    ):
+        """封禁 + 已登记 jti：黑名单层先行 1003（早于汇合点，顺序不前移）。"""
+        from flask_jwt_extended import get_jti
+
+        from src.common.auth import scoped_key
+        from src.common.security import issue_token
+
+        user = user_factory()
+        with probe_routes.app_context():
+            token, _ = issue_token(user_stub(user["id"]))
+            fake_redis.setex(scoped_key("auth:blacklist", get_jti(token)), 600, "1")
+        from src.model import User
+        from src.model import db as _db
+
+        with probe_routes.app_context():
+            row = _db.session.get(User, user["id"])
+            row.status = "banned"
+            row.token_version += 1
+            _db.session.commit()
+        res = client.get(
+            "/api/__probe_login", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert (res.status_code, res.get_json()["code"]) == (401, 1003)
+
+
+def user_stub(user_id: int):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(id=user_id, token_version=0)

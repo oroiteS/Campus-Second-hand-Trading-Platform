@@ -37,7 +37,7 @@ export function OrderTimeline({ timeline }: OrderTimelineProps) {
                 : `${ORDER_STATUS_TEXT[item.from_status]} → ${ORDER_STATUS_TEXT[item.to_status]}`}
             </p>
             <p className="order-timeline__meta">
-              {item.note} · {item.operator.display_name}
+              {item.note} · {item.operator.label}
             </p>
             <p className="order-timeline__time">{formatDateTime(item.created_at)}</p>
           </div>

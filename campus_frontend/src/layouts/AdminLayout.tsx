@@ -2,6 +2,7 @@ import { Suspense } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
 import { RouteLoading } from '../components/RouteLoading'
 import './AdminLayout.css'
+import '../pages/admin/admin.css'
 
 /**
  * 管理端布局：侧边导航 + 主内容。
@@ -27,6 +28,13 @@ export function AdminLayout() {
                   概览
                 </NavLink>
               </li>
+              <li><NavLink to="/admin/certifications">认证审核</NavLink></li>
+              <li><NavLink to="/admin/users">用户管理</NavLink></li>
+              <li><NavLink to="/admin/products">商品处置</NavLink></li>
+              <li><NavLink to="/admin/schools">学校管理</NavLink></li>
+              <li><NavLink to="/admin/categories">分类管理</NavLink></li>
+              <li><NavLink to="/admin/stats">数据统计</NavLink></li>
+              <li><NavLink to="/admin/logs">操作日志</NavLink></li>
             </ul>
           </nav>
           <div className="admin-layout__sidebar-footer">

@@ -3,7 +3,10 @@ import type {
   ConversationSummary,
   MarkReadData,
   Paginated,
+  operations,
 } from '../types'
+
+export type MessagePage = Paginated<ChatMessage> & Pick<NonNullable<operations['listConversationMessages']['responses'][200]['content']['application/json']['data']>, 'can_write'>
 import { USE_MOCK } from './config'
 import { http } from './http'
 import {
@@ -53,12 +56,12 @@ export function listMessages(
   conversationId: number,
   page = 1,
   pageSize = 20,
-): Promise<Paginated<ChatMessage>> {
+): Promise<MessagePage> {
   if (USE_MOCK) {
     return mockListMessages(conversationId, page, pageSize)
   }
   return http
-    .get<Paginated<ChatMessage>>(`/conversations/${conversationId}/messages`, {
+    .get<MessagePage>(`/conversations/${conversationId}/messages`, {
       params: { page, page_size: pageSize },
     })
     .then((res) => res.data)

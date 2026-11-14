@@ -78,7 +78,11 @@
   justify-content: space-between;
   gap: var(--space-3);
   min-height: 3.5rem;
-  padding: var(--space-2) var(--space-4);
+  /* 顶栏本身通栏（border-bottom 贴边），只把内容内缩到 main 内容左缘：
+     main 宽 min(100%, --container-max) 居中，其左缘 = max(0, (100% - 1200px) / 2)，
+     再加 main 的 padding。max() 让 <768 / 窄内容列时恒等于 --space-4，不产生横向滚动。 */
+  padding-block: var(--space-2);
+  padding-inline: max(var(--space-4), calc((100% - var(--container-max)) / 2 + var(--space-4)));
   background-color: var(--color-surface);
   border-bottom: 1px solid var(--color-border);
 }
@@ -90,12 +94,34 @@
 
 .admin-layout__main {
   flex: 1;
+  /* 与用户端 .page-container 同一 --container-max 居中容器；width:100% 防止 column flex
+     中的 auto 外边距把主轴尺寸压成 fit-content；<768 时仍为 100% 宽 */
+  width: 100%;
+  max-width: var(--container-max);
+  margin-inline: auto;
   padding: var(--space-4);
+}
+
+/* 桌面端侧栏固定在视口内；导航异常超长时由侧栏自身滚动，底部入口不随主内容移走。
+   <768 不应用这些属性，保留下方既有的顶部横排布局。 */
+@media (min-width: 768px) {
+  .admin-layout__sidebar {
+    position: sticky;
+    top: 0;
+    align-self: flex-start;
+    height: 100svh;
+    overflow-y: auto;
+  }
 }
 
 @media (min-width: 1024px) {
   .admin-layout__main {
     padding: var(--space-6);
+  }
+
+  /* 与 main 的 ≥1024 padding 同步，保持顶栏文字与内容左缘同值 */
+  .admin-layout__header {
+    padding-inline: max(var(--space-6), calc((100% - var(--container-max)) / 2 + var(--space-6)));
   }
 }
 

@@ -33,11 +33,13 @@ export function listProducts(query: ProductListQuery): Promise<Paginated<Product
 }
 
 /** GET /api/products/{id}：商品详情（含 is_favorited / view_count / 图集） */
-export function getProduct(id: number): Promise<ProductDetail> {
+export function getProduct(id: number, options?: { fresh?: boolean }): Promise<ProductDetail> {
   if (USE_MOCK) {
     return mockGetProduct(id)
   }
-  return http.get<ProductDetail>(`/products/${id}`).then((res) => res.data)
+  return http.get<ProductDetail>(`/products/${id}`, options?.fresh
+    ? { params: { fresh: 'true' }, headers: { 'Cache-Control': 'no-cache, no-store' } }
+    : undefined).then((res) => res.data)
 }
 
 /** POST /api/products：发布商品（发布即上架；9001 字段级错误含 image_ids 归属/数量） */

@@ -101,9 +101,13 @@ def cleanup_orphan_product_images(older_than_hours: int = ORPHAN_DEFAULT_HOURS) 
 
 
 def run_startup_tasks() -> None:
-    """应用启动任务入口（create_app 末尾调用，TESTING 跳过）。"""
-    try:
-        cleaned = cleanup_orphan_product_images()
-        logger.info("启动任务：孤儿商品图清理 %d 条", cleaned)
-    except Exception:  # noqa: BLE001 - 启动任务失败不阻断应用起服务
-        logger.exception("启动任务失败（孤儿清理），已跳过")
+    """应用启动任务入口（create_app 末尾调用，TESTING 跳过）。
+
+    **v2.3 C：旧商品图启动自动 GC 永久停用**（不只是迁移窗口跳过）——
+    任何环境变量组合（含 ``MIGRATION_WINDOW=0``、非迁移窗口）下启动路径
+    都不再调用 ``cleanup_orphan_product_images``；孤儿/源图清理只在停服
+    排空的受控维护窗口由离线脚本显式调用（先核全部引用与备份，未知提交
+    未核实不得删）。本函数保留为空操作以维持 app factory 三处启动入口的
+    结构与既有测试断言面（迁移窗口开关与 GC 停用**正交**）。
+    """
+    logger.info("启动任务：旧商品图自动 GC 已永久停用（v2.3 C；清理仅限停服维护窗口）")

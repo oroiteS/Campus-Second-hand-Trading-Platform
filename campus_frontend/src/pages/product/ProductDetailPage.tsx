@@ -10,6 +10,7 @@ import { StateView } from '../../components/StateView'
 import { useAuthPhase, useAuthStore } from '../../stores/authStore'
 import type { ProductDetail } from '../../types'
 import { errorMessage, isTokenInvalidError } from '../../utils/apiError'
+import { errorText } from '../../utils/errors'
 import { formatDateTime, formatPrice } from '../../utils/format'
 import { CONDITION_TEXT, PRODUCT_STATUS_TEXT } from '../../utils/statusText'
 import './product.css'
@@ -127,7 +128,10 @@ function ProductDetail({ productId }: { productId: number }) {
           prev ? { ...prev, is_favorited: prevFavorited, favorite_count: prevCount } : prev,
         )
         if (err instanceof ApiError && err.code === 9003) {
-          setFavoriteNotice('操作未生效：已收藏该商品，或不能收藏自己发布的商品')
+          const role = useAuthStore.getState().user?.role
+          setFavoriteNotice(role === 'admin' ? errorText({ operation: nextFavorited ? 'favoriteProduct' : 'unfavoriteProduct',
+            status: err.status, code: err.code, message: err.message, role })
+            : '操作未生效：已收藏该商品，或不能收藏自己发布的商品')
         } else if (!isTokenInvalidError(err)) {
           setFavoriteNotice(errorMessage(err, '收藏操作失败，请稍后重试'))
         }

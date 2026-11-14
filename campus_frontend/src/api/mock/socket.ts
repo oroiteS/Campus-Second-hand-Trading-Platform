@@ -1,3 +1,4 @@
+import { useAuthStore } from '../../stores/authStore'
 import type { UserProfile } from '../../types'
 import type { WsClientPayloads, WsServerPayloads } from '../socket'
 import { WS_EVENTS } from '../socket'
@@ -6,14 +7,16 @@ import {
   findMockConversation,
   isParticipant,
   markReadUpTo,
+  mayMockDeliverPresence,
+  mockConversationState,
   peerIdsOfUser,
   registerReadSyncEmitter,
 } from './conversations'
-import { findMockUpload } from './uploads'
+import { findMockUpload, markMockUploadConsumed } from './uploads'
 import { nowIso, requireMockCurrentUser } from './users'
 
 /**
- * Socket.IO 本地回环对端 mock（决策点 14；websocket-事件.md v0.2.0 事件语义同构）。
+ * Socket.IO 本地回环对端 mock（决策点 14；websocket-事件.md v0.3.0 事件语义同构）。
  *
  * - `message:send` 校验失败 → 300ms 回 `message:error`（不落库不推送对端）；
  *   成功 → 落库 → 300ms 回 `message:ack` → 800ms 由「对端」回 `message:new`
@@ -103,15 +106,73 @@ function dispatchError(
   }, ERROR_DELAY_MS)
 }
 
-// ---- 连接态（单连接回环） ----
+// ---- 按用户登记的连接态 ----
 
+interface MockConnection {
+  userId: number
+  connected: boolean
+}
+
+const connections = new Map<number, MockConnection>()
+let currentConnection: MockConnection | null = null
 let connected = false
+let disconnectListener: ((reason: string) => void) | null = null
 let presenceInterval: ReturnType<typeof setInterval> | null = null
+
+/** 由 socket.ts 注入与真实连接共用的断连分发入口。 */
+export function registerMockDisconnectListener(listener: (reason: string) => void): void {
+  disconnectListener = listener
+}
+
+/** 只断开已登记的指定连接；管理员业务操作不直接调用此造场入口。 */
+export function serverDisconnect(
+  userId: number,
+  reason: 'io server disconnect' | 'io client disconnect' = 'io server disconnect',
+): boolean {
+  const connection = connections.get(userId)
+  if (!connection || !connection.connected) {
+    console.warn('mock connection not registered', userId)
+    return false
+  }
+  connection.connected = false
+  connections.delete(userId)
+  if (currentConnection === connection) {
+    clearCurrentConnection()
+    disconnectListener?.(reason)
+  }
+  return true
+}
 let presenceCursor = 0
 const onlinePeers = new Set<number>()
 
 function pushPresence(userId: number, online: boolean): void {
+  const connection = currentConnection
+  if (!connection?.connected || !mayMockDeliverPresence(connection.userId, userId)) return
   dispatch(WS_EVENTS.PRESENCE, { user_id: userId, online })
+}
+
+/** 确定性测试专用：分离服务端提交与传输层交付，不新增 socket 协议。 */
+export function createMockPresenceProbe(peerId: number, online: boolean): { submit: () => boolean; deliver: () => boolean } {
+  const connection = currentConnection
+  const identityVersion = useAuthStore.getState().identityVersion
+  let committed = false
+  let delivered = false
+  const sameConnection = () => !!connection && currentConnection === connection && connection.connected &&
+    useAuthStore.getState().identityVersion === identityVersion
+  return {
+    submit: () => {
+      if (committed || !sameConnection() || !connection || !mayMockDeliverPresence(connection.userId, peerId)) return false
+      committed = true
+      return true
+    },
+    deliver: () => {
+      if (!committed || delivered || !sameConnection()) return false
+      delivered = true
+      const listeners = handlers.get(WS_EVENTS.PRESENCE)
+      for (const handler of [...(listeners ?? [])]) handler({ user_id: peerId, online } as never)
+      return true
+    },
+  }
 }
 
 /** image_id → ImageRef 装配（上传注册表 url；失效引用由校验前置拦截，此处兜底占位） */
@@ -120,7 +181,7 @@ function imageRefOf(imageId: number): { id: number; url: string } {
   return { id: imageId, url: upload?.url ?? '' }
 }
 
-export function connectMockSocket(token: string): void {
+export function connectMockSocket(token: string): boolean {
   void token // 握手令牌不参与回环逻辑（会话以内存 mock 用户为准）
   // 幂等：重复连接先清理旧连接态（StrictMode 双挂载防御，不产生双定时器）
   if (connected) {
@@ -128,10 +189,16 @@ export function connectMockSocket(token: string): void {
   }
   // 握手校验链 mock：会话缺失（1001）/ 管理员（9003）/ 未认证（1004）一律不建立连接
   const me = requireMockCurrentUser()
-  if (!me || me.role !== 'student' || me.auth_status !== 'approved') {
-    return
+  if (!me || me.role !== 'student' || me.auth_status !== 'approved' || me.status !== 'active') {
+    return false
   }
+  const connection: MockConnection = { userId: me.id, connected: true }
+  currentConnection = connection
+  connections.set(me.id, connection)
   connected = true
+  if (import.meta.env.DEV) {
+    void import('./devBridge').then(({ installDevBridge }) => installDevBridge())
+  }
 
   // presence 初始推送：全部会话对端交错在线/离线（在线点三态演示）
   const peers = peerIdsOfUser(me.id)
@@ -163,11 +230,12 @@ export function connectMockSocket(token: string): void {
     }
     pushPresence(target, nextOnline)
   }, PRESENCE_TOGGLE_MS)
+  return true
 }
 
-export function disconnectMockSocket(): void {
-  const wasConnected = connected
+function clearCurrentConnection(): void {
   connected = false
+  currentConnection = null
   for (const timer of timers) {
     clearTimeout(timer)
   }
@@ -176,13 +244,16 @@ export function disconnectMockSocket(): void {
     clearInterval(presenceInterval)
     presenceInterval = null
   }
-  if (wasConnected) {
-    // 同构真实语义：连接断开向会话房间推 offline
-    for (const peerId of onlinePeers) {
-      pushPresence(peerId, false)
-    }
-  }
+  // 本机断连并不证明对端离线。
   onlinePeers.clear()
+}
+
+export function disconnectMockSocket(): void {
+  if (currentConnection) {
+    currentConnection.connected = false
+    connections.delete(currentConnection.userId)
+  }
+  clearCurrentConnection()
 }
 
 export function onMockSocketEvent<E extends keyof WsServerPayloads>(
@@ -210,8 +281,12 @@ function handleSend(me: UserProfile, payload: WsClientPayloads[typeof WS_EVENTS.
     return
   }
   const conv = findMockConversation(conversationId)
-  if (!conv || !isParticipant(conv, me.id)) {
+  if (!conv || !isParticipant(conv, me.id) || ['invalidated', 'suspended'].includes(mockConversationState(conv))) {
     dispatchError(9002, '会话不存在', payload.client_msg_id, conversationId)
+    return
+  }
+  if (mockConversationState(conv) !== 'verified') {
+    dispatchError(9003, '会话当前不可操作，请稍后刷新重试', payload.client_msg_id, conversationId)
     return
   }
   // 消息体校验（9001 与 REST 同码同文案口径；WS 回执仅 code+message+定位字段，无 fields）
@@ -240,6 +315,7 @@ function handleSend(me: UserProfile, payload: WsClientPayloads[typeof WS_EVENTS.
   }
 
   // 落库（MySQL 权威语义）→ ACK → 对端 NEW → 对端已读回执
+  if (payload.content_type === 'image' && payload.image_id != null) markMockUploadConsumed(payload.image_id, me.id, 'image_message')
   const message = appendMockMessage(
     conv,
     me.id,
@@ -258,7 +334,7 @@ function handleSend(me: UserProfile, payload: WsClientPayloads[typeof WS_EVENTS.
 
   const peerId = conv.userAId === me.id ? conv.userBId : conv.userAId
   schedule(() => {
-    if (!connected) {
+    if (!connected || currentConnection?.userId !== me.id || mockConversationState(conv) !== 'verified') {
       return
     }
     const reply = appendMockMessage(conv, peerId, 'text', nextReply(), null)
@@ -274,7 +350,7 @@ function handleSend(me: UserProfile, payload: WsClientPayloads[typeof WS_EVENTS.
   }, NEW_DELAY_MS)
 
   schedule(() => {
-    if (!connected) {
+    if (!connected || currentConnection?.userId !== me.id || mockConversationState(conv) !== 'verified') {
       return
     }
     const readAt = nowIso()
@@ -304,8 +380,10 @@ export function emitMockSocketEvent<E extends keyof WsClientPayloads>(
   if (event === WS_EVENTS.JOIN) {
     // 幂等 no-op：房间模型下 connect 已自动 join 全部会话房间
     const conv = findMockConversation(payload.conversation_id)
-    if (!conv || !isParticipant(conv, me.id)) {
+    if (!conv || !isParticipant(conv, me.id) || ['invalidated', 'suspended'].includes(mockConversationState(conv))) {
       dispatchError(9002, '会话不存在', undefined, payload.conversation_id)
+    } else if (mockConversationState(conv) !== 'verified') {
+      dispatchError(9003, '会话当前不可操作，请稍后刷新重试', undefined, payload.conversation_id)
     }
     return
   }
@@ -316,8 +394,12 @@ export function emitMockSocketEvent<E extends keyof WsClientPayloads>(
   if (event === WS_EVENTS.READ) {
     const readPayload = payload as WsClientPayloads[typeof WS_EVENTS.READ]
     const conv = findMockConversation(readPayload.conversation_id)
-    if (!conv || !isParticipant(conv, me.id)) {
+    if (!conv || !isParticipant(conv, me.id) || ['invalidated', 'suspended'].includes(mockConversationState(conv))) {
       dispatchError(9002, '会话不存在', undefined, readPayload.conversation_id)
+      return
+    }
+    if (mockConversationState(conv) !== 'verified') {
+      dispatchError(9003, '会话当前不可操作，请稍后刷新重试', undefined, readPayload.conversation_id)
       return
     }
     // 置已读 + READ_SYNC 回环（reader_id = 上报人；房间内本人与对端均可见）

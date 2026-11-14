@@ -18,10 +18,12 @@ import { ApiError } from '../http'
 import { svgDataUrl } from './imageData'
 import {
   MOCK_ACCOUNTS,
+  blocklistMockCurrentToken,
   cloneProfile,
   mockClearSession,
   mockSetSession,
   nowIso,
+  registerMockToken,
   type MockAccount,
 } from './users'
 
@@ -110,6 +112,64 @@ const INITIAL_ACCOUNTS: MockAccount[] = [
   {
     password: 'Pass1234',
     profile: {
+      id: 1004, username: 'student04', student_no: '2024010104', email: 'student04@example.edu.cn',
+      nickname: '小周', display_name: '小周', phone: null, avatar: null, school: null, campus: null,
+      role: 'student', auth_status: 'pending', status: 'active', credit_score: null,
+      created_at: '2026-09-01T10:30:00+08:00',
+    },
+  },
+  {
+    password: 'Pass1234',
+    profile: {
+      id: 1005, username: 'student05', student_no: '2024010105', email: 'student05@example.edu.cn',
+      nickname: '小林', display_name: '小林', phone: null, avatar: null, school: null, campus: null,
+      role: 'student', auth_status: 'pending', status: 'active', credit_score: null,
+      created_at: '2026-09-01T10:40:00+08:00',
+    },
+  },
+  {
+    password: 'Pass1234',
+    profile: {
+      id: 1006, username: 'student06', student_no: '2024010106', email: 'student06@example.edu.cn',
+      nickname: '小赵', display_name: '小赵-示例大学(东校区)', phone: null, avatar: null,
+      school: { id: 1, name: '示例大学', multi_campus: true }, campus: { id: 1, school_id: 1, name: '东校区' },
+      role: 'student', auth_status: 'approved', status: 'banned', credit_score: null,
+      created_at: '2026-09-01T10:50:00+08:00',
+    },
+  },
+  {
+    password: 'Pass1234',
+    profile: {
+      id: 1007, username: 'student07', student_no: '2024010107', email: 'student07@example.edu.cn',
+      nickname: '小陈', display_name: '小陈-停用示例学校(主校区)', phone: null, avatar: null,
+      school: { id: 3, name: '停用示例学校', multi_campus: true }, campus: { id: 4, school_id: 3, name: '主校区' },
+      role: 'student', auth_status: 'approved', status: 'active', credit_score: null,
+      created_at: '2026-09-01T11:00:00+08:00',
+    },
+  },
+  {
+    password: 'Pass1234',
+    profile: {
+      id: 1008, username: 'student08', student_no: '2024010108', email: 'student08@example.edu.cn',
+      nickname: '小孙', display_name: '小孙-停用示例学校(分校区)', phone: null, avatar: null,
+      school: { id: 3, name: '停用示例学校', multi_campus: true }, campus: { id: 5, school_id: 3, name: '分校区' },
+      role: 'student', auth_status: 'approved', status: 'active', credit_score: null,
+      created_at: '2026-09-01T11:10:00+08:00',
+    },
+  },
+  {
+    password: 'Pass1234',
+    profile: {
+      id: 1009, username: 'student09', student_no: '2024010109', email: 'student09@example.edu.cn',
+      nickname: '小郑', display_name: '小郑-示例学院', phone: null, avatar: null,
+      school: { id: 2, name: '示例学院', multi_campus: false }, campus: null,
+      role: 'student', auth_status: 'approved', status: 'active', credit_score: null,
+      created_at: '2026-09-01T11:20:00+08:00',
+    },
+  },
+  {
+    password: 'Pass1234',
+    profile: {
       id: 9001,
       username: 'admin01',
       student_no: '9001001',
@@ -125,6 +185,15 @@ const INITIAL_ACCOUNTS: MockAccount[] = [
       status: 'active',
       credit_score: null,
       created_at: '2026-09-01T08:00:00+08:00',
+    },
+  },
+  {
+    password: 'Pass1234',
+    profile: {
+      id: 9002, username: 'admin02', student_no: '9001002', email: 'admin02@example.edu.cn',
+      nickname: '管理员二', display_name: '管理员二', phone: null, avatar: null,
+      school: null, campus: null, role: 'admin', auth_status: 'approved', status: 'active', credit_score: null,
+      created_at: '2026-09-01T08:10:00+08:00',
     },
   },
 ]
@@ -186,8 +255,10 @@ export function mockLogin(body: LoginInput): Promise<LoginData> {
     loginFailCount = 0
     const profile = cloneProfile(found.profile)
     mockSetSession(profile)
+    const token = `mock-token-${found.profile.id}-${crypto.randomUUID()}`
+    registerMockToken(token, found.profile.id)
     return {
-      access_token: `mock-token-${found.profile.id}`,
+      access_token: token,
       token_type: 'Bearer',
       expires_in: 86_400,
       user: profile,
@@ -248,6 +319,7 @@ export function mockRegister(body: RegisterInput): Promise<UserProfile> {
  */
 export function mockLogout(): Promise<LogoutData> {
   return delay(200).then(() => {
+    blocklistMockCurrentToken()
     mockClearSession()
     return {}
   })

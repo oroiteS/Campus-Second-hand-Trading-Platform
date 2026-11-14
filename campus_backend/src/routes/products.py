@@ -71,8 +71,26 @@ def my_products():
 @bp.get("/<int:product_id>")
 @verified_required
 def product_detail(product_id: int):
-    """GET /api/products/{id} —— 详情（可见性矩阵；防探测 404/9002）。"""
-    return responses.success(product_service.get_detail(g.current_user, product_id))
+    """GET /api/products/{id} —— 详情（v2.3 fresh 权威读取面）。
+
+    fresh query 全值/重复保留（``getlist``，不接受框架 ``get()`` 丢重复），
+    校验在 service（授权/可见性优先）。
+    """
+    return responses.success(
+        product_service.get_detail(
+            g.current_user, product_id, fresh_values=request.args.getlist("fresh")
+        )
+    )
+
+
+@bp.after_request
+def _fresh_no_store(response):
+    """契约：含任意 fresh 参数的成功与错误（含守卫产生的 401/403/404 与
+    422）均 ``Cache-Control: private, no-store``（代理旁路 + 保留重复参数
+    由部署面承担；true 忽略条件头、不 304——fresh 路径不处理条件请求）。"""
+    if request.args.getlist("fresh"):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @bp.put("/<int:product_id>")

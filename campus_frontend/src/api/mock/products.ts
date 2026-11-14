@@ -28,10 +28,12 @@ import { ApiError } from '../http'
 import { MOCK_CATEGORIES } from './categories'
 import { SVG_NAMESPACE } from './imageData'
 import { paginate } from './paginate'
-import { findMockUpload, isOwnedUpload } from './uploads'
+import { MOCK_SCHOOLS } from './schools'
+import { findMockUpload, isOwnedUpload, markMockUploadConsumed, registerMockUploadResolver } from './uploads'
 import {
   MOCK_ACCOUNTS,
   MOCK_SELLERS,
+  lookupProfileForPublic,
   nowIso,
   registerOnSaleCountLookup,
   requireVerifiedSession,
@@ -56,10 +58,9 @@ import {
 /** 全部 mock 商品同属示例大学（school 1）；校区两枚（契约 CampusRef） */
 const SCHOOL_ID = 1
 
-const MOCK_CAMPUSES: CampusRef[] = [
-  { id: 1, school_id: 1, name: '东校区' },
-  { id: 2, school_id: 1, name: '西校区' },
-]
+function mockCampuses(): CampusRef[] {
+  return MOCK_SCHOOLS.flatMap((school) => school.campuses.map(({ id, school_id, name }) => ({ id, school_id, name })))
+}
 
 /** 分类 → 占位图配色（mock 图片内容色，非设计令牌） */
 const CATEGORY_COLORS: Record<number, string> = {
@@ -76,7 +77,7 @@ const CATEGORY_COLORS: Record<number, string> = {
 
 // ---- 商品池内部形态（响应时剥离内部字段，逐字段映射为契约形态） ----
 
-interface MockProduct {
+export interface MockProduct {
   id: number
   title: string
   description: string
@@ -89,12 +90,14 @@ interface MockProduct {
   viewCount: number
   favoriteCount: number
   categoryId: number
-  campusId: number
+  campusId: number | null
   sellerId: number
   createdAt: string
   updatedAt: string
   /** 内部标记：被管理员强制下架（off_sale + forcedOff，重新上架 → 3002） */
   forcedOff: boolean
+  moderationStatus: 'normal' | 'pending_review' | 'handled'
+  schoolId: number
 }
 
 interface SeedItem {
@@ -239,7 +242,9 @@ function nextImageIds(count: number): number[] {
  * 命名空间拼接全目录只有一处定义。
  */
 function svgDataUrl(categoryId: number, label: string, seq: number): string {
-  const text = label.length > 9 ? `${label.slice(0, 9)}…` : label
+  const chars = Array.from(label)
+  const raw = chars.length > 9 ? `${chars.slice(0, 9).join('')}…` : label
+  const text = raw.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;')
   const svg =
     `<svg xmlns='${SVG_NAMESPACE}' width='600' height='450'>` +
     `<rect width='600' height='450' fill='${CATEGORY_COLORS[categoryId] ?? '#495057'}'/>` +
@@ -288,6 +293,8 @@ function buildProduct(input: {
     createdAt: input.createdAt,
     updatedAt: input.createdAt,
     forcedOff: input.forcedOff ?? false,
+    moderationStatus: 'normal',
+    schoolId: 1,
   }
 }
 
@@ -316,6 +323,9 @@ function initPool(): void {
       index += 1
     })
   }
+
+  if (POOL[0]) POOL[0].moderationStatus = 'pending_review'
+  if (POOL[1]) POOL[1].moderationStatus = 'pending_review'
 
   // 状态谱系演示（他人商品中的非在售样例，仅收藏列表可见置灰条目）：
   const lastThree = POOL.slice(-3)
@@ -401,7 +411,7 @@ export function removeFavoriteRecord(userId: number, productId: number): boolean
 function requireStudentFor(action: string): UserProfile {
   const user = requireVerifiedSession()
   if (user.role === 'admin') {
-    throw new ApiError(9003, `管理员无交易能力，不能${action}`, null)
+    throw new ApiError(9003, `管理员无交易能力，不能${action}`, null, 409)
   }
   return user
 }
@@ -409,8 +419,11 @@ function requireStudentFor(action: string): UserProfile {
 function sameSchoolAsPool(user: UserProfile): boolean {
   return user.role === 'admin' || user.school?.id === SCHOOL_ID
 }
+function sameSchoolAsProduct(user: UserProfile, product: MockProduct): boolean {
+  return user.role === 'admin' || user.school?.id === product.schoolId
+}
 
-function findProduct(id: number): MockProduct | undefined {
+export function findProduct(id: number): MockProduct | undefined {
   return POOL.find((p) => p.id === id)
 }
 
@@ -449,10 +462,12 @@ function validateProductInput(
     }
   }
 
-  if (!categoryById(body.category_id)) {
+  if (!MOCK_CATEGORIES.some((category) => category.id === body.category_id && category.status === 'enabled')) {
     fields.category_id = '分类不存在或已停用'
   }
-  if (body.campus_id != null && !MOCK_CAMPUSES.some((c) => c.id === body.campus_id)) {
+  const schoolId = lookupProfileForPublic(userId)?.school?.id
+  if (body.campus_id != null && !MOCK_SCHOOLS.some((school) => school.id === schoolId && school.status === 'enabled' &&
+      school.campuses.some((campus) => campus.id === body.campus_id && campus.status === 'enabled'))) {
     fields.campus_id = '校区不存在或已停用'
   }
 
@@ -473,7 +488,7 @@ function validateProductInput(
   }
 
   if (Object.keys(fields).length > 0) {
-    throw new ApiError(9001, '参数校验失败', { fields })
+    throw new ApiError(9001, '参数校验失败', { fields }, 422)
   }
 }
 
@@ -501,7 +516,7 @@ function sellerOf(product: MockProduct): UserSummary {
 
 function toSummary(product: MockProduct): ProductSummary {
   const category = categoryById(product.categoryId)
-  const campus = MOCK_CAMPUSES.find((c) => c.id === product.campusId)
+  const campus = mockCampuses().find((c) => c.id === product.campusId)
   return {
     id: product.id,
     title: product.title,
@@ -511,7 +526,7 @@ function toSummary(product: MockProduct): ProductSummary {
     status: product.status,
     ...(product.images[0] ? { cover: { ...product.images[0] } } : { cover: null }),
     favorite_count: product.favoriteCount,
-    ...(category ? { category: { ...category } } : { category: null }),
+    ...(category ? { category: { id: category.id, name: category.name } } : { category: null }),
     seller: sellerOf(product),
     ...(campus ? { campus: { ...campus } } : { campus: null }),
     created_at: product.createdAt,
@@ -539,7 +554,7 @@ function validateFilterParams(
   if (query.category_id != null && !categoryById(query.category_id)) {
     fields.category_id = '分类不存在或已停用'
   }
-  if (query.campus_id != null && !MOCK_CAMPUSES.some((c) => c.id === query.campus_id)) {
+  if (query.campus_id != null && !mockCampuses().some((c) => c.id === query.campus_id)) {
     fields.campus_id = '校区不存在或已停用'
   }
   const min = query.price_min
@@ -600,12 +615,9 @@ function applyFilters(
 export function mockListProducts(query: ProductListQuery): Promise<Paginated<ProductSummary>> {
   return delay(400).then(() => {
     const user = requireVerifiedSession()
-    if (!sameSchoolAsPool(user)) {
-      return paginate<ProductSummary>([], query.page ?? 1, query.page_size ?? 20)
-    }
     validateFilterParams(query)
     // 同校隔离按学校不按校区：学生与管理员一致取本校全部校区在售商品
-    let items = POOL.filter((p) => p.status === 'on_sale')
+    let items = POOL.filter((p) => p.status === 'on_sale' && sameSchoolAsProduct(user, p))
     items = applyFilters(items, query)
     const sort = query.sort ?? 'newest'
     items = [...items].sort((a, b) => {
@@ -626,7 +638,7 @@ export function mockGetProduct(id: number): Promise<ProductDetail> {
   return delay(400).then(() => {
     const user = requireVerifiedSession()
     const product = findProduct(id)
-    if (!product || !sameSchoolAsPool(user)) {
+    if (!product || !sameSchoolAsProduct(user, product)) {
       throw new ApiError(9002, '商品不存在', null)
     }
     const isOwner = product.sellerId === user.id
@@ -658,7 +670,7 @@ export function mockCreateProduct(body: ProductCreateInput): Promise<ProductDeta
     const user = requireStudentFor('发布商品')
     validateProductInput(body, user.id, null)
     const now = nowIso()
-    const campusId = body.campus_id ?? user.campus?.id ?? 1
+    const campusId = body.campus_id ?? user.campus?.id ?? null
     const images = body.image_ids.map((id) => {
       const upload = findMockUpload(id)
       return { id, url: upload?.url ?? svgDataUrl(body.category_id, body.title, 1) }
@@ -680,8 +692,11 @@ export function mockCreateProduct(body: ProductCreateInput): Promise<ProductDeta
       createdAt: now,
       updatedAt: now,
       forcedOff: false,
+      moderationStatus: 'normal',
+      schoolId: user.school?.id ?? 1,
     }
     POOL.push(product)
+    for (const image of images) markMockUploadConsumed(image.id, user.id, 'product')
     return toDetail(product, user)
   })
 }
@@ -694,7 +709,7 @@ export function mockUpdateProduct(
   return delay(500).then(() => {
     const user = requireStudentFor('编辑商品')
     const product = findProduct(id)
-    if (!product || product.sellerId !== user.id || product.status === 'deleted') {
+    if (!product || product.sellerId !== user.id || product.status === 'deleted' || !sameSchoolAsProduct(user, product)) {
       throw new ApiError(9002, '商品不存在', null)
     }
     if (product.status === 'trading' || product.status === 'sold') {
@@ -719,6 +734,7 @@ export function mockUpdateProduct(
       return existing ?? { id: imageId, url: upload?.url ?? svgDataUrl(product.categoryId, product.title, 1) }
     })
     product.updatedAt = nowIso()
+    for (const image of product.images) markMockUploadConsumed(image.id, user.id, 'product')
     return toDetail(product, user)
   })
 }
@@ -731,7 +747,7 @@ export function mockChangeProductStatus(
   return delay(400).then(() => {
     const user = requireStudentFor('上架/下架商品')
     const product = findProduct(id)
-    if (!product || product.sellerId !== user.id || product.status === 'deleted') {
+    if (!product || product.sellerId !== user.id || product.status === 'deleted' || !sameSchoolAsProduct(user, product)) {
       throw new ApiError(9002, '商品不存在', null)
     }
     if (product.status === 'trading' || product.status === 'sold') {
@@ -759,7 +775,7 @@ export function mockDeleteProduct(id: number): Promise<void> {
   return delay(400).then(() => {
     const user = requireStudentFor('删除商品')
     const product = findProduct(id)
-    if (!product || product.sellerId !== user.id || product.status === 'deleted') {
+    if (!product || product.sellerId !== user.id || product.status === 'deleted' || !sameSchoolAsProduct(user, product)) {
       throw new ApiError(9002, '商品不存在', null)
     }
     if (product.status === 'trading' || product.status === 'sold') {
@@ -805,9 +821,6 @@ export function mockSearchProducts(
       throw new ApiError(9001, '参数校验失败', { fields: { q: qError } })
     }
     validateFilterParams(filters)
-    if (!sameSchoolAsPool(user)) {
-      return { ...paginate<ProductSummary>([], filters.page ?? 1, filters.page_size ?? 20) }
-    }
     const term = q.trim()
     const degraded = term.startsWith('降级') && term.length > 2
     const effectiveTerm = degraded ? term.slice(2) : term
@@ -816,12 +829,12 @@ export function mockSearchProducts(
     if (degraded) {
       // LIKE 标题匹配（按 created_at 倒序）
       matched = POOL.filter(
-        (p) => p.status === 'on_sale' && p.title.includes(effectiveTerm),
+        (p) => p.status === 'on_sale' && sameSchoolAsProduct(user, p) && p.title.includes(effectiveTerm),
       ).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     } else {
       // 向量召回近似：标题命中 score 2、描述命中 score 1（相似度降序）
       matched = POOL.filter((p) => {
-        if (p.status !== 'on_sale') return false
+        if (p.status !== 'on_sale' || !sameSchoolAsProduct(user, p)) return false
         return p.title.includes(term) || p.description.includes(term)
       }).sort((a, b) => {
         const scoreOf = (p: MockProduct) => (p.title.includes(term) ? 2 : 1)
@@ -894,13 +907,30 @@ export function onSaleCountOf(sellerId: number): number {
 
 // 商品池就绪后向 users mock 注册主页在售数统计（users ← products 单向注入）
 registerOnSaleCountLookup(onSaleCountOf)
+registerMockUploadResolver('product', (imageId, viewer) => POOL.some((product) => {
+  if (!product.images.some((image) => image.id === imageId) || !sameSchoolAsProduct(viewer, product)) return false
+  if (product.status === 'deleted' || product.status === 'sold') return false
+  if (product.status === 'off_sale') return viewer.role === 'admin' || product.sellerId === viewer.id
+  if (product.status === 'trading') return viewer.role === 'admin' || product.sellerId === viewer.id || tradingBuyerOf(product.id) === viewer.id
+  return product.status === 'on_sale'
+}))
 
-export { findProduct, toSummary as toProductSummary, requireStudentFor as requireVerifiedStudentFor, sameSchoolAsPool }
+export { toSummary as toProductSummary, requireStudentFor as requireVerifiedStudentFor, sameSchoolAsPool }
+
+/** 只用于管理 mock；对象与商品池同源，不复制业务状态。 */
+export function allMockProducts(): MockProduct[] { return POOL }
+export function productCountOf(userId: number): number {
+  return POOL.filter((product) => product.sellerId === userId && product.status !== 'deleted').length
+}
+export function categoryCounts(categoryId: number): { product_count: number; on_sale_count: number } {
+  const products = POOL.filter((product) => product.categoryId === categoryId && product.status !== 'deleted')
+  return { product_count: products.length, on_sale_count: products.filter((product) => product.status === 'on_sale').length }
+}
 
 /** 收藏目标校验：返回可见商品；不可见/不存在 → null（404/9002 防探测） */
 export function visibleProductForFavorite(id: number, user: UserProfile): MockProduct | null {
   const product = findProduct(id)
-  if (!product || product.status === 'deleted' || !sameSchoolAsPool(user)) {
+  if (!product || product.status === 'deleted' || !sameSchoolAsProduct(user, product)) {
     return null
   }
   return product
@@ -908,7 +938,9 @@ export function visibleProductForFavorite(id: number, user: UserProfile): MockPr
 
 /** 推荐候选：本校在售、排除本人发布、按 id 升序（recommendations mock 消费） */
 export function recommendationCandidates(excludeSellerId: number): MockProduct[] {
-  return POOL.filter((p) => p.status === 'on_sale' && p.sellerId !== excludeSellerId).sort(
+  const viewer = lookupProfileForPublic(excludeSellerId)
+  if (!viewer) return []
+  return POOL.filter((p) => p.status === 'on_sale' && p.sellerId !== excludeSellerId && sameSchoolAsProduct(viewer, p)).sort(
     (a, b) => a.id - b.id,
   )
 }

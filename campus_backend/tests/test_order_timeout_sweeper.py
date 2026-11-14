@@ -5,6 +5,7 @@
 """
 
 from datetime import timedelta
+from decimal import Decimal
 
 from src.model import Order, OrderStatusLog, Product, User, db
 from src.services import order_service, order_timeout_sweeper
@@ -19,7 +20,7 @@ class TestCloseExpired:
         product = product_factory(seller, category_fixtures.items[0].id)
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         order = order_service.create(
-            _user(buyer["id"]), {"product_id": product.id}
+            _user(buyer["id"]), {"product_id": product.id}, Decimal(product.price)
         )
         return seller, buyer, product, order
 
@@ -97,10 +98,14 @@ class TestCloseExpired:
         buyer = _verified(user_factory, school_fixtures.multi, school_fixtures.west)
         p1 = product_factory(seller, category_fixtures.items[0].id)
         p2 = product_factory(seller, category_fixtures.items[1].id)
-        paid = order_service.create(_user(buyer["id"]), {"product_id": p1.id})
+        paid = order_service.create(
+            _user(buyer["id"]), {"product_id": p1.id}, Decimal(p1.price)
+        )
         order_service.pay_intent(_user(buyer["id"]), paid.id, None)
         order_service.pay_status(_user(buyer["id"]), paid.id)
-        completed = order_service.create(_user(buyer["id"]), {"product_id": p2.id})
+        completed = order_service.create(
+            _user(buyer["id"]), {"product_id": p2.id}, Decimal(p2.price)
+        )
         order_service.pay_intent(_user(buyer["id"]), completed.id, None)
         order_service.pay_status(_user(buyer["id"]), completed.id)
         order_service.complete(_user(buyer["id"]), completed.id)

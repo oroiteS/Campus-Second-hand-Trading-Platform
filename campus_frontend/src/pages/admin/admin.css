@@ -1,0 +1,75 @@
+.admin-layout .ant-btn,
+.admin-layout .ant-input,
+.admin-layout .ant-input-number,
+.admin-layout .ant-select-selector {
+  min-height: var(--touch-target);
+}
+
+.admin-layout :focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
+.admin-page-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: var(--space-4);
+}
+
+.admin-layout [role='region'] {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* 管理端长内容共用一个高度口径：100svh 减去顶栏 3.5rem、main 上下 padding
+   共 4rem（≥1024 的宽屏上限），再为标题/说明/筛选/分页预留 12.5rem。
+   选择器权重高于上面的 [role='region']；显式声明两轴，且不使用 antd 内部滚动节点。 */
+.admin-layout [role='region'].admin-scroll-region {
+  max-height: calc(100svh - 20rem);
+  overflow: auto;
+  overflow-x: auto;
+  overflow-y: auto;
+}
+
+/* antd 与原生数值表共用的粘性表头；实色背景避免滚动时透出数据行。 */
+.admin-layout .admin-scroll-region .ant-table-thead > tr > th,
+.admin-scroll-region > table > thead > tr > th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background-color: var(--color-surface);
+}
+
+/* 焦点环收进滚动盒内侧，避免正向 outline-offset 被 overflow 裁切。 */
+.admin-layout [role='region'].admin-scroll-region:focus-visible {
+  outline-offset: calc(-1 * var(--focus-offset));
+}
+
+/* 宽表横向滚动：改造前 UserManagePage / ProductDisposePage 为 <Table scroll={{ x: 1200 }}>、
+   AdminLogPage 为 scroll={{ x: 800 }}；@rc-component/table 据 scroll.x 会给
+   .ant-table-content 写内联 overflow-x:auto;overflow-y:hidden 压过上面的规则（限高却不给纵向滚）。
+   现删除 scroll.x、由外层 .admin-scroll-region 两轴承担滚动，改用 <table> 的 min-width 保留原阈值
+   宽度（px，来源即各页原 scroll.x），窄屏在 region 内部横向滚动，不让整页横向溢出。 */
+.admin-layout .admin-scroll-region.admin-table-1200 .ant-table table { min-width: 1200px; }
+.admin-layout .admin-scroll-region.admin-table-800 .ant-table table { min-width: 800px; }
+
+/* S-2（审查建议 2）：独立 <Pagination> 移到滚动 region 外后，不再受 region 的
+   overflow-x 兜底；页数多或 375px 窄屏时分页 <ul> 可能把整页撑出横向溢出。
+   给三页共用的分页 <nav> 包装层限宽并在其内部横滚；nav 同时以 aria-label 提供
+   读屏可访问名（隐式 role=navigation，不与滚动 div 的 role=region 重复）。 */
+.admin-layout .admin-pagination {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (max-width: 767px) {
+  .admin-layout__nav {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .admin-layout__nav li {
+    flex: none;
+    white-space: nowrap;
+  }
+}

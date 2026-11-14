@@ -194,6 +194,9 @@ export interface paths {
          *     为完整形态，与 `UserSummary` 概要形态并存。未认证或未设置的
          *     字段（`phone` / `avatar` / `school` / `campus` / `credit_score`）
          *     为 null。
+         *
+         *
+         *     已登记 jti 命中黑名单先返回 401/1003；未登记或 Redis 未命中时先判 status，封禁返回 403/2006，再判 tv，不一致返回 401/1003；不存在 200 status=banned。
          */
         get: operations["getMyProfile"];
         /**
@@ -345,18 +348,7 @@ export interface paths {
         };
         /**
          * 图片实体鉴权访问
-         * @description 需登录。鉴权：`Authorization: Bearer` 或图片 Cookie（见总则
-         *     「图片 Cookie 通道」）双通道，二者走同一 JWT 校验与黑名单。
-         *     返回图片实体二进制（`image/jpeg|png|webp`）。**本接口不走统一
-         *     响应体 envelope**，直接输出文件流；出错时仍按 `ErrorEnvelope`
-         *     的 JSON 结构返回错误体。
-         *
-         *     - 访问控制（NFR-08）：`purpose = student_card` 的图片**仅上传者
-         *       本人与管理员**可读；其余（`avatar` 与本版本扩展的 `product`）
-         *       登录即可读。
-         *     - 越权与不存在一律 `404 / 9002`，不区分两种情况（防探测）。
-         *     - `purpose` 值域本版本扩展 `product`（商品图）；批次 4 聊天图
-         *       复用本接口，值域随批次继续扩展。
+         * @description Bearer 优先，有头无效不回退；无头才使用图片 Cookie。逐用途及真实关联授权，不因订单参与或 owner 身份放行：product 按商品学校、状态、角色及多关联并集；avatar 本人或主页/关联资源可读者；student_card 本人或管理员；image_message 按可读会话成员，pending 可读，suspended/invalidated 不可读。新上传 unused 无关联时仅本人按用途准入预览；consumed/unknown 不享脱离关联预览，但仍可在符合 owner、purpose 及目标写权限时重绑。未知用途拒绝。越权/不存在 404/9002；封禁 403/2006。每次独立授权后才读取文件或处理 Range 和条件请求，不能以 206 或 304 绕过授权；Range、条件请求同权授权或禁用，HEAD 同权限。源站成功图片响应设置 `Cache-Control` 为 `private, no-store`；代理/CDN 旁路缓存并回源，浏览器及持久 store 不缓存或重放隐私载荷。实际浏览器同源 scope 内先停用旧 bundle、关闭旧受控页并重开，确认新 bundle 及无 controller 或相关路径严格 network-only 才读取；无法确认则停止演示。请求头或注销 SW 本身不证明安全。
          */
         get: operations["getImage"];
         put?: never;
@@ -401,9 +393,9 @@ export interface paths {
          *       `422 / 9001`（`data.fields` 字段级）：含 `image_ids` 归属
          *       （须本人 `purpose=product` 上传）与数量（1–9）、`category_id`
          *       无效、`campus_id` 非本校启用校区。
-         *     - 发布成功商品 `status = on_sale`、`moderation_status = normal`
-         *       （敏感词库批次 5 接入）；**发布成功不依赖向量写入结果**（向量
-         *       异步写入，失败进重试队列）。
+         *     - 发布成功商品 `status = on_sale`；标题或描述命中内置敏感词时
+         *       `moderation_status = pending_review`，未命中为 `normal`，命中仍照常
+         *       上架。**发布成功不依赖向量写入结果**（向量异步写入，失败进重试队列）。
          */
         post: operations["createProduct"];
         delete?: never;
@@ -473,15 +465,9 @@ export interface paths {
         };
         /**
          * 商品详情
-         * @description 需登录且已通过校园认证（verified）。返回商品详情完整形态（含
-         *     `is_favorited` / `view_count` / 图集数组）。
+         * @description 本人认证及商品可见性先于 fresh 参数校验；学生所有状态先校同校，管理员保留原跨校权限。fresh 缺省或单个 false 走原 Redis 逻辑；单个 true 使用独立新事务当前读复核同版本可见性和价格，绕过 Redis/旧 RR，保留完整 ProductDetail 与 view_count 原子加一、commit 后原签名 PRODUCT_VIEWED，再用授权版本快照组装响应。任意 fresh 空值、重复或非小写 true/false 在授权后 422/9001。含 fresh 的成功和错误均 Cache-Control: private, no-store；代理旁路、保留重复参数，true 忽略条件请求且不 304；客户端请求 no-cache, no-store。确认页无可信 network-only SW 时禁请求和提交。
          *
-         *     - 可见性：本校 `on_sale` 对全员；`trading` 仅买卖双方（以订单
-         *       为准）与管理员，`sold` 仍不可见；`off_sale` 仅卖家与管理员；
-         *       `deleted` 无人可见；非本校 / 越权 / 不存在一律
-         *       `404 / 9002`（防探测，不区分三种情况）。
-         *     - 服务端顺带记录点击行为（写行为流水 + 画像更新；异步允许失败，
-         *       不影响本响应延迟——实现细节见 b2be2 任务卡）。
+         *     在满足同校（管理员跨校例外）的前提下，on_sale 可见；trading 仅订单买卖双方或管理员；off_sale 仅卖家或管理员；sold 与 deleted 不可见。非本校、越权与不存在统一 404/9002。
          */
         get: operations["getProductDetail"];
         /**
@@ -497,6 +483,9 @@ export interface paths {
          *     - 非本人 / 非本校 / 不存在一律 `404 / 9002`，不区分（防探测）。
          *     - 编辑成功失效 `product:detail` 缓存并触发向量重建事件
          *       （`text_hash` 未变则订阅方跳过——见 b2be2）。
+         *
+         *
+         *     标题仅以固定 Python 3.12 str.strip 空白集判断非空，原始值按 Unicode 码点最长 50 并原样保存；不改变描述等其他字段校验。
          */
         put: operations["updateProduct"];
         post?: never;
@@ -509,6 +498,9 @@ export interface paths {
          *       `409 / 3001`；已删 / 非本人 / 非本校 / 不存在一律
          *       `404 / 9002`（防探测）。
          *     - 成功触发向量删除事件与 detail / 列表缓存失效。
+         *
+         *
+         *     删除前在商品锁内当前读检查 pending_payment/paid 活跃订单，存在则 409/9003；处置期间 off_sale 也不可绕过。
          */
         delete: operations["deleteProduct"];
         options?: never;
@@ -700,33 +692,17 @@ export interface paths {
         };
         /**
          * 订单列表（我买到的 / 我卖出的）
-         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
-         *     `409 / 9003`）。当前用户作为买家或卖家的订单分页列表，按
-         *     `created_at` 倒序；只看自己为买家 / 卖家的订单，本校天然满足
-         *     （订单冗余 `school_id` 且买卖双方必同校）。
+         * @description 本人须登录、active、approved、student；仅本人 buyer/seller 成员订单，含旧校历史，不按当前学校过滤。role=bought/sold，默认 bought；不由订单读取授权旧校商品、主页或普通图。
+         *
+         *     响应与订单封面均 private, no-store；旧客户端及含敏感数据的旧浏览器、代理和 Service Worker 缓存不能回放，无法证明 network-only 时停止敏感读取。
          */
         get: operations["listOrders"];
         put?: never;
         /**
          * 创建订单（下单即锁商品）
-         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
-         *     `409 / 9003`，message 说明管理员无交易能力）。对在售商品下单：
-         *     成功即锁定商品（`on_sale → trading`）并创建待支付订单。
+         * @description 本人认证及角色 → body/product_id → 双用户顺序锁、商品锁内当前读复核同校和状态；不存在/异校 404/9002，非在售 409/3001，自购 409/9003 均先于字段错误。随后校验 expected_price、地点、备注，以原 JSON 数字 token 精确 Decimal 比较锁内价格：变价 409/9003 商品价格已变化，请刷新后重新确认；不创建订单/文件/流水或发事件。相同才保存同版本金额、标题、成色及首图原始字节，事务提交。源图缺失或写失败 503/9004；所有 5xx、无响应、畸形响应等对客户端均结果未知，禁止自动或普通重发，使用原账号认证后核对订单；不确定则停下人工核查。
          *
-         *     - 校验链（顺序对齐 b2 收藏先例）：管理员 `9003` → 商品存在且
-         *       本校否则 `404 / 9002` → 非 `on_sale` 则 `409 / 3001`（message
-         *       区分已被锁定 / 已售 / 已下架）→ 自家商品 `409 / 9003` →
-         *       字段 `422 / 9001`。
-         *     - 并发双保险（NFR-10）：Redis 锁 `lock:product:{id}`（系统库，
-         *       SET NX EX 10s，抢锁失败 → `3001`「商品已被锁定」）+ DB 条件
-         *       更新 `UPDATE products SET status='trading' WHERE id=:id AND
-         *       status='on_sale'`（影响行数 0 → `3001`；**DB 为权威**）。
-         *       订单创建、商品锁定、首条状态流水（`null → pending_payment`）
-         *       同一事务；commit 后释放锁并 emit `product.status_changed`。
-         *     - `order_no` 生成规则：`ORD + yyyyMMddHHMMSS + 6 位随机大写
-         *       十六进制`，唯一键 `uk_order_no` 冲突重试一次。
-         *     - 成功返回 `OrderDetail`：`status = pending_payment`、`amount`
-         *       取商品 `price` 快照、`pay_deadline = created_at + 30 分钟`。
+         *     expected_price 按 JSON 原始数字 token 作 Decimal 精确数学整数分校验：1.000、1.2300、1.23e0 合法；1.0000000000000001 与 0.0100000000000000001 非整数分须拒绝。拒绝缺失、null、字符串、布尔、容器、非有限值与越界；不得预先用二进制 float 舍入。首次确认和变价后手动重取使用 fresh=true，刷新后须用户再次确认，不自动重发。
          */
         post: operations["createOrder"];
         delete?: never;
@@ -744,15 +720,9 @@ export interface paths {
         };
         /**
          * 订单详情与状态时间线
-         * @description 需登录且已通过校园认证（verified，学生）。仅**买卖双方**可见；
-         *     非买卖双方 / 不存在一律 `404 / 9002`（防探测，不区分两种情况）；
-         *     管理员无交易能力（`409 / 9003`）。
+         * @description 本人认证通过后仅订单买卖参与者可读，包括旧校历史；非成员或不存在 404/9002。商品使用不可变快照，旧单 unavailable/null，不读实时商品或对端身份。
          *
-         *     - 返回 `OrderDetail`：含 `timeline` 状态时间线、`payment` 支付
-         *       记录（未发起支付为 null）与 `product` 商品快照。
-         *     - 快照口径：`product` 为实时关联查询，**不走商品可见性矩阵**
-         *       ——`sold` 商品在订单语境可见；`deleted` 商品返回
-         *       `product: null`。
+         *     响应 private, no-store；pay_deadline 由配置派生，非不可变历史事实。自由文本按原文返回、提示不要填写个人敏感信息并安全文本展示。
          */
         get: operations["getOrderDetail"];
         put?: never;
@@ -784,6 +754,8 @@ export interface paths {
          *       前后端示例逐字一致），前端以 qrcode.react 渲染为二维码展示，
          *       不具备真实支付能力。
          *     - 请求体可省略（`channel` 缺省 `wechat`）。
+         *
+         *     本人未认证先 403/1004；本人已认证但不在订单学校、对端不在订单学校或未认证、状态冲突、管理员无交易能力及 MySQL 1213/1205 一律 409/9003，文案固定「订单当前不可操作，请稍后刷新重试」，不透露对端状态。 管理员强下商品 forced_off 期间冻结支付；恢复后订单状态允许才可支付。
          */
         post: operations["createPayIntent"];
         delete?: never;
@@ -803,7 +775,7 @@ export interface paths {
          * 查询支付状态（模拟支付恒成功）
          * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
          *     `409 / 9003`）。仅**买家本人**可查询（卖家 / 第三人
-         *     `404 / 9002`，防探测）。模拟支付：**恒返回支付成功**，本接口
+         *     `404 / 9002`，防探测）。模拟支付：**符合授权和前置条件时返回支付成功**，本接口
          *     不存在「支付失败」结果。
          *
          *     - **严格前置**：须已通过 `pay-intent` 创建支付记录；未发起支付
@@ -814,6 +786,10 @@ export interface paths {
          *       `409 / 9003`。
          *     - 前端轮询节奏：1 秒 × 最多 10 次（AC-11）；返回 `paid` 即停止
          *       轮询并展示支付结果。
+         *
+         *     本人未认证先 403/1004；本人已认证但不在订单学校、对端不在订单学校或未认证、状态冲突、管理员无交易能力及 MySQL 1213/1205 一律 409/9003，文案固定「订单当前不可操作，请稍后刷新重试」，不透露对端状态。 管理员强下商品 forced_off 期间冻结支付；恢复后订单状态允许才可支付。
+         *
+         *     源站成功响应 Cache-Control: private, no-store；代理/CDN 旁路缓存并回源，浏览器及持久 store 不缓存或重放隐私载荷。实际浏览器同源 scope 内先停用旧 bundle、关闭旧受控页并重开，确认新 bundle 及无 controller 或相关路径严格 network-only 才读取；无法确认则停止演示。请求头或注销 SW 本身不证明安全。
          */
         get: operations["getPayStatus"];
         put?: never;
@@ -843,6 +819,10 @@ export interface paths {
          *       `completed`、商品转 `sold`（`sold_at` 落库）并写状态流水；
          *       commit 后失效商品详情缓存并 emit `product.status_changed`
          *       （购买画像已在支付成功时点触发）。
+         *
+         *     本人未认证先 403/1004；本人已认证但不在订单学校、对端不在订单学校或未认证、状态冲突、管理员无交易能力及 MySQL 1213/1205 一律 409/9003，文案固定「订单当前不可操作，请稍后刷新重试」，不透露对端状态。
+         *
+         *     成功响应 private, no-store；自由文本原文保留，不包含实时对端身份。
          */
         post: operations["completeOrder"];
         delete?: never;
@@ -866,15 +846,20 @@ export interface paths {
          *     `409 / 9003`）。仅**买家本人**可取消（卖家 / 第三人
          *     `404 / 9002`，防探测）。
          *
-         *     - `pending_payment` → 直接取消：订单转 `cancelled`、商品回
-         *       `on_sale`。
+         *     - `pending_payment` → 直接取消：订单转 `cancelled`、商品按卖家认证、学校及处置状态决定是否回架。
          *     - `paid` → 协商取消：订单转 `cancelled`、**支付记录置
-         *       `refunded`**、商品回 `on_sale`（购买画像不回滚，已知取舍）。
+         *       `refunded`**、商品按卖家认证、学校及处置状态决定是否回架（购买画像不回滚，已知取舍）。
          *     - 其余状态（`completed` / `cancelled` / `closed`）→
          *       `409 / 9003`。
          *     - 商品回滚、状态流水、缓存失效同一事务；commit 后 emit
-         *       `product.status_changed`（向量 metadata 同步回 `on_sale`，
+         *       `product.status_changed`（向量 metadata 同步商品最终状态，
          *       复用 b2 订阅方）。
+         *
+         *     本人未认证先 403/1004；本人已认证但不在订单学校、对端不在订单学校或未认证、状态冲突、管理员无交易能力及 MySQL 1213/1205 一律 409/9003，文案固定「订单当前不可操作，请稍后刷新重试」，不透露对端状态。
+         *
+         *     成功响应 private, no-store；自由文本原文保留，不包含实时对端身份。
+         *
+         *     取消后商品是否回架依卖家认证及商品学校、处置状态判定，不能一律声称已重新上架；系统到期任务不受用户写限制。
          */
         post: operations["cancelOrder"];
         delete?: never;
@@ -905,6 +890,10 @@ export interface paths {
          *       回写 `users.credit_score`）、重写 Redis 评价库
          *       `review:user:{seller_id}:stats` 并失效该用户评价列表缓存，
          *       同一事务。
+         *
+         *     本人未认证先 403/1004；本人已认证但不在订单学校、对端不在订单学校或未认证、状态冲突、管理员无交易能力及 MySQL 1213/1205 一律 409/9003，文案固定「订单当前不可操作，请稍后刷新重试」，不透露对端状态。
+         *
+         *     成功响应 private, no-store；自由文本原文保留，不包含实时对端身份。
          */
         post: operations["reviewOrder"];
         delete?: never;
@@ -953,11 +942,7 @@ export interface paths {
         };
         /**
          * 收到的评价（分页）
-         * @description 需登录且已通过校园认证（verified；学生或管理员均可查看）。目标
-         *     用户收到的评价分页列表，按 `created_at` 倒序；可见性同
-         *     `GET /users/{id}`（非本校 / 不存在一律 `404 / 9002`，防探测）。
-         *     命中评价列表缓存 `review:user:{id}:page:{n}`（TTL 300s），评价
-         *     提交时失效。
+         * @description 按主页本人或同校学生规则授权，管理员跨校可见，不新增目标 approved 条件。先授权再回源匿名投影，停读并清理或版本隔离旧评价列表 JSON 缓存，响应 private, no-store；可保留仅聚合统计缓存。按 created_at DESC,id DESC 内部稳定分页，不返回评价、订单、商品或评价者标识；正文保留原文，安全文本显示。
          */
         get: operations["listUserReviews"];
         put?: never;
@@ -977,38 +962,13 @@ export interface paths {
         };
         /**
          * 会话列表
-         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
-         *     `409 / 9003`）。当前用户参与的会话分页列表，按
-         *     `last_message_at DESC, id DESC` 排序；**`last_message_at` 为
-         *     NULL 的空会话恒排最后**
-         *     （`ORDER BY last_message_at IS NULL ASC, last_message_at DESC, id DESC`）。
-         *
-         *     - `unread_count` 为「我」作为接收方在该会话的未读数：Redis
-         *       聊天库 `chat:conv:{id}:meta` HASH 优先，读失败回源 MySQL
-         *       `COUNT(read_at IS NULL AND receiver_id = 我)`（MySQL 权威，
-         *       缓存降级不影响正确性）。
-         *     - 重连后的会话与未读数拉取即 WebSocket 离线补偿的 REST 路径
-         *       （服务端不做离线汇总推送，见 websocket-事件.md v0.2.0）。
+         * @description 本人认证后返回当前可见会话，排除 invalidated 墓碑与 suspended，未读不计；pending 仍可读。排序 last_message_at DESC、id DESC，空会话最后。
          */
         get: operations["listConversations"];
         put?: never;
         /**
          * 创建或复用会话（幂等）
-         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
-         *     `409 / 9003`）。以当前用户与 `peer_id` 对端创建用户对维度单
-         *     会话；同一对用户全局仅一条会话线（`user_a_id < user_b_id`
-         *     唯一约束 `uk_user_pair`，FR-CHT-02）。
-         *
-         *     - 校验链（顺序对齐 b2 / b3 先例）：管理员 `9003` → 对端存在
-         *       且为本校 `approved` 学生否则 `404 / 9002`（跨校 / 不存在 /
-         *       管理员 / 未认证对端统一本码，不可区分，防探测）→ 与自己
-         *       发起 `422 / 9001`（`data.fields.peer_id`）→ 按
-         *       `user_a_id < user_b_id` 规范化查 `uk_user_pair`。
-         *     - 已存在会话**直接复用返回 200**（幂等，FR-CHT-03）；不存在
-         *       则创建（两表冗余 `school_id` = 双方共同学校）。
-         *     - 新建会话 `last_message` 为 null、`unread_count` 为 0；商品
-         *       详情页「联系卖家」与用户主页「发消息」入口即调本接口，取
-         *       会话 id 后进入聊天窗口。
+         * @description 本人认证及角色和请求字段先序不变；对端不存在、跨校、不可发起、suspended 或墓碑统一 404/9002 对方不存在或不可发起会话；墓碑绝不复用或新建。仅有效既存会话可复用，pending 可见只读。
          */
         post: operations["createConversation"];
         delete?: never;
@@ -1026,18 +986,7 @@ export interface paths {
         };
         /**
          * 历史消息（分页）
-         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
-         *     `409 / 9003`）。仅**会话双方**可拉取；非双方 / 不存在一律
-         *     `404 / 9002`（防探测；会话双方必同校，无跨校分支）。
-         *
-         *     - 排序：`created_at DESC, id DESC`（新→旧，**第一页为最新
-         *       一页**；前端反转渲染，翻更早页 = 下一页，与契约分页惯例
-         *       一致）。
-         *     - 第一页（≤ 50 条且无更早消息时）可直读 Redis 聊天库
-         *       `chat:conv:{id}:recent` LIST 加速（实现裁量），结果与
-         *       MySQL 全量持久化一致。
-         *     - 重连后的历史消息补拉即 WebSocket 离线补偿的 REST 路径
-         *       （服务端不做离线汇总推送）。
+         * @description 本人未认证 403/1004；非成员、不存在、墓碑或 suspended 的已认证对端 404/9002 会话不存在。pending 历史可读；每页返回通用可写能力 can_write，pending 为 false，verified 可发送为 true；权威重算失败 fail closed，不暴露原因，不能代替逐次授权。
          */
         get: operations["listConversationMessages"];
         put?: never;
@@ -1059,20 +1008,417 @@ export interface paths {
         put?: never;
         /**
          * 上报已读
-         * @description 需登录且已通过校园认证（verified，学生；管理员触发一律
-         *     `409 / 9003`）。仅**会话双方**可调用；非双方 / 不存在一律
-         *     `404 / 9002`（防探测）。进入会话窗口时上报已读（FR-CHT-05）。
-         *
-         *     - 行为：该会话中「对方发给我」且 `id ≤ last_message_id` 且
-         *       `read_at IS NULL` 的消息置 `read_at = now`（单事务）；Redis
-         *       聊天库 `chat:conv:{id}:meta` 我的未读字段清零（失败仅日志，
-         *       MySQL 权威）；commit 后向会话房间 emit S→C
-         *       `conversation:read`（载荷见 websocket-事件.md v0.2.0），对端
-         *       据此把「我发给 TA」的消息渲染为已读。
-         *     - `last_message_id` 缺省 = 该会话最新消息 id（进入窗口整窗
-         *       已读的常态用法）。
+         * @description 本人未认证 403/1004；非成员、不存在、墓碑或 suspended 对端 404/9002；pending 写拒绝 409/9003 会话当前不可操作，请稍后刷新重试。授权通过后提交已读并逐 SID 门控通知对端；不可裸房间广播。
          */
         post: operations["markConversationRead"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/certifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * listAdminCertifications
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     query `status` 可选，`pending|approved|rejected`，默认 `pending`；`page/page_size`；按 `(created_at ASC,id ASC)`（同值 ID 为候选）先到先审。
+         *     校验 query `422/9001`；200 `PaginatedData<CertificationAdminItem>`。
+         */
+        get: operations["listAdminCertifications"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/certifications/{id}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * reviewAdminCertification
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     path `id`；必填 JSON `CertificationReviewInput`。
+         *     字段 `422/9001` → 不存在 `404/9002` → 非 pending `409/9003`；200 `CertificationAdminItem`。approve 写审核人/时间、用户学校校区及 approved，写 last_approved_school_id/known，同事务按 R8/R9 对既有会话判异校失效、同校保持或有历史且无法证明无迁校标 pending；never_approved 无历史会话。reject 设置申请及用户 rejected、原因、审核人/时间，允许重提。unknown 不阻断，不增加学校/校区停用时的额外审核门禁。事务内日志。
+         *
+         *     reject 的 reason 必填 1–200 字；approve 可省或提供有效 reason。审核人与审核时间随审核保存；新旧申请学校和校区按申请记录，关多校区迁移为明确例外。
+         */
+        post: operations["reviewAdminCertification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * listAdminUsers
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     query 可选 `school_id`、`auth_status`（unverified/pending/approved/rejected）、`status`（active/banned）、`keyword`（用户名/学号/展示名字面子串）、分页；缺省不过滤；按 `(created_at DESC,id DESC)`，同值次序候选。
+         *     非法参数 `422/9001`；200 `PaginatedData<AdminUserItem>`，跨校查询，school_id 仅当前列。
+         *
+         *     keyword 对用户名、学号和展示名做字面子串匹配，%, _ 和反斜杠均作为普通字符并参数化；空字符串不筛选，最多 100 字符。school_id 仅当前学校。
+         */
+        get: operations["listAdminUsers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/users/{id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * setAdminUserStatus
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     path `id`；必填 JSON `UserStatusInput`。
+         *     字段 `422/9001` → 不存在 `404/9002` → 自己 `409/9003` → 非 student `404/9002` → 重复封/解封 `409/9003`。ban 同事务更新 status 与递增 token_version、日志；commit 后黑名单加速与 WS 断开，Redis 失败不回滚权威状态；unban 不回退 token_version。200 管理用户投影（与列表项业务字段一致，data 可携带降级元字段）。
+         */
+        patch: operations["setAdminUserStatus"];
+        trace?: never;
+    };
+    "/admin/users/{id}/certification/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * revokeAdminUserCertification
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     path `id`，无业务 body。
+         *     不存在或角色非 student（含自身）`404/9002` → 非 approved `409/9003`；锁目标用户、同事务撤证并将 on_sale 商品下架、清当前 school/campus、保留历史校、重算展示名及写日志，commit 后断连；trading 及后续订单超时/回架依总纲迁校规则。200 管理用户投影（与列表项业务字段一致，data 可携带降级元字段）。
+         */
+        post: operations["revokeAdminUserCertification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/products": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * listAdminProducts
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     query `school_id`、`status`（on_sale/trading/sold/off_sale）、`moderation_status`（normal/pending_review/handled）、`keyword`（标题字面子串）和分页均可选；无 status 排除 deleted；`created_at DESC,id DESC`（同值 ID 候选）。
+         *     非法过滤 `422/9001`；200 `PaginatedData<AdminProductItem>`；不额外开放 deleted 筛选。
+         *
+         *     keyword 对标题字面子串匹配，%, _ 和反斜杠均作为普通字符并参数化；空字符串不筛选，最多 100 字符。
+         */
+        get: operations["listAdminProducts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/products/{id}/takedown": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * takedownAdminProduct
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     path `id`；必填 `TakedownInput`。
+         *     字段 `422/9001` → 不存在 `404/9002` → 不满足动作状态 `409/9003`；200 `AdminProductItem`。force_off 仅 on_sale/trading，设 off_sale/forced_off，pending_review→handled，trading 期间支付冻结；restore 仅 off_sale 且 forced_off，清 forced_off，有活跃单回 trading，无活跃单且卖家 approved 同校回 on_sale，否则保持 off_sale，复核态回 normal；dismiss 仅 pending_review→normal，不改 status/forced_off。写日志。
+         *
+         *     force_off 的 reason 必填 1–200 字；restore、dismiss 可省或提供最多 200 字。恢复无活跃单时仅卖家 approved 且同商品学校才回架，否则保持 off_sale；取消/系统超时按已授权订单规则处理，强下期间不回架。
+         */
+        post: operations["takedownAdminProduct"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/products/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * deleteAdminProduct
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     path `id`；必填 JSON `AdminProductDeleteInput`。
+         *     字段 `422/9001` → 商品不存在（含已软删的不可操作目标，候选沿用卖家软删路径）`404/9002` → 存在 pending_payment/paid 活跃单或 sold 等不可删状态 `409/9003`；200 `AdminDeletedResult`，事务软删并记原因，事件/缓存联动依总纲。
+         */
+        delete: operations["deleteAdminProduct"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/schools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * listAdminSchools
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     无业务 query；全量含停用及校区，不分页；排序按学校名、校区名升序（候选）。
+         *     200 `SchoolManageItem[]`；管理权限外无该接口自设业务错误。
+         */
+        get: operations["listAdminSchools"];
+        put?: never;
+        /**
+         * createAdminSchool
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     必填 JSON `SchoolUpsertInput`；创建不接受已有 campus id 或 merge_campus_id（工程候选，避免跨校引用）。
+         *     字段/校区 `422/9001` → 学校名唯一冲突 `409/9003`；仅学校名唯一键并发冲突映射 9003，其他未知错误回滚 9005；200 `SchoolManageItem`。单校区不得传非空 campuses。
+         *
+         *     新建不接受 campus id 或 merge_campus_id。multi_campus=true 时 campuses 必填且至少一项；false 时拒绝非空 campuses。学校及新校区缺省 enabled。
+         */
+        post: operations["createAdminSchool"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/schools/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * updateAdminSchool
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     path `id`；必填 JSON `SchoolUpsertInput`；条件语义及状态转换按 §1、§4。
+         *     学校不存在 `404/9002` → 结构、归属、重复 ID、merge 等字段 `422/9001` → 唯一重名/非合并删除被引用校区/重复停用且无其他变化 `409/9003`；200 `SchoolManageItem`。关多校区锁内原子迁移三表，保留校区并重算该校全部用户展示名；开启多校区、校名及校区名变化重算受影响用户，均按 §1 的认证态分支而不是仅凭 school/campus 非空；日志与改动、展示名重算在同一事务，失败整体回滚。
+         *
+         *     可选 status 省略保留；已停用允许修改其他字段，仅重复停用且无其他修改 409。false→false 省略 campuses 保留既有校区，不得删除保留校区；false→true 必须保留已有校区 ID，原 NULL 的 user/application/product 校区不自动迁移；true→false 必须指定属于本校且在本次提交集合内的 merge_campus_id，原子迁移三表引用、删除其他校区并重算展示名；true→true 删除被引用校区为 409。校名、校区名和开关变化按本人认证态重算：approved 校区有效时拼接、历史 NULL 保持昵称-学校，其余认证态仅昵称，封禁状态独立；错误回滚日志和全部修改。
+         */
+        put: operations["updateAdminSchool"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * listAdminCategories
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     无业务 query；全量含停用，不分页；按 `(sort_order ASC,id ASC)`（沿用现有 C 端排序的候选）。
+         *     200 `CategoryManageItem[]`；管理权限外无该接口自设业务错误。
+         */
+        get: operations["listAdminCategories"];
+        put?: never;
+        /**
+         * createAdminCategory
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     必填 JSON `CategoryUpsertInput`。
+         *     字段 `422/9001` → 名称唯一冲突 `409/9003`；200 `CategoryManageItem`，日志同事务。
+         *
+         *     名称 1–50 字，sort_order 默认 0，status 默认 enabled；全局重名返回 409/9003。
+         */
+        post: operations["createAdminCategory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/categories/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * updateAdminCategory
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     path `id`；必填 JSON `CategoryUpsertInput`；省略 status/sort_order 保留原值。
+         *     不存在 `404/9002` → 字段 `422/9001` → 名称重名或重复停用且无其他修改 `409/9003`；200 `CategoryManageItem`。停用分类不改已有商品引用/展示，公开分类列表不再提供该筛选项。
+         *
+         *     name 必填；status、sort_order 省略保留。停用后仍可修改其他字段，只有重复停用且无其他变化返回 409。
+         */
+        put: operations["updateAdminCategory"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/schools/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * importAdminSchools
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     必填 multipart/form-data 单个 `file` binary，`.csv` 或 `.xlsx`，≤2×1024×1024 bytes；不使用图片上传五件套。详见 §5。
+         *     请求级缺文件/后缀/超大小 `422/9001` + `fields.file` → 文件整体解析失败 `422/6001` → 行级失败作为 200 结果；仅精确学校名唯一冲突转行失败，其他完整性/未知异常整批回滚 `500/9005`。200 `SchoolImportResult`，全失败亦 200；日志同事务。
+         *
+         *     UTF-8 CSV（可带 BOM）或 XLSX 首工作表，表头严格为 学校名称,是否多校区,校区名称；多校区名称用 ; 或 ；分隔。布尔值是/true/1 为真，否/false/0/空为假，其余逐行失败。跳过全空行，最多 1000 数据行（不含表头），最多 10000 单元格；CSV 引号跨行的 row 为结束物理行号。ZIP 成员数 ≤50、单成员 ≤20 MiB、总解压 ≤50 MiB、压缩比 ≥200 拒绝；实体攻击和防护失效 fail closed。缺文件、扩展名或大小错误 422/9001 fields.file；整体不可解析、空数据、错误表头、数据行/单元格超限 422/6001；业务行错误 200 部分成功。仅精确学校名称唯一约束冲突转行失败，其余完整性错误整批 500/9005 回滚。模板由前端静态提供。
+         */
+        post: operations["importAdminSchools"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/stats/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * getAdminStatsOverview
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     无业务 query，全局聚合。
+         *     200 `StatsOverview`；管理权限外无该接口自设业务错误。用户、申请、商品、订单及金额口径见 §4。
+         *
+         *     user_count 包含管理员；approved_count 取用户认证态，pending_review_count 取申请表 pending；product_count 按未删除商品，order_count 所有状态；gmv_total 为当前 paid/completed 金额。
+         */
+        get: operations["getAdminStatsOverview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/stats/trend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * getAdminStatsTrend
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     query `days` 可选 integer，默认 7，最小 1、最大 30；东八区当日向前连续 N 天、升序补零。
+         *     无效 days `422/9001`；200 `StatsTrend`。示例假设东八区当日为 2026-10-29 且 `days=2`。
+         *
+         *     日期为东八区自然日并按创建日归属：订单 D1 创建 D2 支付时，GMV 支付后计 D1，取消后从当前状态快照剔除；new_products 按创建日计，后续软删不回溯。
+         */
+        get: operations["getAdminStatsTrend"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * listAdminLogs
+         * @description 全部管理操作需 Bearer JWT，active admin；黑名单 jti 先返回 1003，再检查 status 2006、tv 1003、角色 1005；跨校、不按学生学校过滤。
+         *     query `target_type`（certification/user/product/school/category/import）、`operator_id`、分页，均可选；`created_at DESC,id DESC`（同值 ID 候选）。
+         *     非法参数 `422/9001`；200 `PaginatedData<AdminLogItem>`；目标和操作者含日志写入时快照/当前引用的区别按 §4。
+         *
+         *     operator 为当前 UserSummary 引用而非快照；target_label 是写入时快照，import 的 target_id 为 0；不提供日志修改删除。
+         */
+        get: operations["listAdminLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/images/order-covers/{order_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 订单私有历史封面
+         * @description Bearer 优先有头不回退 Cookie；JWT、status 再 tv、student/approved、订单成员后才查文件。本人未认证 403/1004；管理员、非参与者、缺单及缺图均 404/9002 相同错误体；不依赖对端状态。GET 原始字节 jpeg/png/webp；HEAD 同授权及状态无体。鉴权后忽略 Range，返回完整 200，不返回 206；忽略条件头、不返回 ETag/Last-Modified/304。全部成功错误 private, no-store、nosniff；禁止静态目录和 token URL。已提交后缺图不以当前图补造。
+         */
+        get: operations["getOrderCover"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1083,6 +1429,297 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description reject 时 reason 必填；approve 可省略。 */
+        CertificationReviewInput: {
+            /** @enum {string} */
+            action: "approve" | "reject";
+            reason?: string;
+        } & ({
+            /** @enum {string} */
+            action: "approve";
+        } | {
+            /** @enum {string} */
+            action: "reject";
+            reason: string;
+        });
+        CertificationAdminItem: {
+            /** Format: int64 */
+            id: number;
+            applicant: components["schemas"]["UserSummary"];
+            school: components["schemas"]["SchoolRef"];
+            /** @description 校区引用。 */
+            campus: {
+                /** Format: int64 */
+                id: number;
+                /** Format: int64 */
+                school_id: number;
+                /** @example 东校区 */
+                name: string;
+            } | null;
+            student_no: string;
+            real_name: string;
+            student_card_image: components["schemas"]["ImageRef"];
+            /** @enum {string} */
+            status: "pending" | "approved" | "rejected";
+            reject_reason: string | null;
+            /** @description 审核人；待审或历史缺失时为 null。 */
+            reviewer: {
+                /** Format: int64 */
+                id: number;
+                /**
+                 * @description approved 且学校有效时昵称-学校；多校区且本人校区确属本校时增加 (校区)。历史 approved 与 campus=NULL 保留认证、显示昵称-学校；unverified/pending/rejected 仅昵称，账号封禁态独立。
+                 * @example 小明-示例大学(东校区)
+                 */
+                display_name: string;
+                nickname: string;
+                /**
+                 * @description 图片引用。实体文件经后端鉴权路由 `GET /api/images/{id}` 访问，
+                 *     不暴露可枚举静态目录；`url` 为同源相对路径，`<img>` 标签经图片
+                 *     Cookie 通道直接可渲染。
+                 */
+                avatar?: {
+                    /** Format: int64 */
+                    id: number;
+                    /**
+                     * @description 鉴权访问路径（同源相对路径）。
+                     * @example /api/images/42
+                     */
+                    url: string;
+                } | null;
+                /**
+                 * @description 信誉分：该用户收到的全部评价评分的算术平均，两位小数；
+                 *     b3 起随评价投产；无评价时为 null（前端展示「暂无」）
+                 *     （FR-ORD-09）。
+                 * @example 4.67
+                 */
+                credit_score?: number | null;
+                auth_status: components["schemas"]["AuthStatus"];
+                role: components["schemas"]["Role"];
+            } | null;
+            /** Format: date-time */
+            reviewed_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        UserStatusInput: {
+            /** @enum {string} */
+            action: "ban" | "unban";
+        };
+        /** @description 管理用户项不含 email、phone 或历史审计状态。order_count 为买卖双方参与的全部状态订单并集，每单去重。 */
+        AdminUserItem: {
+            /** Format: int64 */
+            id: number;
+            username: string;
+            student_no: string;
+            nickname: string;
+            display_name: string;
+            /** @description 学校引用（公开列表与管理场景共用的概要形态）。 */
+            school: {
+                /** Format: int64 */
+                id: number;
+                /** @example 示例大学 */
+                name: string;
+                /** @description 是否多校区；多校区时认证申请必须选择校区。 */
+                multi_campus: boolean;
+            } | null;
+            /** @description 校区引用。 */
+            campus: {
+                /** Format: int64 */
+                id: number;
+                /** Format: int64 */
+                school_id: number;
+                /** @example 东校区 */
+                name: string;
+            } | null;
+            role: components["schemas"]["Role"];
+            auth_status: components["schemas"]["AuthStatus"];
+            status: components["schemas"]["UserAccountStatus"];
+            /** @description 该卖家未删除商品数。 */
+            product_count: number;
+            /** @description 作为买家或卖家参与的全部状态订单并集，每单一次。 */
+            order_count: number;
+            /** Format: date-time */
+            created_at: string;
+        };
+        AdminProductItem: {
+            /** Format: int64 */
+            id: number;
+            title: string;
+            price: number;
+            condition: components["schemas"]["ProductCondition"];
+            status: components["schemas"]["ProductStatus"];
+            moderation_status: components["schemas"]["ModerationStatus"];
+            forced_off: boolean;
+            /** @description pending_payment/paid 活跃订单数。 */
+            active_order_count: number;
+            school: components["schemas"]["SchoolRef"];
+            seller: components["schemas"]["UserSummary"];
+            /**
+             * @description 图片引用。实体文件经后端鉴权路由 `GET /api/images/{id}` 访问，
+             *     不暴露可枚举静态目录；`url` 为同源相对路径，`<img>` 标签经图片
+             *     Cookie 通道直接可渲染。
+             */
+            cover_image: {
+                /** Format: int64 */
+                id: number;
+                /**
+                 * @description 鉴权访问路径（同源相对路径）。
+                 * @example /api/images/42
+                 */
+                url: string;
+            } | null;
+            favorite_count: number;
+            /** Format: date-time */
+            created_at: string;
+        };
+        TakedownInput: {
+            /** @enum {string} */
+            action: "force_off" | "restore" | "dismiss";
+            /** @description force_off 必填且非空；restore/dismiss 可省或为空。 */
+            reason?: string;
+        } & ({
+            /** @enum {string} */
+            action: "force_off";
+            reason: string;
+        } | {
+            /** @enum {string} */
+            action: "restore" | "dismiss";
+        });
+        AdminProductDeleteInput: {
+            reason: string;
+        };
+        /** @description 多校区必填非空 campuses；单校区创建不得传非空集合。PUT 依据原状态保留或替换；true→false 必须提供本校且在提交集合中的 merge_campus_id，其他转换传入为 9001。 */
+        SchoolUpsertInput: {
+            name: string;
+            multi_campus: boolean;
+            /**
+             * @description POST 缺省 enabled；PUT 省略保留原值。
+             * @enum {string}
+             */
+            status?: "enabled" | "disabled";
+            campuses?: {
+                /** Format: int64 */
+                id?: number;
+                name: string;
+                /** @enum {string} */
+                status?: "enabled" | "disabled";
+            }[];
+            /** Format: int64 */
+            merge_campus_id?: number;
+        } & ({
+            /** @enum {boolean} */
+            multi_campus: true;
+            campuses: {
+                /** Format: int64 */
+                id?: number;
+                name: string;
+                /** @enum {string} */
+                status?: "enabled" | "disabled";
+            }[];
+        } | {
+            /** @enum {boolean} */
+            multi_campus: false;
+        });
+        CampusItem: {
+            /** Format: int64 */
+            id: number;
+            name: string;
+            /** @enum {string} */
+            status: "enabled" | "disabled";
+        };
+        SchoolManageItem: {
+            /** Format: int64 */
+            id: number;
+            name: string;
+            multi_campus: boolean;
+            /** @enum {string} */
+            status: "enabled" | "disabled";
+            campuses: components["schemas"]["CampusItem"][];
+        };
+        /** @description success_count + failure_count = total_rows；failures 长度为 failure_count。row 为结束物理行号。 */
+        SchoolImportResult: {
+            total_rows: number;
+            success_count: number;
+            failure_count: number;
+            failures: {
+                row: number;
+                reason: string;
+            }[];
+        };
+        CategoryUpsertInput: {
+            name: string;
+            /** @description POST 默认 0；PUT 省略保留。 */
+            sort_order?: number;
+            /**
+             * @description POST 默认 enabled；PUT 省略保留。
+             * @enum {string}
+             */
+            status?: "enabled" | "disabled";
+        };
+        CategoryManageItem: {
+            /** Format: int64 */
+            id: number;
+            name: string;
+            sort_order: number;
+            /** @enum {string} */
+            status: "enabled" | "disabled";
+            product_count: number;
+            on_sale_count: number;
+            /** Format: date-time */
+            created_at: string;
+        };
+        /** @description 用户含管理员；待审核数统计申请；商品统计未删除；GMV 汇总当前 paid/completed 订单。 */
+        StatsOverview: {
+            user_count: number;
+            approved_count: number;
+            pending_review_count: number;
+            product_count: number;
+            on_sale_count: number;
+            sold_count: number;
+            order_count: number;
+            gmv_total: number;
+            category_distribution: {
+                /** Format: int64 */
+                category_id: number;
+                category_name: string;
+                product_count: number;
+            }[];
+        };
+        /** @description points 长度等于 days，东八区当日向前连续日期升序补零。 */
+        StatsTrend: {
+            days: number;
+            points: components["schemas"]["TrendPoint"][];
+        };
+        /** @description 按创建日归属；GMV 按当前订单状态 paid/completed，后续软删不回溯剔除商品创建数。 */
+        TrendPoint: {
+            /** Format: date */
+            date: string;
+            new_users: number;
+            new_products: number;
+            new_orders: number;
+            gmv: number;
+        };
+        AdminLogItem: {
+            /** Format: int64 */
+            id: number;
+            operator: components["schemas"]["UserSummary"];
+            /** @enum {string} */
+            target_type: "certification" | "user" | "product" | "school" | "category" | "import";
+            /** Format: int64 */
+            target_id: number;
+            target_label: string;
+            /** @enum {string} */
+            action: "approve" | "reject" | "ban" | "unban" | "revoke_cert" | "force_off" | "restore" | "dismiss" | "delete_product" | "school_create" | "school_update" | "category_create" | "category_update" | "import_schools";
+            reason: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        AdminDeletedResult: {
+            /** Format: int64 */
+            id: number;
+            /** @enum {boolean} */
+            deleted: true;
+        };
         /**
          * @description 成功响应外层。`data` 的实际类型由各接口经 `allOf` 覆盖定义；
          *     降级场景在 `data` 内附加 `degraded: true` 与 `degraded_reason`。
@@ -1104,7 +1741,7 @@ export interface components {
             /** @description 面向用户的中文提示。 */
             message: string;
             /** @description 补充信息（如 9001 的字段级错误），无则为 null。 */
-            data?: Record<string, never> | null;
+            data: Record<string, never> | null;
         };
         /**
          * @description 分页数据容器。`items` 元素类型由各列表接口经 `allOf` 覆盖；
@@ -1213,13 +1850,25 @@ export interface components {
             /** Format: int64 */
             id: number;
             /**
-             * @description 展示名。认证通过后固定为「昵称-学校名称」，多校区学校为
-             *     「昵称-学校名称(校区名称)」（FR-USR-10）；未认证为昵称。
+             * @description approved 且学校有效时昵称-学校；多校区且本人校区真实属于本校时增加 (校区)。重开多校区后历史 approved 且 campus=NULL 保持认证与 NULL，昵称-学校；unverified/pending/rejected 仅昵称，banned 与认证态独立。
              * @example 小明-示例大学(东校区)
              */
             display_name: string;
             nickname: string;
-            avatar?: components["schemas"]["ImageRef"] | null;
+            /**
+             * @description 图片引用。实体文件经后端鉴权路由 `GET /api/images/{id}` 访问，
+             *     不暴露可枚举静态目录；`url` 为同源相对路径，`<img>` 标签经图片
+             *     Cookie 通道直接可渲染。
+             */
+            avatar?: {
+                /** Format: int64 */
+                id: number;
+                /**
+                 * @description 鉴权访问路径（同源相对路径）。
+                 * @example /api/images/42
+                 */
+                url: string;
+            } | null;
             /**
              * @description 信誉分：该用户收到的全部评价评分的算术平均，两位小数；
              *     b3 起随评价投产；无评价时为 null（前端展示「暂无」）
@@ -1252,12 +1901,34 @@ export interface components {
             condition: components["schemas"]["ProductCondition"];
             status: components["schemas"]["ProductStatus"];
             /** @description 封面图（图集首图）；无图商品为 null。 */
-            cover?: components["schemas"]["ImageRef"] | null;
+            cover?: {
+                /** Format: int64 */
+                id: number;
+                /**
+                 * @description 鉴权访问路径（同源相对路径）。
+                 * @example /api/images/42
+                 */
+                url: string;
+            } | null;
             /** @description 收藏数。 */
             favorite_count: number;
-            category?: components["schemas"]["CategoryRef"] | null;
+            /** @description 分类引用（全局单级分类）。 */
+            category?: {
+                /** Format: int64 */
+                id: number;
+                /** @example 数码电子 */
+                name: string;
+            } | null;
             seller?: components["schemas"]["UserSummary"];
-            campus?: components["schemas"]["CampusRef"] | null;
+            /** @description 校区引用。 */
+            campus?: {
+                /** Format: int64 */
+                id: number;
+                /** Format: int64 */
+                school_id: number;
+                /** @example 东校区 */
+                name: string;
+            } | null;
             /**
              * Format: date-time
              * @description 发布时间（ISO 8601，+08:00）。
@@ -1302,7 +1973,12 @@ export interface components {
          *     即展示排序）。
          */
         ProductCreateInput: {
-            /** @description 标题（1–50 字符）。 */
+            /**
+             * @description 原始标题按 Unicode 码点计最多 50，仅以固定空白集合判断非空，保存原文；
+             *     空白集为 U+0009–000D、U+001C–001F、U+0020、U+0085、U+00A0、
+             *     U+1680、U+2000–200A、U+2028、U+2029、U+202F、U+205F、U+3000；
+             *     U+FEFF 不在其中。无效 Unicode 返回 422/9001。
+             */
             title: string;
             /** @description 描述（1–2000 字符）。 */
             description: string;
@@ -1344,17 +2020,44 @@ export interface components {
             email: string;
             nickname: string;
             /**
-             * @description 展示名，规则同 UserSummary（FR-USR-10）。
+             * @description approved 且学校有效时昵称-学校；多校区且本人校区真实属于本校时增加 (校区)。重开多校区后历史 approved 且 campus=NULL 保持认证与 NULL，昵称-学校；unverified/pending/rejected 仅昵称，banned 与认证态独立。
              * @example 小张-示例大学(东校区)
              */
             display_name: string;
             /** @description 手机号：1 开头的 11 位纯数字；未设置为 null。 */
             phone?: string | null;
-            avatar?: components["schemas"]["ImageRef"] | null;
+            /**
+             * @description 图片引用。实体文件经后端鉴权路由 `GET /api/images/{id}` 访问，
+             *     不暴露可枚举静态目录；`url` 为同源相对路径，`<img>` 标签经图片
+             *     Cookie 通道直接可渲染。
+             */
+            avatar?: {
+                /** Format: int64 */
+                id: number;
+                /**
+                 * @description 鉴权访问路径（同源相对路径）。
+                 * @example /api/images/42
+                 */
+                url: string;
+            } | null;
             /** @description 认证通过后展示；未认证为 null。 */
-            school?: components["schemas"]["SchoolRef"] | null;
-            /** @description 多校区学校认证通过后展示；未认证 / 单校区为 null。 */
-            campus?: components["schemas"]["CampusRef"] | null;
+            school?: {
+                /** Format: int64 */
+                id: number;
+                /** @example 示例大学 */
+                name: string;
+                /** @description 是否多校区；多校区时认证申请必须选择校区。 */
+                multi_campus: boolean;
+            } | null;
+            /** @description 本人校区；重开多校区的 approved 历史用户可为 null，关多校区合并可保留绑定；新认证多校区必选本校启用校区。 */
+            campus?: {
+                /** Format: int64 */
+                id: number;
+                /** Format: int64 */
+                school_id: number;
+                /** @example 东校区 */
+                name: string;
+            } | null;
             role: components["schemas"]["Role"];
             auth_status: components["schemas"]["AuthStatus"];
             status: components["schemas"]["UserAccountStatus"];
@@ -1381,7 +2084,15 @@ export interface components {
             /** Format: int64 */
             id: number;
             school: components["schemas"]["SchoolRef"];
-            campus?: components["schemas"]["CampusRef"] | null;
+            /** @description 校区引用。 */
+            campus?: {
+                /** Format: int64 */
+                id: number;
+                /** Format: int64 */
+                school_id: number;
+                /** @example 东校区 */
+                name: string;
+            } | null;
             student_no: string;
             real_name: string;
             student_card: components["schemas"]["ImageRef"];
@@ -1481,65 +2192,65 @@ export interface components {
             deal_place?: string;
             /** @description 买家备注（0–200 字符），可空。 */
             buyer_remark?: string;
+            /** @description 买家确认价，JSON number；锁内以精确十进制比较，不匹配要求刷新重确认。 */
+            expected_price: number;
         };
-        /**
-         * @description 订单概要：订单列表条目与订单详情公共形态；`product` 为订单语境
-         *     商品快照（实时关联查询，不走商品可见性矩阵，sold 可见）。
-         */
+        /** @description 仅本人角色和订单商品不可变快照，不含对端身份或商品链接。 */
         OrderSummary: {
             /** Format: int64 */
             id: number;
-            /**
-             * @description 订单号（ORD + yyyyMMddHHMMSS + 6 位随机大写十六进制）。
-             * @example ORD20261025103000A1B2C3
-             */
             order_no: string;
             status: components["schemas"]["OrderStatus"];
-            /**
-             * @description 订单金额（元）；下单时商品 price 快照，两位小数（落库 DECIMAL(10,2)）。
-             * @example 199
-             */
             amount: number;
-            /** @description 商品快照（sold 可见；商品已删除为 null）。 */
-            product: components["schemas"]["ProductSummary"] | null;
-            buyer: components["schemas"]["UserSummary"];
-            seller: components["schemas"]["UserSummary"];
-            /**
-             * Format: date-time
-             * @description 下单时间（ISO 8601，+08:00）。
-             */
+            /** Format: date-time */
             created_at: string;
+            /** @enum {string} */
+            viewer_role: "buyer" | "seller";
+            product: components["schemas"]["OrderProductSnapshot"];
         };
-        /**
-         * @description 订单详情完整形态（继承 OrderSummary 全字段）：订单详情页与下单 /
-         *     完成 / 取消成功响应共用。
-         */
-        OrderDetail: components["schemas"]["OrderSummary"] & {
-            /** @description 线下面交地点；未填写为 null。 */
-            deal_place?: string | null;
-            /** @description 买家备注；未填写为 null。 */
-            buyer_remark?: string | null;
+        /** @description 订单参与者匿名视图。 */
+        OrderDetail: {
+            /** Format: int64 */
+            id: number;
+            order_no: string;
+            status: components["schemas"]["OrderStatus"];
+            amount: number;
+            /** Format: date-time */
+            created_at: string;
+            /** @enum {string} */
+            viewer_role: "buyer" | "seller";
+            product: components["schemas"]["OrderProductSnapshot"];
+            deal_place: string | null;
+            buyer_remark: string | null;
             /**
              * Format: date-time
-             * @description 支付截止时间（下单 + 30 分钟），待支付时展示；超时即可能被定时任务关闭。
+             * @description 配置派生，可能随配置变化，并非持久历史事实。
              */
-            pay_deadline?: string | null;
-            /** @description 状态时间线（含下单首条 null → pending_payment 与每次流转）。 */
+            pay_deadline: string | null;
             timeline: components["schemas"]["OrderStatusLogItem"][];
-            /** @description 支付记录；未发起支付为 null。 */
-            payment?: {
+            payment: {
                 channel: components["schemas"]["PaymentChannel"];
                 status: components["schemas"]["PaymentStatus"];
-                /** @description 模拟支付流水号。 */
                 transaction_no: string;
-                /**
-                 * Format: date-time
-                 * @description 支付完成时间；pending 为 null。
-                 */
-                paid_at?: string | null;
+                /** Format: date-time */
+                paid_at: string | null;
             } | null;
-            /** @description 买家评价；已评价时内嵌，前端据此隐藏评价入口。 */
-            review?: components["schemas"]["ReviewItem"] | null;
+            /** @description 标题仅取订单快照，旧单 null；不包含商品 ID 或评价者身份。 */
+            review: {
+                /** Format: int64 */
+                id: number;
+                /** Format: int64 */
+                order_id: number;
+                rating: number;
+                content: string | null;
+                reviewer: components["schemas"]["OrderActor"] & {
+                    /** @enum {string} */
+                    label?: "买家";
+                };
+                /** Format: date-time */
+                created_at: string;
+                product_title: string | null;
+            } | null;
         };
         /** @description 发起模拟支付请求体；可省略（channel 缺省 wechat）。 */
         PayIntentInput: {
@@ -1596,7 +2307,7 @@ export interface components {
             /** @description 评价内容（0–500 字符），可空。 */
             content?: string;
         };
-        /** @description 评价条目（订单详情内嵌与用户主页评价列表共用形态）。 */
+        /** @description 历史兼容组件；订单及公开评价响应均不再引用此形态。 */
         ReviewItem: {
             /** Format: int64 */
             id: number;
@@ -1647,13 +2358,26 @@ export interface components {
             /** Format: int64 */
             id: number;
             /**
-             * @description 展示名，规则同 UserSummary（FR-USR-10）。
+             * @description approved 且学校有效时昵称-学校；多校区且本人校区真实属于本校时增加 (校区)。重开多校区后历史 approved 且 campus=NULL 保持认证与 NULL，昵称-学校；unverified/pending/rejected 仅昵称，banned 与认证态独立。
              * @example 小明-示例大学(东校区)
              */
             display_name: string;
             /** @example 小明 */
             nickname: string;
-            avatar?: components["schemas"]["ImageRef"] | null;
+            /**
+             * @description 图片引用。实体文件经后端鉴权路由 `GET /api/images/{id}` 访问，
+             *     不暴露可枚举静态目录；`url` 为同源相对路径，`<img>` 标签经图片
+             *     Cookie 通道直接可渲染。
+             */
+            avatar?: {
+                /** Format: int64 */
+                id: number;
+                /**
+                 * @description 鉴权访问路径（同源相对路径）。
+                 * @example /api/images/42
+                 */
+                url: string;
+            } | null;
             /**
              * @description 信誉分；无评价时为 null（前端展示「暂无」）。
              * @example 4.5
@@ -1663,21 +2387,21 @@ export interface components {
             /** @description 该用户在售（on_sale）商品数（命中 idx_seller_status）。 */
             on_sale_count: number;
         };
-        /** @description 订单状态流水条目（详情时间线；每次流转写入一条）。 */
+        /** @description 按 (created_at,id) 升序；新旧流水 operator.label 恒为操作方不可确定。 */
         OrderStatusLogItem: {
-            /** @description 流转前状态；下单首条为 null。 */
-            from_status: components["schemas"]["OrderStatus"] | null;
+            /** @enum {string|null} */
+            from_status: "pending_payment" | "paid" | "completed" | "cancelled" | "closed" | null;
             to_status: components["schemas"]["OrderStatus"];
-            operator: components["schemas"]["UserSummary"];
-            /** @description 流转备注（如「创建订单，锁定商品」「支付超时自动关闭」）。 */
-            note: string;
-            /**
-             * Format: date-time
-             * @description 流转时间（ISO 8601，+08:00）。
-             */
+            operator: components["schemas"]["OrderActor"] & {
+                /** @enum {string} */
+                label?: "操作方不可确定";
+            };
+            /** @enum {string} */
+            note: "订单状态已更新";
+            /** Format: date-time */
             created_at: string;
         };
-        /** @description 创建 / 复用会话请求体（幂等：同一对用户已存在会话直接复用返回）。 */
+        /** @description 用户对唯一；仅当前可用会话复用，墓碑或暂停不复用或新建。 */
         ConversationCreateInput: {
             /**
              * Format: int64
@@ -1689,7 +2413,7 @@ export interface components {
         };
         /**
          * @description 会话列表「最后一条消息」摘要；字段与 WebSocket `message:new`
-         *     载荷逐一对齐（websocket-事件.md v0.2.0）。
+         *     载荷逐一对齐（websocket-事件.md v0.3.0）。
          */
         ChatMessagePreview: {
             /** Format: int64 */
@@ -1700,7 +2424,15 @@ export interface components {
             /** @description 文本消息为原文（1–2000 字符）；图片消息为 null（图片走 image 字段）。 */
             content: string | null;
             /** @description 图片消息携带的图片引用（`<img>` 经图片 Cookie 通道可渲染）；文本消息为 null。 */
-            image?: components["schemas"]["ImageRef"] | null;
+            image?: {
+                /** Format: int64 */
+                id: number;
+                /**
+                 * @description 鉴权访问路径（同源相对路径）。
+                 * @example /api/images/42
+                 */
+                url: string;
+            } | null;
             /**
              * Format: date-time
              * @description 发送时间（ISO 8601，+08:00）。
@@ -1713,7 +2445,30 @@ export interface components {
             id: number;
             peer: components["schemas"]["UserSummary"];
             /** @description 尚无消息的空会话为 null（发起后未发消息场景）。 */
-            last_message?: components["schemas"]["ChatMessagePreview"] | null;
+            last_message?: {
+                /** Format: int64 */
+                message_id: number;
+                /** Format: int64 */
+                sender_id: number;
+                content_type: components["schemas"]["ChatContentType"];
+                /** @description 文本消息为原文（1–2000 字符）；图片消息为 null（图片走 image 字段）。 */
+                content: string | null;
+                /** @description 图片消息携带的图片引用（`<img>` 经图片 Cookie 通道可渲染）；文本消息为 null。 */
+                image?: {
+                    /** Format: int64 */
+                    id: number;
+                    /**
+                     * @description 鉴权访问路径（同源相对路径）。
+                     * @example /api/images/42
+                     */
+                    url: string;
+                } | null;
+                /**
+                 * Format: date-time
+                 * @description 发送时间（ISO 8601，+08:00）。
+                 */
+                created_at: string;
+            } | null;
             /** @description 查看者本人作为接收方的未读数（Redis 聊天库 meta 优先，回源 MySQL COUNT）。 */
             unread_count: number;
             /**
@@ -1741,7 +2496,15 @@ export interface components {
             /** @description 文本消息为原文（1–2000 字符）；图片消息为 null（图片走 image 字段）。 */
             content?: string | null;
             /** @description 图片消息携带的图片引用（`<img>` 经图片 Cookie 通道可渲染）；文本消息为 null。 */
-            image?: components["schemas"]["ImageRef"] | null;
+            image?: {
+                /** Format: int64 */
+                id: number;
+                /**
+                 * @description 鉴权访问路径（同源相对路径）。
+                 * @example /api/images/42
+                 */
+                url: string;
+            } | null;
             /**
              * Format: date-time
              * @description 发送时间（ISO 8601，+08:00）。
@@ -1820,6 +2583,62 @@ export interface components {
          * @enum {string}
          */
         ChatContentType: "text" | "image";
+        OrderActor: {
+            /** @enum {string} */
+            label: "买家" | "卖家" | "系统" | "操作方不可确定";
+        };
+        /** @description available 时 title、condition、cover 均非空，封面为订单私有 URL；升级前旧订单 unavailable 且三项为 null，不回填。 */
+        OrderProductSnapshot: {
+            /** @enum {string} */
+            snapshot_state: "available" | "unavailable";
+            title: string | null;
+            /** @enum {string|null} */
+            condition: "brand_new" | "as_new" | "excellent" | "good" | "fair" | null;
+            cover: {
+                url: string;
+            } | null;
+        } & ({
+            /** @enum {string} */
+            snapshot_state?: "available";
+            title?: string;
+            condition?: components["schemas"]["ProductCondition"];
+            cover?: {
+                url: string;
+            };
+        } | {
+            /** @enum {string} */
+            snapshot_state?: "unavailable";
+            /** @enum {string|null} */
+            title?: null;
+            /** @enum {string|null} */
+            condition?: null;
+            /** @enum {object|null} */
+            cover?: never | null;
+        });
+        /** @description 标题仅取订单快照，旧单 null；不包含商品 ID 或评价者身份。 */
+        OrderReview: {
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            order_id: number;
+            rating: number;
+            content: string | null;
+            reviewer: components["schemas"]["OrderActor"] & {
+                /** @enum {string} */
+                label?: "买家";
+            };
+            /** Format: date-time */
+            created_at: string;
+            product_title: string | null;
+        };
+        PublicReviewItem: {
+            rating: number;
+            content: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** @enum {string} */
+            reviewer: "买家";
+        };
     };
     responses: {
         /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
@@ -1838,11 +2657,7 @@ export interface components {
                 "application/json": components["schemas"]["ErrorEnvelope"];
             };
         };
-        /**
-         * @description 鉴权通过后的准入校验未通过（code 1004 / 1005）。具体准入语义
-         *     （校园认证准入线、角色限制等）随域而异，以各接口 `description`
-         *     为准，本共享组件不绑定单一语境。
-         */
+        /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
         Forbidden: {
             headers: {
                 [name: string]: unknown;
@@ -2294,7 +3109,7 @@ export interface operations {
                      */
                     "application/json": components["schemas"]["SuccessEnvelope"] & {
                         /** @description 固定为 null。 */
-                        data?: unknown;
+                        data?: Record<string, never> | null;
                     };
                 };
             };
@@ -2363,7 +3178,31 @@ export interface operations {
                     };
                 };
             };
-            401: components["responses"]["Unauthorized"];
+            /** @description 令牌无效、过期或失效。 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 未命中黑名单且账号被封禁。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 2006,
+                     *       "message": "账号已被封禁",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     updateMyProfile: {
@@ -2468,7 +3307,7 @@ export interface operations {
                      */
                     "application/json": components["schemas"]["SuccessEnvelope"] & {
                         /** @description 固定为 null。 */
-                        data?: unknown;
+                        data?: Record<string, never> | null;
                     };
                 };
             };
@@ -2777,6 +3616,11 @@ export interface operations {
             /** @description 图片实体二进制（不走统一响应体 envelope）。 */
             200: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -2786,6 +3630,22 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            /** @description 账号已被封禁（2006）。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 2006,
+                     *       "message": "账号已被封禁",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             404: components["responses"]["NotFound"];
         };
     };
@@ -3182,7 +4042,10 @@ export interface operations {
     };
     getProductDetail: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 只能出现一次；授权和商品可见性判定优先。 */
+                fresh?: "true" | "false";
+            };
             header?: never;
             path: {
                 /** @description 商品 id。 */
@@ -3195,6 +4058,11 @@ export interface operations {
             /** @description 商品详情（含 is_favorited / view_count / 图集）。 */
             200: {
                 headers: {
+                    /**
+                     * @description 含任意 fresh 参数时为 private, no-store；无参数沿用原规则。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3257,11 +4125,56 @@ export interface operations {
                     };
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
+            401: {
+                headers: {
+                    /**
+                     * @description 含任意 fresh 参数时为 private, no-store；无参数沿用原规则。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1002,
+                     *       "message": "登录已过期，请重新登录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
+            403: {
+                headers: {
+                    /**
+                     * @description 含任意 fresh 参数时为 private, no-store；无参数沿用原规则。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1004,
+                     *       "message": "请先完成校园认证",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description 商品不存在、非本校或无权访问（code 9002；不区分，防探测）。 */
             404: {
                 headers: {
+                    /**
+                     * @description 含任意 fresh 参数时为 private, no-store；无参数沿用原规则。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3270,6 +4183,31 @@ export interface operations {
                      *       "code": 9002,
                      *       "message": "商品不存在",
                      *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description fresh 非法或重复。 */
+            422: {
+                headers: {
+                    /**
+                     * @description 含任意 fresh 参数时为 private, no-store；无参数沿用原规则。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "fresh": "fresh 须为 true 或 false 且只能出现一次"
+                     *         }
+                     *       }
                      *     }
                      */
                     "application/json": components["schemas"]["ErrorEnvelope"];
@@ -3411,14 +4349,14 @@ export interface operations {
                      */
                     "application/json": components["schemas"]["SuccessEnvelope"] & {
                         /** @description 固定为 null。 */
-                        data?: unknown;
+                        data?: Record<string, never> | null;
                     };
                 };
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            /** @description 商品状态不允许删除（code 3001；仅 on_sale / off_sale 可删）。 */
+            /** @description 商品状态或活跃订单使删除不允许（3001 或 9003）。 */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3877,6 +4815,11 @@ export interface operations {
             /** @description 订单分页列表（created_at 倒序）。 */
             200: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3891,56 +4834,35 @@ export interface operations {
                      *             "order_no": "ORD20261025103000A1B2C3",
                      *             "status": "pending_payment",
                      *             "amount": 199,
+                     *             "created_at": "2026-10-25T10:30:00+08:00",
+                     *             "viewer_role": "buyer",
                      *             "product": {
-                     *               "id": 101,
+                     *               "snapshot_state": "available",
                      *               "title": "罗技 K845 机械键盘",
-                     *               "price": 199,
-                     *               "original_price": 399,
                      *               "condition": "excellent",
-                     *               "status": "trading",
                      *               "cover": {
-                     *                 "id": 42,
-                     *                 "url": "/api/images/42"
-                     *               },
-                     *               "favorite_count": 3,
-                     *               "category": {
-                     *                 "id": 1,
-                     *                 "name": "数码电子"
-                     *               },
-                     *               "seller": {
-                     *                 "id": 2,
-                     *                 "display_name": "小明-示例大学(东校区)",
-                     *                 "nickname": "小明",
-                     *                 "auth_status": "approved",
-                     *                 "role": "student"
-                     *               },
-                     *               "campus": {
-                     *                 "id": 1,
-                     *                 "school_id": 1,
-                     *                 "name": "东校区"
-                     *               },
-                     *               "created_at": "2026-10-21T10:00:00+08:00"
-                     *             },
-                     *             "buyer": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
-                     *             },
-                     *             "seller": {
-                     *               "id": 2,
-                     *               "display_name": "小明-示例大学(东校区)",
-                     *               "nickname": "小明",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
-                     *             },
-                     *             "created_at": "2026-10-25T10:30:00+08:00"
+                     *                 "url": "/api/images/order-covers/1001"
+                     *               }
+                     *             }
+                     *           },
+                     *           {
+                     *             "id": 12,
+                     *             "order_no": "ORD20261025103000A1B2C4",
+                     *             "status": "pending_payment",
+                     *             "amount": 199,
+                     *             "created_at": "2026-10-25T10:30:00+08:00",
+                     *             "viewer_role": "buyer",
+                     *             "product": {
+                     *               "snapshot_state": "unavailable",
+                     *               "title": null,
+                     *               "condition": null,
+                     *               "cover": null
+                     *             }
                      *           }
                      *         ],
                      *         "page": 1,
                      *         "page_size": 20,
-                     *         "total": 1,
+                     *         "total": 2,
                      *         "pages": 1
                      *       }
                      *     }
@@ -3952,11 +4874,56 @@ export interface operations {
                     };
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
+            401: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1002,
+                     *       "message": "登录已过期，请重新登录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
+            403: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1004,
+                     *       "message": "请先完成校园认证",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description 管理员无交易能力（code 9003）。 */
             409: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3973,6 +4940,11 @@ export interface operations {
             /** @description 查询参数无效（code 9001；role / status 取值非法等）。 */
             422: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4005,7 +4977,8 @@ export interface operations {
                  * @example {
                  *       "product_id": 101,
                  *       "deal_place": "东校区图书馆北侧单车棚",
-                 *       "buyer_remark": "周末中午方便线下交易"
+                 *       "buyer_remark": "周末中午方便线下交易",
+                 *       "expected_price": 199
                  *     }
                  */
                 "application/json": components["schemas"]["OrderCreateInput"];
@@ -4015,6 +4988,11 @@ export interface operations {
             /** @description 下单成功，返回订单详情（status = pending_payment，商品已锁定为 trading）。 */
             200: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4027,49 +5005,15 @@ export interface operations {
                      *         "order_no": "ORD20261025103000A1B2C3",
                      *         "status": "pending_payment",
                      *         "amount": 199,
+                     *         "created_at": "2026-10-25T10:30:00+08:00",
+                     *         "viewer_role": "buyer",
                      *         "product": {
-                     *           "id": 101,
+                     *           "snapshot_state": "available",
                      *           "title": "罗技 K845 机械键盘",
-                     *           "price": 199,
-                     *           "original_price": 399,
                      *           "condition": "excellent",
-                     *           "status": "trading",
                      *           "cover": {
-                     *             "id": 42,
-                     *             "url": "/api/images/42"
-                     *           },
-                     *           "favorite_count": 3,
-                     *           "category": {
-                     *             "id": 1,
-                     *             "name": "数码电子"
-                     *           },
-                     *           "seller": {
-                     *             "id": 2,
-                     *             "display_name": "小明-示例大学(东校区)",
-                     *             "nickname": "小明",
-                     *             "auth_status": "approved",
-                     *             "role": "student"
-                     *           },
-                     *           "campus": {
-                     *             "id": 1,
-                     *             "school_id": 1,
-                     *             "name": "东校区"
-                     *           },
-                     *           "created_at": "2026-10-21T10:00:00+08:00"
-                     *         },
-                     *         "buyer": {
-                     *           "id": 1,
-                     *           "display_name": "小张-示例大学(东校区)",
-                     *           "nickname": "小张",
-                     *           "auth_status": "approved",
-                     *           "role": "student"
-                     *         },
-                     *         "seller": {
-                     *           "id": 2,
-                     *           "display_name": "小明-示例大学(东校区)",
-                     *           "nickname": "小明",
-                     *           "auth_status": "approved",
-                     *           "role": "student"
+                     *             "url": "/api/images/order-covers/1001"
+                     *           }
                      *         },
                      *         "deal_place": "东校区图书馆北侧单车棚",
                      *         "buyer_remark": "周末中午方便线下交易",
@@ -4079,19 +5023,14 @@ export interface operations {
                      *             "from_status": null,
                      *             "to_status": "pending_payment",
                      *             "operator": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
+                     *               "label": "操作方不可确定"
                      *             },
-                     *             "note": "创建订单，锁定商品",
+                     *             "note": "订单状态已更新",
                      *             "created_at": "2026-10-25T10:30:00+08:00"
                      *           }
                      *         ],
                      *         "payment": null,
-                     *         "review": null,
-                     *         "created_at": "2026-10-25T10:30:00+08:00"
+                     *         "review": null
                      *       }
                      *     }
                      */
@@ -4100,11 +5039,56 @@ export interface operations {
                     };
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
+            401: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1002,
+                     *       "message": "登录已过期，请重新登录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
+            403: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1004,
+                     *       "message": "请先完成校园认证",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description 商品不存在或非本校（code 9002；防探测）。 */
             404: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4118,18 +5102,28 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description 商品状态不允许下单（code 3001）、自家商品或管理员无交易能力（code 9003）。 */
+            /** @description 商品状态不允许下单（code 3001）；自购或管理员无交易能力为 9003。确认价格变化为 9003「商品价格已变化，请刷新后重新确认」；MySQL 1213/1205 回滚为 9003「系统繁忙，请稍后重试」，不是变价。 */
             409: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description 字段校验失败（code 9001；data.fields 字段级错误）。 */
+            /** @description 确认价或字段无效。 */
             422: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4139,9 +5133,30 @@ export interface operations {
                      *       "message": "参数校验失败",
                      *       "data": {
                      *         "fields": {
-                     *           "deal_place": "交易地点不得超过 50 字符"
+                     *           "expected_price": "请提供有效的确认价格"
                      *         }
                      *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 商品图片不可用。 */
+            503: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9004,
+                     *       "message": "商品图片暂不可用，请稍后重试",
+                     *       "data": null
                      *     }
                      */
                     "application/json": components["schemas"]["ErrorEnvelope"];
@@ -4164,6 +5179,11 @@ export interface operations {
             /** @description 订单详情（含状态时间线与支付记录）。 */
             200: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4176,50 +5196,15 @@ export interface operations {
                      *         "order_no": "ORD20261025103000A1B2C3",
                      *         "status": "paid",
                      *         "amount": 199,
+                     *         "created_at": "2026-10-25T10:30:00+08:00",
+                     *         "viewer_role": "buyer",
                      *         "product": {
-                     *           "id": 101,
+                     *           "snapshot_state": "available",
                      *           "title": "罗技 K845 机械键盘",
-                     *           "price": 199,
-                     *           "original_price": 399,
                      *           "condition": "excellent",
-                     *           "status": "trading",
                      *           "cover": {
-                     *             "id": 42,
-                     *             "url": "/api/images/42"
-                     *           },
-                     *           "favorite_count": 3,
-                     *           "category": {
-                     *             "id": 1,
-                     *             "name": "数码电子"
-                     *           },
-                     *           "seller": {
-                     *             "id": 2,
-                     *             "display_name": "小明-示例大学(东校区)",
-                     *             "nickname": "小明",
-                     *             "auth_status": "approved",
-                     *             "role": "student"
-                     *           },
-                     *           "campus": {
-                     *             "id": 1,
-                     *             "school_id": 1,
-                     *             "name": "东校区"
-                     *           },
-                     *           "created_at": "2026-10-21T10:00:00+08:00"
-                     *         },
-                     *         "buyer": {
-                     *           "id": 1,
-                     *           "display_name": "小张-示例大学(东校区)",
-                     *           "nickname": "小张",
-                     *           "auth_status": "approved",
-                     *           "role": "student"
-                     *         },
-                     *         "seller": {
-                     *           "id": 2,
-                     *           "display_name": "小明-示例大学(东校区)",
-                     *           "nickname": "小明",
-                     *           "auth_status": "approved",
-                     *           "role": "student",
-                     *           "credit_score": 4.5
+                     *             "url": "/api/images/order-covers/1001"
+                     *           }
                      *         },
                      *         "deal_place": "东校区图书馆北侧单车棚",
                      *         "buyer_remark": "周末中午方便线下交易",
@@ -4229,26 +5214,18 @@ export interface operations {
                      *             "from_status": null,
                      *             "to_status": "pending_payment",
                      *             "operator": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
+                     *               "label": "操作方不可确定"
                      *             },
-                     *             "note": "创建订单，锁定商品",
+                     *             "note": "订单状态已更新",
                      *             "created_at": "2026-10-25T10:30:00+08:00"
                      *           },
                      *           {
                      *             "from_status": "pending_payment",
                      *             "to_status": "paid",
                      *             "operator": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
+                     *               "label": "操作方不可确定"
                      *             },
-                     *             "note": "模拟支付成功",
+                     *             "note": "订单状态已更新",
                      *             "created_at": "2026-10-25T10:35:12+08:00"
                      *           }
                      *         ],
@@ -4258,8 +5235,7 @@ export interface operations {
                      *           "transaction_no": "PAY20261025103512K4M5N6",
                      *           "paid_at": "2026-10-25T10:35:12+08:00"
                      *         },
-                     *         "review": null,
-                     *         "created_at": "2026-10-25T10:30:00+08:00"
+                     *         "review": null
                      *       }
                      *     }
                      */
@@ -4268,11 +5244,56 @@ export interface operations {
                     };
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
+            401: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1002,
+                     *       "message": "登录已过期，请重新登录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
+            403: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1004,
+                     *       "message": "请先完成校园认证",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description 订单不存在或非买卖双方（code 9002；防探测）。 */
             404: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4289,6 +5310,11 @@ export interface operations {
             /** @description 管理员无交易能力（code 9003）。 */
             409: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4368,7 +5394,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description 订单状态不允许发起支付或管理员无交易能力（code 9003）。 */
+            /** @description 本人已认证但不在订单学校、对端未认证或不在订单学校、订单状态冲突、管理员无交易能力及 MySQL 1213/1205 回滚均为 code 9003，统一文案「订单当前不可操作，请稍后刷新重试」，不透露对端状态；本人未认证先返回 403/1004。 */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4414,6 +5440,11 @@ export interface operations {
             /** @description 支付状态（恒为 paid；首查即推进，复访幂等）。 */
             200: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4452,7 +5483,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description 未发起支付、订单状态不允许或管理员无交易能力（code 9003）。 */
+            /** @description 未发起支付属状态冲突。本人已认证但不在订单学校、对端未认证或不在订单学校、订单状态冲突、管理员无交易能力及 MySQL 1213/1205 回滚均为 code 9003，统一文案「订单当前不可操作，请稍后刷新重试」，不透露对端状态；本人未认证先返回 403/1004。 */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4478,6 +5509,11 @@ export interface operations {
             /** @description 确认成功，返回订单详情（status = completed，商品已售）。 */
             200: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4490,50 +5526,15 @@ export interface operations {
                      *         "order_no": "ORD20261025103000A1B2C3",
                      *         "status": "completed",
                      *         "amount": 199,
+                     *         "created_at": "2026-10-25T10:30:00+08:00",
+                     *         "viewer_role": "buyer",
                      *         "product": {
-                     *           "id": 101,
+                     *           "snapshot_state": "available",
                      *           "title": "罗技 K845 机械键盘",
-                     *           "price": 199,
-                     *           "original_price": 399,
                      *           "condition": "excellent",
-                     *           "status": "sold",
                      *           "cover": {
-                     *             "id": 42,
-                     *             "url": "/api/images/42"
-                     *           },
-                     *           "favorite_count": 3,
-                     *           "category": {
-                     *             "id": 1,
-                     *             "name": "数码电子"
-                     *           },
-                     *           "seller": {
-                     *             "id": 2,
-                     *             "display_name": "小明-示例大学(东校区)",
-                     *             "nickname": "小明",
-                     *             "auth_status": "approved",
-                     *             "role": "student"
-                     *           },
-                     *           "campus": {
-                     *             "id": 1,
-                     *             "school_id": 1,
-                     *             "name": "东校区"
-                     *           },
-                     *           "created_at": "2026-10-21T10:00:00+08:00"
-                     *         },
-                     *         "buyer": {
-                     *           "id": 1,
-                     *           "display_name": "小张-示例大学(东校区)",
-                     *           "nickname": "小张",
-                     *           "auth_status": "approved",
-                     *           "role": "student"
-                     *         },
-                     *         "seller": {
-                     *           "id": 2,
-                     *           "display_name": "小明-示例大学(东校区)",
-                     *           "nickname": "小明",
-                     *           "auth_status": "approved",
-                     *           "role": "student",
-                     *           "credit_score": 4.5
+                     *             "url": "/api/images/order-covers/1001"
+                     *           }
                      *         },
                      *         "deal_place": "东校区图书馆北侧单车棚",
                      *         "buyer_remark": "周末中午方便线下交易",
@@ -4543,39 +5544,27 @@ export interface operations {
                      *             "from_status": null,
                      *             "to_status": "pending_payment",
                      *             "operator": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
+                     *               "label": "操作方不可确定"
                      *             },
-                     *             "note": "创建订单，锁定商品",
+                     *             "note": "订单状态已更新",
                      *             "created_at": "2026-10-25T10:30:00+08:00"
                      *           },
                      *           {
                      *             "from_status": "pending_payment",
                      *             "to_status": "paid",
                      *             "operator": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
+                     *               "label": "操作方不可确定"
                      *             },
-                     *             "note": "模拟支付成功",
+                     *             "note": "订单状态已更新",
                      *             "created_at": "2026-10-25T10:35:12+08:00"
                      *           },
                      *           {
                      *             "from_status": "paid",
                      *             "to_status": "completed",
                      *             "operator": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
+                     *               "label": "操作方不可确定"
                      *             },
-                     *             "note": "买家确认交易完成",
+                     *             "note": "订单状态已更新",
                      *             "created_at": "2026-10-25T12:00:00+08:00"
                      *           }
                      *         ],
@@ -4585,8 +5574,7 @@ export interface operations {
                      *           "transaction_no": "PAY20261025103512K4M5N6",
                      *           "paid_at": "2026-10-25T10:35:12+08:00"
                      *         },
-                     *         "review": null,
-                     *         "created_at": "2026-10-25T10:30:00+08:00"
+                     *         "review": null
                      *       }
                      *     }
                      */
@@ -4595,11 +5583,56 @@ export interface operations {
                     };
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
+            401: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1002,
+                     *       "message": "登录已过期，请重新登录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
+            403: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1004,
+                     *       "message": "请先完成校园认证",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description 订单不存在或非买家（code 9002；防探测）。 */
             404: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4613,9 +5646,14 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description 订单状态不允许确认完成或管理员无交易能力（code 9003）。 */
+            /** @description 本人已认证但不在订单学校、对端未认证或不在订单学校、订单状态冲突、管理员无交易能力及 MySQL 1213/1205 回滚均为 code 9003，统一文案「订单当前不可操作，请稍后刷新重试」，不透露对端状态；本人未认证先返回 403/1004。 */
             409: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4636,9 +5674,14 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description 取消成功，返回订单详情（商品已回架；已支付协商取消时支付记录置 refunded）。 */
+            /** @description 取消成功；商品按卖家认证、所属学校与处置条件决定是否回架。 */
             200: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4651,50 +5694,15 @@ export interface operations {
                      *         "order_no": "ORD20261025103000A1B2C3",
                      *         "status": "cancelled",
                      *         "amount": 199,
+                     *         "created_at": "2026-10-25T10:30:00+08:00",
+                     *         "viewer_role": "buyer",
                      *         "product": {
-                     *           "id": 101,
+                     *           "snapshot_state": "available",
                      *           "title": "罗技 K845 机械键盘",
-                     *           "price": 199,
-                     *           "original_price": 399,
                      *           "condition": "excellent",
-                     *           "status": "on_sale",
                      *           "cover": {
-                     *             "id": 42,
-                     *             "url": "/api/images/42"
-                     *           },
-                     *           "favorite_count": 3,
-                     *           "category": {
-                     *             "id": 1,
-                     *             "name": "数码电子"
-                     *           },
-                     *           "seller": {
-                     *             "id": 2,
-                     *             "display_name": "小明-示例大学(东校区)",
-                     *             "nickname": "小明",
-                     *             "auth_status": "approved",
-                     *             "role": "student"
-                     *           },
-                     *           "campus": {
-                     *             "id": 1,
-                     *             "school_id": 1,
-                     *             "name": "东校区"
-                     *           },
-                     *           "created_at": "2026-10-21T10:00:00+08:00"
-                     *         },
-                     *         "buyer": {
-                     *           "id": 1,
-                     *           "display_name": "小张-示例大学(东校区)",
-                     *           "nickname": "小张",
-                     *           "auth_status": "approved",
-                     *           "role": "student"
-                     *         },
-                     *         "seller": {
-                     *           "id": 2,
-                     *           "display_name": "小明-示例大学(东校区)",
-                     *           "nickname": "小明",
-                     *           "auth_status": "approved",
-                     *           "role": "student",
-                     *           "credit_score": 4.5
+                     *             "url": "/api/images/order-covers/1001"
+                     *           }
                      *         },
                      *         "deal_place": "东校区图书馆北侧单车棚",
                      *         "buyer_remark": "周末中午方便线下交易",
@@ -4704,39 +5712,27 @@ export interface operations {
                      *             "from_status": null,
                      *             "to_status": "pending_payment",
                      *             "operator": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
+                     *               "label": "操作方不可确定"
                      *             },
-                     *             "note": "创建订单，锁定商品",
+                     *             "note": "订单状态已更新",
                      *             "created_at": "2026-10-25T10:30:00+08:00"
                      *           },
                      *           {
                      *             "from_status": "pending_payment",
                      *             "to_status": "paid",
                      *             "operator": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
+                     *               "label": "操作方不可确定"
                      *             },
-                     *             "note": "模拟支付成功",
+                     *             "note": "订单状态已更新",
                      *             "created_at": "2026-10-25T10:35:12+08:00"
                      *           },
                      *           {
                      *             "from_status": "paid",
                      *             "to_status": "cancelled",
                      *             "operator": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
+                     *               "label": "操作方不可确定"
                      *             },
-                     *             "note": "协商取消，支付退款，商品重新上架",
+                     *             "note": "订单状态已更新",
                      *             "created_at": "2026-10-25T11:30:00+08:00"
                      *           }
                      *         ],
@@ -4746,8 +5742,7 @@ export interface operations {
                      *           "transaction_no": "PAY20261025103512K4M5N6",
                      *           "paid_at": "2026-10-25T10:35:12+08:00"
                      *         },
-                     *         "review": null,
-                     *         "created_at": "2026-10-25T10:30:00+08:00"
+                     *         "review": null
                      *       }
                      *     }
                      */
@@ -4756,11 +5751,56 @@ export interface operations {
                     };
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
+            401: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1002,
+                     *       "message": "登录已过期，请重新登录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
+            403: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1004,
+                     *       "message": "请先完成校园认证",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description 订单不存在或非买家（code 9002；防探测）。 */
             404: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4774,9 +5814,14 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description 订单状态不允许取消或管理员无交易能力（code 9003）。 */
+            /** @description 本人已认证但不在订单学校、对端未认证或不在订单学校、订单状态冲突、管理员无交易能力及 MySQL 1213/1205 回滚均为 code 9003，统一文案「订单当前不可操作，请稍后刷新重试」，不透露对端状态；本人未认证先返回 403/1004。 */
             409: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4810,6 +5855,11 @@ export interface operations {
             /** @description 评价成功，返回评价条目（卖家信誉分已同步重算）。 */
             200: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4820,31 +5870,71 @@ export interface operations {
                      *       "data": {
                      *         "id": 9,
                      *         "order_id": 1001,
-                     *         "product_id": 101,
-                     *         "product_title": "罗技 K845 机械键盘",
                      *         "rating": 5,
-                     *         "content": "键盘成色与描述一致，卖家很爽快，线下交接顺利。",
+                     *         "content": "交易顺利",
                      *         "reviewer": {
-                     *           "id": 1,
-                     *           "display_name": "小张-示例大学(东校区)",
-                     *           "nickname": "小张",
-                     *           "auth_status": "approved",
-                     *           "role": "student"
+                     *           "label": "买家"
                      *         },
-                     *         "created_at": "2026-10-25T12:10:00+08:00"
+                     *         "created_at": "2026-10-25T12:10:00+08:00",
+                     *         "product_title": "键盘"
                      *       }
                      *     }
                      */
                     "application/json": components["schemas"]["SuccessEnvelope"] & {
-                        data?: components["schemas"]["ReviewItem"];
+                        data?: components["schemas"]["OrderReview"];
                     };
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
+            401: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1002,
+                     *       "message": "登录已过期，请重新登录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
+            403: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1004,
+                     *       "message": "请先完成校园认证",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description 订单不存在或非买家（code 9002；防探测）。 */
             404: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4858,9 +5948,14 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description 评价期已过（code 4001）、重复评价 / 状态不允许 / 管理员无交易能力（code 9003）。 */
+            /** @description 评价期已过为 code 4001；重复评价属状态冲突。本人已认证但不在订单学校、对端未认证或不在订单学校、订单状态冲突、管理员无交易能力及 MySQL 1213/1205 回滚均为 code 9003，统一文案「订单当前不可操作，请稍后刷新重试」，不透露对端状态；本人未认证先返回 403/1004。 */
             409: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4870,6 +5965,11 @@ export interface operations {
             /** @description 字段校验失败（code 9001；rating 越界 / content 超长）。 */
             422: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4977,6 +6077,11 @@ export interface operations {
             /** @description 收到的评价分页列表（created_at 倒序）。 */
             200: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -4987,20 +6092,10 @@ export interface operations {
                      *       "data": {
                      *         "items": [
                      *           {
-                     *             "id": 9,
-                     *             "order_id": 1001,
-                     *             "product_id": 101,
-                     *             "product_title": "罗技 K845 机械键盘",
                      *             "rating": 5,
-                     *             "content": "键盘成色与描述一致，卖家很爽快，线下交接顺利。",
-                     *             "reviewer": {
-                     *               "id": 1,
-                     *               "display_name": "小张-示例大学(东校区)",
-                     *               "nickname": "小张",
-                     *               "auth_status": "approved",
-                     *               "role": "student"
-                     *             },
-                     *             "created_at": "2026-10-25T12:10:00+08:00"
+                     *             "content": "交易顺利",
+                     *             "created_at": "2026-10-25T12:10:00+08:00",
+                     *             "reviewer": "买家"
                      *           }
                      *         ],
                      *         "page": 1,
@@ -5011,17 +6106,66 @@ export interface operations {
                      *     }
                      */
                     "application/json": components["schemas"]["SuccessEnvelope"] & {
-                        data?: components["schemas"]["PaginatedData"] & {
-                            items?: components["schemas"]["ReviewItem"][];
+                        data?: {
+                            items: components["schemas"]["PublicReviewItem"][];
+                            page: number;
+                            page_size: number;
+                            total: number;
+                            pages: number;
                         };
                     };
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
+            401: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1002,
+                     *       "message": "登录已过期，请重新登录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
+            403: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1004,
+                     *       "message": "请先完成校园认证",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description 用户不存在或非本校（code 9002；防探测）。 */
             404: {
                 headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -5181,7 +6325,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
-            /** @description 对端不存在 / 跨校 / 管理员 / 未认证对端（code 9002；统一本码不可区分，防探测）。 */
+            /** @description 对端不可发起、跨校、不存在、suspended 或墓碑，同一完整 404/9002。 */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -5258,52 +6402,17 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    /**
-                     * @example {
-                     *       "code": 0,
-                     *       "message": "ok",
-                     *       "data": {
-                     *         "items": [
-                     *           {
-                     *             "id": 9003,
-                     *             "conversation_id": 501,
-                     *             "sender_id": 2,
-                     *             "content_type": "text",
-                     *             "content": "键盘还在吗？周末可以面交吗",
-                     *             "created_at": "2026-10-26T10:05:00+08:00",
-                     *             "read_at": null
-                     *           },
-                     *           {
-                     *             "id": 9002,
-                     *             "conversation_id": 501,
-                     *             "sender_id": 1,
-                     *             "content_type": "image",
-                     *             "content": null,
-                     *             "image": {
-                     *               "id": 88,
-                     *               "url": "/api/images/88"
-                     *             },
-                     *             "created_at": "2026-10-26T10:04:20+08:00",
-                     *             "read_at": "2026-10-26T10:05:30+08:00"
-                     *           }
-                     *         ],
-                     *         "page": 1,
-                     *         "page_size": 20,
-                     *         "total": 2,
-                     *         "pages": 1
-                     *       }
-                     *     }
-                     */
                     "application/json": components["schemas"]["SuccessEnvelope"] & {
                         data?: components["schemas"]["PaginatedData"] & {
                             items?: components["schemas"]["ChatMessage"][];
+                            can_write: boolean;
                         };
                     };
                 };
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
-            /** @description 会话不存在或非会话双方（code 9002；防探测）。 */
+            /** @description 会话不存在、非会话双方、墓碑，或 suspended 会话对仍已认证对端不可用时为 404/9002，统一「会话不存在」；本人未认证先返回 403/1004。 */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -5402,7 +6511,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
-            /** @description 会话不存在或非会话双方（code 9002；防探测）。 */
+            /** @description 会话不存在、非会话双方、墓碑，或 suspended 会话对仍已认证对端不可用时为 404/9002，统一「会话不存在」；本人未认证先返回 403/1004。 */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -5418,7 +6527,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description 管理员无聊天能力（code 9003）。 */
+            /** @description pending 或管理员无聊天能力。 */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -5427,7 +6536,7 @@ export interface operations {
                     /**
                      * @example {
                      *       "code": 9003,
-                     *       "message": "管理员无聊天能力，不能上报已读",
+                     *       "message": "会话当前不可操作，请稍后刷新重试",
                      *       "data": null
                      *     }
                      */
@@ -5449,6 +6558,1863 @@ export interface operations {
                      *           "last_message_id": "已读截止消息 id 须为该会话内已存在的消息"
                      *         }
                      *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listAdminCertifications: {
+        parameters: {
+            query?: {
+                status?: "pending" | "approved" | "rejected";
+                /** @description 页码，从 1 起。 */
+                page?: components["parameters"]["PageParam"];
+                /** @description 每页条数，默认 20，上限 100。 */
+                page_size?: components["parameters"]["PageSizeParam"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "items": [
+                     *           {
+                     *             "id": 31,
+                     *             "applicant": {
+                     *               "id": 21,
+                     *               "display_name": "小林",
+                     *               "nickname": "小林",
+                     *               "avatar": null,
+                     *               "credit_score": null,
+                     *               "auth_status": "pending",
+                     *               "role": "student"
+                     *             },
+                     *             "school": {
+                     *               "id": 1,
+                     *               "name": "示例大学",
+                     *               "multi_campus": true
+                     *             },
+                     *             "campus": {
+                     *               "id": 11,
+                     *               "school_id": 1,
+                     *               "name": "东校区"
+                     *             },
+                     *             "student_no": "20260001",
+                     *             "real_name": "林同学",
+                     *             "student_card_image": {
+                     *               "id": 41,
+                     *               "url": "/api/images/41"
+                     *             },
+                     *             "status": "pending",
+                     *             "reject_reason": null,
+                     *             "reviewer": null,
+                     *             "reviewed_at": null,
+                     *             "created_at": "2026-10-29T08:00:00+08:00"
+                     *           }
+                     *         ],
+                     *         "page": 1,
+                     *         "page_size": 20,
+                     *         "total": 1,
+                     *         "pages": 1
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PaginatedData"] & {
+                            items?: components["schemas"]["CertificationAdminItem"][];
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MySQL 死锁或锁等待超时回滚。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "status": "status 取值非法"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    reviewAdminCertification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 正整数；不匹配路由为 404/9002。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "action": "approve"
+                 *     }
+                 */
+                "application/json": components["schemas"]["CertificationReviewInput"];
+            };
+        };
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 31,
+                     *         "applicant": {
+                     *           "id": 21,
+                     *           "display_name": "小林-示例大学(东校区)",
+                     *           "nickname": "小林",
+                     *           "avatar": null,
+                     *           "credit_score": null,
+                     *           "auth_status": "approved",
+                     *           "role": "student"
+                     *         },
+                     *         "school": {
+                     *           "id": 1,
+                     *           "name": "示例大学",
+                     *           "multi_campus": true
+                     *         },
+                     *         "campus": {
+                     *           "id": 11,
+                     *           "school_id": 1,
+                     *           "name": "东校区"
+                     *         },
+                     *         "student_no": "20260001",
+                     *         "real_name": "林同学",
+                     *         "student_card_image": {
+                     *           "id": 41,
+                     *           "url": "/api/images/41"
+                     *         },
+                     *         "status": "approved",
+                     *         "reject_reason": null,
+                     *         "reviewer": {
+                     *           "id": 1,
+                     *           "display_name": "管理员",
+                     *           "nickname": "管理员",
+                     *           "avatar": null,
+                     *           "credit_score": null,
+                     *           "auth_status": "unverified",
+                     *           "role": "admin"
+                     *         },
+                     *         "reviewed_at": "2026-10-29T09:00:00+08:00",
+                     *         "created_at": "2026-10-29T08:00:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["CertificationAdminItem"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            /** @description 资源状态冲突（code 9003；如商品已被锁定、订单状态不允许该操作）。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 业务错误，详见校验顺序。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    listAdminUsers: {
+        parameters: {
+            query?: {
+                school_id?: number;
+                auth_status?: components["schemas"]["AuthStatus"];
+                status?: components["schemas"]["UserAccountStatus"];
+                keyword?: string;
+                /** @description 页码，从 1 起。 */
+                page?: components["parameters"]["PageParam"];
+                /** @description 每页条数，默认 20，上限 100。 */
+                page_size?: components["parameters"]["PageSizeParam"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "items": [
+                     *           {
+                     *             "id": 21,
+                     *             "username": "lin01",
+                     *             "student_no": "20260001",
+                     *             "nickname": "小林",
+                     *             "display_name": "小林-示例大学(东校区)",
+                     *             "school": {
+                     *               "id": 1,
+                     *               "name": "示例大学",
+                     *               "multi_campus": true
+                     *             },
+                     *             "campus": {
+                     *               "id": 11,
+                     *               "school_id": 1,
+                     *               "name": "东校区"
+                     *             },
+                     *             "role": "student",
+                     *             "auth_status": "approved",
+                     *             "status": "active",
+                     *             "product_count": 1,
+                     *             "order_count": 2,
+                     *             "created_at": "2026-10-20T10:00:00+08:00"
+                     *           }
+                     *         ],
+                     *         "page": 1,
+                     *         "page_size": 20,
+                     *         "total": 1,
+                     *         "pages": 1
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PaginatedData"] & {
+                            items?: components["schemas"]["AdminUserItem"][];
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MySQL 死锁或锁等待超时回滚。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "school_id": "school_id 必须为正整数"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    setAdminUserStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 正整数；不匹配路由为 404/9002。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "action": "ban"
+                 *     }
+                 */
+                "application/json": components["schemas"]["UserStatusInput"];
+            };
+        };
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 21,
+                     *         "username": "lin01",
+                     *         "student_no": "20260001",
+                     *         "nickname": "小林",
+                     *         "display_name": "小林-示例大学(东校区)",
+                     *         "school": {
+                     *           "id": 1,
+                     *           "name": "示例大学",
+                     *           "multi_campus": true
+                     *         },
+                     *         "campus": {
+                     *           "id": 11,
+                     *           "school_id": 1,
+                     *           "name": "东校区"
+                     *         },
+                     *         "role": "student",
+                     *         "auth_status": "approved",
+                     *         "status": "banned",
+                     *         "product_count": 1,
+                     *         "order_count": 2,
+                     *         "created_at": "2026-10-20T10:00:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        /** @description 直接响应 data 使用的管理用户投影；业务字段与 AdminUserItem 相同，不含联系方式或历史审计字段。降级元字段仅属于 data。 */
+                        data?: {
+                            /** Format: int64 */
+                            id: number;
+                            username: string;
+                            student_no: string;
+                            nickname: string;
+                            display_name: string;
+                            /** @description 学校引用（公开列表与管理场景共用的概要形态）。 */
+                            school: {
+                                /** Format: int64 */
+                                id: number;
+                                /** @example 示例大学 */
+                                name: string;
+                                /** @description 是否多校区；多校区时认证申请必须选择校区。 */
+                                multi_campus: boolean;
+                            } | null;
+                            /** @description 校区引用。 */
+                            campus: {
+                                /** Format: int64 */
+                                id: number;
+                                /** Format: int64 */
+                                school_id: number;
+                                /** @example 东校区 */
+                                name: string;
+                            } | null;
+                            role: components["schemas"]["Role"];
+                            auth_status: components["schemas"]["AuthStatus"];
+                            status: components["schemas"]["UserAccountStatus"];
+                            /** @description 该卖家未删除商品数。 */
+                            product_count: number;
+                            /** @description 作为买家或卖家参与的全部状态订单并集，每单一次。 */
+                            order_count: number;
+                            /** Format: date-time */
+                            created_at: string;
+                            /** @description 依赖故障时业务仍成功的可选降级标记。 */
+                            degraded?: boolean;
+                            /** @description 可选降级原因。 */
+                            degraded_reason?: string;
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            /** @description 业务错误，详见校验顺序。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "action": "action 取值非法"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    revokeAdminUserCertification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 正整数；不匹配路由为 404/9002。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 21,
+                     *         "username": "lin01",
+                     *         "student_no": "20260001",
+                     *         "nickname": "小林",
+                     *         "display_name": "小林",
+                     *         "school": null,
+                     *         "campus": null,
+                     *         "role": "student",
+                     *         "auth_status": "unverified",
+                     *         "status": "active",
+                     *         "product_count": 1,
+                     *         "order_count": 2,
+                     *         "created_at": "2026-10-20T10:00:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        /** @description 直接响应 data 使用的管理用户投影；业务字段与 AdminUserItem 相同，不含联系方式或历史审计字段。降级元字段仅属于 data。 */
+                        data?: {
+                            /** Format: int64 */
+                            id: number;
+                            username: string;
+                            student_no: string;
+                            nickname: string;
+                            display_name: string;
+                            /** @description 学校引用（公开列表与管理场景共用的概要形态）。 */
+                            school: {
+                                /** Format: int64 */
+                                id: number;
+                                /** @example 示例大学 */
+                                name: string;
+                                /** @description 是否多校区；多校区时认证申请必须选择校区。 */
+                                multi_campus: boolean;
+                            } | null;
+                            /** @description 校区引用。 */
+                            campus: {
+                                /** Format: int64 */
+                                id: number;
+                                /** Format: int64 */
+                                school_id: number;
+                                /** @example 东校区 */
+                                name: string;
+                            } | null;
+                            role: components["schemas"]["Role"];
+                            auth_status: components["schemas"]["AuthStatus"];
+                            status: components["schemas"]["UserAccountStatus"];
+                            /** @description 该卖家未删除商品数。 */
+                            product_count: number;
+                            /** @description 作为买家或卖家参与的全部状态订单并集，每单一次。 */
+                            order_count: number;
+                            /** Format: date-time */
+                            created_at: string;
+                            /** @description 依赖故障时业务仍成功的可选降级标记。 */
+                            degraded?: boolean;
+                            /** @description 可选降级原因。 */
+                            degraded_reason?: string;
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 业务错误，详见校验顺序。 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 资源状态冲突（code 9003；如商品已被锁定、订单状态不允许该操作）。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    listAdminProducts: {
+        parameters: {
+            query?: {
+                school_id?: number;
+                status?: "on_sale" | "trading" | "sold" | "off_sale";
+                moderation_status?: components["schemas"]["ModerationStatus"];
+                keyword?: string;
+                /** @description 页码，从 1 起。 */
+                page?: components["parameters"]["PageParam"];
+                /** @description 每页条数，默认 20，上限 100。 */
+                page_size?: components["parameters"]["PageSizeParam"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "items": [
+                     *           {
+                     *             "id": 51,
+                     *             "title": "旧键盘",
+                     *             "price": 88.5,
+                     *             "condition": "good",
+                     *             "status": "on_sale",
+                     *             "moderation_status": "pending_review",
+                     *             "forced_off": false,
+                     *             "active_order_count": 0,
+                     *             "school": {
+                     *               "id": 1,
+                     *               "name": "示例大学",
+                     *               "multi_campus": true
+                     *             },
+                     *             "seller": {
+                     *               "id": 21,
+                     *               "display_name": "小林-示例大学(东校区)",
+                     *               "nickname": "小林",
+                     *               "avatar": null,
+                     *               "credit_score": null,
+                     *               "auth_status": "approved",
+                     *               "role": "student"
+                     *             },
+                     *             "cover_image": {
+                     *               "id": 52,
+                     *               "url": "/api/images/52"
+                     *             },
+                     *             "favorite_count": 2,
+                     *             "created_at": "2026-10-28T10:00:00+08:00"
+                     *           }
+                     *         ],
+                     *         "page": 1,
+                     *         "page_size": 20,
+                     *         "total": 1,
+                     *         "pages": 1
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PaginatedData"] & {
+                            items?: components["schemas"]["AdminProductItem"][];
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MySQL 死锁或锁等待超时回滚。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "moderation_status": "moderation_status 取值非法"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    takedownAdminProduct: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 正整数；不匹配路由为 404/9002。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "action": "force_off",
+                 *       "reason": "违规商品"
+                 *     }
+                 */
+                "application/json": components["schemas"]["TakedownInput"];
+            };
+        };
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 51,
+                     *         "title": "旧键盘",
+                     *         "price": 88.5,
+                     *         "condition": "good",
+                     *         "status": "off_sale",
+                     *         "moderation_status": "handled",
+                     *         "forced_off": true,
+                     *         "active_order_count": 0,
+                     *         "school": {
+                     *           "id": 1,
+                     *           "name": "示例大学",
+                     *           "multi_campus": true
+                     *         },
+                     *         "seller": {
+                     *           "id": 21,
+                     *           "display_name": "小林-示例大学(东校区)",
+                     *           "nickname": "小林",
+                     *           "avatar": null,
+                     *           "credit_score": null,
+                     *           "auth_status": "approved",
+                     *           "role": "student"
+                     *         },
+                     *         "cover_image": {
+                     *           "id": 52,
+                     *           "url": "/api/images/52"
+                     *         },
+                     *         "favorite_count": 2,
+                     *         "created_at": "2026-10-28T10:00:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["AdminProductItem"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            /** @description 业务错误，详见校验顺序。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "action": "action 取值非法"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    deleteAdminProduct: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 正整数；不匹配路由为 404/9002。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "reason": "违规商品"
+                 *     }
+                 */
+                "application/json": components["schemas"]["AdminProductDeleteInput"];
+            };
+        };
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 51,
+                     *         "deleted": true
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["AdminDeletedResult"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            /** @description 业务错误，详见校验顺序。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "reason": "请填写原因（1–200 字符）"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    listAdminSchools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": [
+                     *         {
+                     *           "id": 1,
+                     *           "name": "示例大学",
+                     *           "multi_campus": true,
+                     *           "status": "enabled",
+                     *           "campuses": [
+                     *             {
+                     *               "id": 11,
+                     *               "name": "东校区",
+                     *               "status": "enabled"
+                     *             },
+                     *             {
+                     *               "id": 12,
+                     *               "name": "西校区",
+                     *               "status": "enabled"
+                     *             }
+                     *           ]
+                     *         }
+                     *       ]
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["SchoolManageItem"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MySQL 死锁或锁等待超时回滚。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    createAdminSchool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "name": "示例大学",
+                 *       "multi_campus": true,
+                 *       "campuses": [
+                 *         {
+                 *           "name": "东校区"
+                 *         },
+                 *         {
+                 *           "name": "西校区"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": components["schemas"]["SchoolUpsertInput"];
+            };
+        };
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 1,
+                     *         "name": "示例大学",
+                     *         "multi_campus": true,
+                     *         "status": "enabled",
+                     *         "campuses": [
+                     *           {
+                     *             "id": 11,
+                     *             "name": "东校区",
+                     *             "status": "enabled"
+                     *           },
+                     *           {
+                     *             "id": 12,
+                     *             "name": "西校区",
+                     *             "status": "enabled"
+                     *           }
+                     *         ]
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["SchoolManageItem"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 资源状态冲突（code 9003；如商品已被锁定、订单状态不允许该操作）。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "name": "名称长度须为 1–50 字符"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    updateAdminSchool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 正整数；不匹配路由为 404/9002。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "name": "示例大学",
+                 *       "multi_campus": false,
+                 *       "campuses": [
+                 *         {
+                 *           "id": 11,
+                 *           "name": "东校区"
+                 *         }
+                 *       ],
+                 *       "merge_campus_id": 11
+                 *     }
+                 */
+                "application/json": components["schemas"]["SchoolUpsertInput"];
+            };
+        };
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 1,
+                     *         "name": "示例大学",
+                     *         "multi_campus": false,
+                     *         "status": "enabled",
+                     *         "campuses": [
+                     *           {
+                     *             "id": 11,
+                     *             "name": "东校区",
+                     *             "status": "enabled"
+                     *           }
+                     *         ]
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["SchoolManageItem"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            /** @description 资源状态冲突（code 9003；如商品已被锁定、订单状态不允许该操作）。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 业务错误，详见校验顺序。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    listAdminCategories: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": [
+                     *         {
+                     *           "id": 61,
+                     *           "name": "数码电子",
+                     *           "sort_order": 0,
+                     *           "status": "enabled",
+                     *           "product_count": 1,
+                     *           "on_sale_count": 1,
+                     *           "created_at": "2026-10-20T09:00:00+08:00"
+                     *         }
+                     *       ]
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["CategoryManageItem"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MySQL 死锁或锁等待超时回滚。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    createAdminCategory: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "name": "数码电子",
+                 *       "sort_order": 0
+                 *     }
+                 */
+                "application/json": components["schemas"]["CategoryUpsertInput"];
+            };
+        };
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 61,
+                     *         "name": "数码电子",
+                     *         "sort_order": 0,
+                     *         "status": "enabled",
+                     *         "product_count": 0,
+                     *         "on_sale_count": 0,
+                     *         "created_at": "2026-10-20T09:00:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["CategoryManageItem"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 资源状态冲突（code 9003；如商品已被锁定、订单状态不允许该操作）。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "sort_order": "sort_order 必须为非负整数"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    updateAdminCategory: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 正整数；不匹配路由为 404/9002。 */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "name": "电子产品",
+                 *       "status": "disabled"
+                 *     }
+                 */
+                "application/json": components["schemas"]["CategoryUpsertInput"];
+            };
+        };
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "id": 61,
+                     *         "name": "电子产品",
+                     *         "sort_order": 0,
+                     *         "status": "disabled",
+                     *         "product_count": 1,
+                     *         "on_sale_count": 1,
+                     *         "created_at": "2026-10-20T09:00:00+08:00"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["CategoryManageItem"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            /** @description 资源状态冲突（code 9003；如商品已被锁定、订单状态不允许该操作）。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "status": "status 取值非法"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    importAdminSchools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Format: binary */
+                    file: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "total_rows": 2,
+                     *         "success_count": 1,
+                     *         "failure_count": 1,
+                     *         "failures": [
+                     *           {
+                     *             "row": 3,
+                     *             "reason": "学校名称已存在"
+                     *           }
+                     *         ]
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["SchoolImportResult"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MySQL 死锁或锁等待超时回滚。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 业务错误，详见校验顺序。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    getAdminStatsOverview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "user_count": 3,
+                     *         "approved_count": 1,
+                     *         "pending_review_count": 1,
+                     *         "product_count": 1,
+                     *         "on_sale_count": 1,
+                     *         "sold_count": 0,
+                     *         "order_count": 2,
+                     *         "gmv_total": 88.5,
+                     *         "category_distribution": [
+                     *           {
+                     *             "category_id": 61,
+                     *             "category_name": "数码电子",
+                     *             "product_count": 1
+                     *           }
+                     *         ]
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["StatsOverview"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MySQL 死锁或锁等待超时回滚。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    getAdminStatsTrend: {
+        parameters: {
+            query?: {
+                days?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "days": 2,
+                     *         "points": [
+                     *           {
+                     *             "date": "2026-10-28",
+                     *             "new_users": 1,
+                     *             "new_products": 1,
+                     *             "new_orders": 1,
+                     *             "gmv": 88.5
+                     *           },
+                     *           {
+                     *             "date": "2026-10-29",
+                     *             "new_users": 0,
+                     *             "new_products": 0,
+                     *             "new_orders": 0,
+                     *             "gmv": 0
+                     *           }
+                     *         ]
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["StatsTrend"];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MySQL 死锁或锁等待超时回滚。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 业务错误，详见校验顺序。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    listAdminLogs: {
+        parameters: {
+            query?: {
+                target_type?: "certification" | "user" | "product" | "school" | "category" | "import";
+                operator_id?: number;
+                /** @description 页码，从 1 起。 */
+                page?: components["parameters"]["PageParam"];
+                /** @description 每页条数，默认 20，上限 100。 */
+                page_size?: components["parameters"]["PageSizeParam"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 成功。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 0,
+                     *       "message": "ok",
+                     *       "data": {
+                     *         "items": [
+                     *           {
+                     *             "id": 71,
+                     *             "operator": {
+                     *               "id": 1,
+                     *               "display_name": "管理员",
+                     *               "nickname": "管理员",
+                     *               "avatar": null,
+                     *               "credit_score": null,
+                     *               "auth_status": "unverified",
+                     *               "role": "admin"
+                     *             },
+                     *             "target_type": "product",
+                     *             "target_id": 51,
+                     *             "target_label": "商品 旧键盘",
+                     *             "action": "force_off",
+                     *             "reason": "违规商品",
+                     *             "created_at": "2026-10-29T09:00:00+08:00"
+                     *           }
+                     *         ],
+                     *         "page": 1,
+                     *         "page_size": 20,
+                     *         "total": 1,
+                     *         "pages": 1
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SuccessEnvelope"] & {
+                        data?: components["schemas"]["PaginatedData"] & {
+                            items?: components["schemas"]["AdminLogItem"][];
+                        };
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description 非管理员 1005 或账号封禁 2006。 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description MySQL 死锁或锁等待超时回滚。 MySQL 1213/1205 回滚返回系统繁忙。 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 字段校验失败（9001），完整文案及适用条件见 admin 标签说明。 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9001,
+                     *       "message": "参数校验失败",
+                     *       "data": {
+                     *         "fields": {
+                     *           "operator_id": "operator_id 必须为正整数"
+                     *         }
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+        };
+    };
+    getOrderCover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                order_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /**
+             * @description 历史封面原始字节。示例：获授权后请求 `/api/images/order-covers/1001`，
+             *     若该单原图为 PNG，则 HTTP 200、`Content-Type: image/png`，响应体为
+             *     该单下单时保存的完整 PNG 原始字节；不嵌入真实用户图片或提供静态替代图。
+             */
+            200: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    /** @example nosniff */
+                    "X-Content-Type-Options"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": string;
+                    "image/png": string;
+                    "image/webp": string;
+                };
+            };
+            /** @description 未登录或令牌无效（code 1001 / 1002 / 1003）。 */
+            401: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    /** @example nosniff */
+                    "X-Content-Type-Options"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1002,
+                     *       "message": "登录已过期，请重新登录",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 本人未通过认证（1004）、需要管理员权限（1005）或账号封禁（2006）；以各接口准入为准。 */
+            403: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    /** @example nosniff */
+                    "X-Content-Type-Options"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 1004,
+                     *       "message": "请先完成校园认证",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 非参与者、缺单或文件不可用。 */
+            404: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    /** @example nosniff */
+                    "X-Content-Type-Options"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9002,
+                     *       "message": "资源不存在",
+                     *       "data": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 服务器内部错误（code 9005）。 */
+            500: {
+                headers: {
+                    /**
+                     * @description private, no-store。
+                     * @example private, no-store
+                     */
+                    "Cache-Control"?: string;
+                    /** @example nosniff */
+                    "X-Content-Type-Options"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": 9005,
+                     *       "message": "服务开小差了，请稍后重试",
+                     *       "data": null
                      *     }
                      */
                     "application/json": components["schemas"]["ErrorEnvelope"];

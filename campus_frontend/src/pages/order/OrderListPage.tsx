@@ -1,15 +1,15 @@
-import { Pagination, Segmented, Select } from 'antd'
-import { useCallback } from 'react'
+import { Pagination, Result, Segmented, Select } from 'antd'
+import { useCallback, useState } from 'react'
 import { Link, Navigate, useLocation, useSearchParams } from 'react-router-dom'
-import { listOrders } from '../../api/orders'
+import { listOrders, useOrderCover } from '../../api/orders'
 import { OrderStatusTag } from '../../components/OrderStatusTag'
 import { PageHeader } from '../../components/PageHeader'
 import { StateView } from '../../components/StateView'
 import { useQueryList } from '../../hooks/useQueryList'
-import { useAuthPhase } from '../../stores/authStore'
+import { useAuthPhase, useAuthStore, usePrivacyReadAllowed } from '../../stores/authStore'
 import type { OrderStatus, OrderSummary, Paginated } from '../../types'
 import { formatDateTime, formatPrice } from '../../utils/format'
-import { ORDER_STATUS_TEXT } from '../../utils/statusText'
+import { CONDITION_TEXT, ORDER_STATUS_TEXT } from '../../utils/statusText'
 import './order.css'
 
 const PAGE_SIZE = 20
@@ -57,6 +57,8 @@ function parsePositiveInt(value: string | null): number | null {
  */
 export function OrderListPage() {
   const phase = useAuthPhase()
+  const privacyAllowed = usePrivacyReadAllowed()
+  const identityVersion = useAuthStore((state) => state.identityVersion)
   const location = useLocation()
 
   // 页面入口守卫（与路由层 RequireStudent 双层拦截；管理员无交易能力）
@@ -70,7 +72,8 @@ export function OrderListPage() {
     return <Navigate to="/" replace />
   }
 
-  return <OrderList />
+  if (!privacyAllowed) return <Result status="warning" title="浏览器缓存控制器未验证" subTitle="请停止读取并关闭此页面，在安全环境重开。" />
+  return <OrderList key={identityVersion} />
 }
 
 function OrderList() {
@@ -169,7 +172,7 @@ function OrderList() {
             <ul className="order-list__list" aria-label="订单列表" aria-busy={fetching || undefined}>
               {data.items.map((order) => (
                 <li key={order.id}>
-                  <OrderCard order={order} role={role} />
+                  <OrderCard order={order} />
                 </li>
               ))}
             </ul>
@@ -189,15 +192,14 @@ function OrderList() {
   )
 }
 
-/** 订单概要卡：快照商品 + 金额 + 状态 + 对方展示名；整卡链接进详情（键盘可达） */
-function OrderCard({ order, role }: { order: OrderSummary; role: OrderRole }) {
-  const counterpart = role === 'bought' ? order.seller : order.buyer
-  const counterpartLabel = role === 'bought' ? '卖家' : '买家'
+/** 订单概要卡：可见内容共同构成链接名称，不遮蔽角色和快照状态。 */
+function OrderCard({ order }: { order: OrderSummary }) {
+  const [coverFailed, setCoverFailed] = useState(false)
+  const cover = useOrderCover(order.id, order.product.cover?.url ?? null)
   return (
     <Link
       to={`/orders/${order.id}`}
       className="order-card"
-      aria-label={`订单 ${order.order_no}，${ORDER_STATUS_TEXT[order.status]}，金额 ${formatPrice(order.amount)}`}
     >
       <div className="order-card__head">
         <OrderStatusTag status={order.status} />
@@ -205,24 +207,26 @@ function OrderCard({ order, role }: { order: OrderSummary; role: OrderRole }) {
         <span className="order-card__no">{formatDateTime(order.created_at)}</span>
       </div>
       <div className="order-card__body">
-        {order.product?.cover ? (
+        {cover.status === 'loading' ? (
+          <span className="order-card__cover-fallback">封面加载中…</span>
+        ) : cover.status === 'ready' && !coverFailed ? (
           <img
             className="order-card__cover"
-            src={order.product.cover.url}
-            alt={order.product.title}
+            src={cover.url}
+            alt=""
             loading="lazy"
             decoding="async"
+            onError={() => setCoverFailed(true)}
           />
         ) : (
-          <span className="order-card__cover-fallback" aria-hidden="true">
-            {order.product ? '无图' : '已删除'}
+          <span className="order-card__cover-fallback">
+            历史封面不可用
           </span>
         )}
         <div className="order-card__info">
-          <h3 className="order-card__title">{order.product?.title ?? '商品信息已删除'}</h3>
-          <p className="order-card__counterpart">
-            {counterpartLabel}：{counterpart.display_name}
-          </p>
+          <h3 className="order-card__title">{order.product.title ?? '历史快照不可用'}</h3>
+          {order.product.condition && <p>{CONDITION_TEXT[order.product.condition]}</p>}
+          <p className="order-card__counterpart">本人角色：{order.viewer_role === 'buyer' ? '买家' : '卖家'}</p>
         </div>
         <p className="order-card__amount">{formatPrice(order.amount)}</p>
       </div>

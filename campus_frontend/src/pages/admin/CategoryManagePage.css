@@ -1,0 +1,5 @@
+.category-manage { display: grid; gap: var(--space-4); min-width: 0; }
+.category-manage > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.category-manage button:focus-visible { outline: var(--focus-outline); outline-offset: var(--focus-offset); }
+/* 五列含三枚操作按钮；窄屏由外层 region 横向滚动，不允许表格被压缩成无法操作。 */
+.category-manage .admin-scroll-region .ant-table table { min-width: 48rem; }
