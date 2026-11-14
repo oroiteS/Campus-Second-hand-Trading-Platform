@@ -43,7 +43,7 @@ export function presenceLabel(online: boolean | null, observedAt?: number | null
   return `最近收到${online ? '在线' : '离线'}信号：本机 ${time}（历史观测，当前状态未知）`
 }
 
-// ---- 事件载荷类型（websocket-事件.md v0.2.0「事件字段级 schema」节 TS 形态） ----
+// ---- 事件载荷类型（websocket-事件.md v0.3.0「事件字段级 schema」节 TS 形态） ----
 
 export interface WsJoinInput {
   conversation_id: number
