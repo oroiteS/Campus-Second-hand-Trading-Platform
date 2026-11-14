@@ -16,7 +16,7 @@ import { findMockUpload, markMockUploadConsumed } from './uploads'
 import { nowIso, requireMockCurrentUser } from './users'
 
 /**
- * Socket.IO 本地回环对端 mock（决策点 14；websocket-事件.md v0.2.0 事件语义同构）。
+ * Socket.IO 本地回环对端 mock（决策点 14；websocket-事件.md v0.3.0 事件语义同构）。
  *
  * - `message:send` 校验失败 → 300ms 回 `message:error`（不落库不推送对端）；
  *   成功 → 落库 → 300ms 回 `message:ack` → 800ms 由「对端」回 `message:new`
