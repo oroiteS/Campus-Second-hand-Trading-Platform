@@ -13,7 +13,7 @@ import {
 } from './mock/socket'
 
 /**
- * Socket.IO 客户端封装（websocket-事件.md v0.2.0 唯一事实源；与 REST 客户端同层）。
+ * Socket.IO 客户端封装（websocket-事件.md v0.3.0 唯一事实源；与 REST 客户端同层）。
  * - 事件名常量唯一来源：组件零硬编码字符串事件名，一律引用 WS_EVENTS；
  * - `VITE_USE_MOCK=true` 时内部整体切换到本地回环对端（api/mock/socket.ts，决策点 14），
  *   对组件透明；
@@ -21,7 +21,7 @@ import {
  *   logout / 1001 / 1002 / 1003 → disconnect（接入既有 handleTokenInvalid 兜底链）。
  */
 
-// ---- 事件名常量（与 websocket-事件.md v0.2.0 事件总表逐字一致） ----
+// ---- 事件名常量（与 websocket-事件.md v0.3.0 事件总表逐字一致；v0.3.0 沿用 v0.2.0 事件名与载荷） ----
 
 export const WS_EVENTS = {
   JOIN: 'conversation:join',

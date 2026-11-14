@@ -1,5 +1,6 @@
 """管理域路由（tag: admin）：认证审核 2 + 用户管理 3 + 商品处置 3 +
-学校维护 3 + 分类维护 3 + 操作日志 1 = **15 operation / 13 route rule**。
+学校维护 3 + 学校导入 1 + 分类维护 3 + 操作日志 1 + 统计 2 =
+**18 operation / 16 route rule**。
 
 分层红线：文件内只做 解析校验(fields) → 调 service → jsonify 统一响应，
 **零 ``db.session``**（查询与事务全部在 service）。全部路由挂

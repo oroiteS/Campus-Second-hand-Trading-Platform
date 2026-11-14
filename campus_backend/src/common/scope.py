@@ -5,6 +5,12 @@
 学生自动注入 ``school_id = g.school_id`` 过滤，管理员（``g.scope_all``）
 跨校直通。不含 ``school_id`` 的模型（Category / ProductImage / Favorite
 等全局表或纯关联表）不适用本函数，其作用域由解析商品时的本校校验保证。
+
+豁免边界：「禁止裸 ``Model.query``」约束的是**学生侧同校收窄路径**；
+管理端跨校查询是需求本职，服务层允许直接 ``Model.query``（既有落点
+``admin_log_service.py:48``、``certification_service.py:177``、
+``certification_service.py:234``，与 ``user_service.py:182`` 声明的
+管理端豁免口径一致），学生侧路径仍一律禁止。
 """
 
 from flask import g

@@ -3,7 +3,7 @@
 ``flask db downgrade`` 前运行（工作目录 ``campus_backend``，与 E1 脚本
 同款 ``PYTHONPATH=.``, 不入包树）：
 
-    PYTHONPATH=. uv run python scripts/b5_migration_precheck.py
+    PYTHONPATH=. .venv/bin/python scripts/b5_migration_precheck.py
 
 三项保护计数（任一非零即拒绝降级，退出码 1）：
 
