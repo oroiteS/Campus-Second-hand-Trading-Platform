@@ -111,7 +111,13 @@ try {
     'export { useAuthStore } from ' + JSON.stringify(join(root, 'src/stores/authStore.ts')),
     'export { mockLogin, mockResetPassword, mockLogout } from ' + JSON.stringify(join(root, 'src/api/mock/auth.ts')),
     'export { mockGetHomeFeed } from ' + JSON.stringify(join(root, 'src/api/mock/recommendations.ts')),
-    'export { mockSearchProducts } from ' + JSON.stringify(join(root, 'src/api/mock/products.ts')),
+    'export { allMockProducts, mockSearchProducts } from ' + JSON.stringify(join(root, 'src/api/mock/products.ts')),
+    'export { mockCreateConversation, mockListConversations, mockListMessages, mockMarkRead } from ' + JSON.stringify(join(root, 'src/api/mock/conversations.ts')),
+    'export { mockListUserReviews, setMockAuthStatus } from ' + JSON.stringify(join(root, 'src/api/mock/users.ts')),
+    'export { mockGetHealth } from ' + JSON.stringify(join(root, 'src/api/mock/system.ts')),
+    'export { getHomeFeed } from ' + JSON.stringify(join(root, 'src/api/recommendations.ts')),
+    'export { searchProducts } from ' + JSON.stringify(join(root, 'src/api/products.ts')),
+    'export { getHealth } from ' + JSON.stringify(join(root, 'src/api/system.ts')),
   ].join('\n'))
   await writeFile(join(temp, 'package.json'), '{"type":"module"}\n')
   await symlink(join(root, 'node_modules'), join(temp, 'node_modules'))
@@ -246,6 +252,35 @@ try {
       assert.match(banner().textContent, /个性化推荐暂不可用，已为你展示随机推荐商品/)
       assert.ok(container.querySelector('a[href="/products/42"]'))
     }, { overrides: { '/recommendations/home': { items: [product], degraded: true } } })
+
+    const homeUrl = '/recommendations/home'
+    const oldReason = '旧推荐已降级'
+    const homeOverrides = { [homeUrl]: { items: [product], degraded: true, degraded_reason: oldReason } }
+    const recommendationLink = () => container.querySelector('ul[aria-label="推荐商品列表"] a[href="/products/42"]')
+    await render('/', async () => {
+      assert.equal(banner()?.querySelector('p').textContent, oldReason)
+      const refresh = Promise.withResolvers()
+      homeOverrides[homeUrl] = refresh.promise
+      await click(button('换一批'))
+      assert.ok(recommendationLink())
+      assert.equal(banner()?.querySelector('p').textContent, oldReason)
+
+      await act(async () => { refresh.resolve(new Error('换批暂不可用')) })
+      assert.match(container.querySelector('[role="alert"]').textContent, /换批暂不可用/)
+      assert.equal(banner(), null)
+      const retry = Promise.withResolvers()
+      homeOverrides[homeUrl] = retry.promise
+      await click(button('重试'))
+      assert.ok(container.querySelector('.state-view--loading[aria-busy="true"]'))
+      assert.equal(recommendationLink(), null)
+      assert.equal(banner(), null)
+      assert.doesNotMatch(container.textContent, /旧推荐已降级/)
+
+      await act(async () => { retry.resolve({ items: [product] }) })
+      assert.ok(recommendationLink())
+      assert.equal(banner(), null)
+    }, { overrides: homeOverrides })
+
     await render('/my/products', async () => {
       await click(button('删除'))
       assert.match(document.querySelector('[role="dialog"]').textContent, /确认删除商品/)
@@ -344,6 +379,14 @@ try {
         assert.equal(banner()?.querySelector('p').textContent, '用户状态已更新，部分关联服务暂不可用', label)
         assert.ok(container.querySelector('input#user-keyword:not(:disabled)'))
 
+        if (endpoint === revokeUrl) {
+          const reason = '认证已撤销，聊天会话断开服务暂不可用'
+          userOverrides[endpoint] = { ...updated, degraded: true, degraded_reason: reason }
+          await click(button(label))
+          await click(button(confirm))
+          assert.equal(banner()?.querySelector('p').textContent, reason)
+        }
+
         userOverrides[endpoint] = updated
         userOverrides[userListUrl] = targetList(updated)
         await click(button(label))
@@ -356,6 +399,18 @@ try {
     console.error = originalError
   }
 
+  http.defaults.adapter = async (config) => {
+    assert.equal(config.timeout, 15_000, config.url)
+    const result = { degraded: true }
+    return { status: 200, statusText: 'OK', headers: {}, config, data: { code: 0, message: 'ok', data: result } }
+  }
+  for (const result of await Promise.all([ui.getHomeFeed(), ui.searchProducts('键盘', {}), ui.getHealth()])) {
+    assert.equal(result.degraded, true)
+  }
+
+  const invalidLogout = { status: 401, code: 1001, message: '未登录或令牌无效', data: null }
+  useAuthStore.getState().clearAuth()
+  await assert.rejects(ui.mockLogout(), invalidLogout)
   const session = await ui.mockLogin({ account: 'student02', password: 'Pass1234' })
   useAuthStore.getState().setAuth(session.access_token, session.user)
   const initial = await ui.mockGetHomeFeed()
@@ -374,14 +429,82 @@ try {
   assert.ok(degradedSearch.degraded_reason)
   assert.ok(degradedSearch.items.length > 0)
   assert.ok(degradedSearch.items.every((item) => item.title.includes(title)))
+
+  const listEndpoints = [
+    (page, page_size) => ui.mockSearchProducts(title, { page, page_size }),
+    ui.mockListConversations,
+    (page, size) => ui.mockListMessages(501, page, size),
+    (page, size) => ui.mockListUserReviews(3002, page, size),
+  ]
+  await Promise.all(listEndpoints.map(async (list) => {
+    const first = await list(1, 100)
+    assert.ok(first.total > 0)
+    const last = await list(first.total, 1)
+    assert.equal(last.items.length, 1)
+    assert.equal(last.pages, first.total)
+    const beyond = await list(first.total + 1, 1)
+    assert.equal(beyond.page, first.total + 1)
+    assert.equal(beyond.pages, first.total)
+    assert.deepEqual(beyond.items, [])
+    await Promise.all([
+      ...[0, -1, 1.5].map((page) => assert.rejects(list(page, 20), {
+        status: 422, code: 9001,
+      })),
+      ...[0, -1, 101, 1.5].map((size) => assert.rejects(list(1, size), {
+        status: 422, code: 9001,
+      })),
+    ])
+  }))
+  const empty = await ui.mockSearchProducts('无此测试商品', { page: 2 })
+  assert.deepEqual(empty, { ...page, page: 2 })
+
+  await Promise.all([
+    assert.rejects(ui.mockSearchProducts(' ', {}), { status: 422, code: 9001 }),
+    assert.rejects(ui.mockCreateConversation(session.user.id), { status: 422, code: 9001 }),
+    assert.rejects(ui.mockCreateConversation(999999), { status: 404, code: 9002 }),
+    assert.rejects(ui.mockMarkRead(501, 999999), { status: 422, code: 9001 }),
+    assert.rejects(ui.mockListUserReviews(9001), { status: 404, code: 9002 }),
+  ])
+
+  const match = '召回上限回归样例'
+  const pool = ui.allMockProducts()
+  const matching = Array.from({ length: 65 }, (_, index) => ({
+    ...pool[0], id: 100_000 + index, title: match, status: 'on_sale',
+    createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+  }))
+  pool.push(...matching)
+  try {
+    const last = await ui.mockSearchProducts(match, { page: 3 })
+    assert.equal(last.total, 60)
+    assert.equal(last.pages, 3)
+    assert.deepEqual(last.items.map(({ id }) => id), matching.slice(-60).reverse().slice(40).map(({ id }) => id))
+    assert.equal((await ui.mockSearchProducts('降级' + match, {})).total, 65)
+  } finally {
+    pool.splice(-matching.length)
+  }
+
   assert.deepEqual(await ui.mockLogout(), {})
+  await assert.rejects(ui.mockLogout(), invalidLogout)
+
+  const adminSession = await ui.mockLogin({ account: 'admin01', password: 'Pass1234' })
+  ui.setMockAuthStatus(adminSession.user.id, 'unverified')
+  useAuthStore.getState().setAuth(adminSession.access_token, { ...adminSession.user, auth_status: 'unverified' })
+  assert.deepEqual(await ui.mockGetHomeFeed(), { items: [] })
+  assert.ok((await ui.mockSearchProducts(title, {})).items.length > 0)
+  await assert.rejects(ui.mockListConversations(), { status: 409, code: 9003 })
+
+  const started = Date.now()
+  const health = await ui.mockGetHealth()
+  assert.match(health.checked_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$/)
+  assert.ok(Date.parse(health.checked_at) >= started - 999)
+  assert.ok(Date.parse(health.checked_at) <= Date.now())
 
   for (const username of ['student02', 'unknown_user']) {
     await assert.rejects(ui.mockResetPassword({
       username, reset_channel: 'student_no', reset_value: '0000000000', new_password: 'Next1234',
     }), { status: 422, code: 2004, message: '重置凭证不匹配', data: null })
   }
-  console.log('16 个页面空态、管理列表待定/失败/重试、断连聊天、五处 Alert 标题、降级反馈和 mock 字段验证通过。')
+  console.log('页面状态、降级提示及请求预算、mock 分页、搜索上限、登录和鉴权语义验证通过。')
 } finally {
   for (const { port1, port2 } of messageChannels) {
     port1.close()

@@ -100,7 +100,7 @@ export function HomePage() {
     <div className="page-container">
       <PageHeader title="校园二手交易平台" description="本校学生自发的二手好物集市" />
 
-      {!error && feed?.degraded && (
+      {!loading && !error && !isEmpty && feed?.degraded && (
         <DegradedBanner
           reason={feed.degraded_reason}
           fallback="个性化推荐暂不可用，已为你展示随机推荐商品"

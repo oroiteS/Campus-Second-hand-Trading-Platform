@@ -87,7 +87,7 @@ export default function CategoryManagePage() {
       { title: '名称', dataIndex: 'name', rowScope: 'row' },
       { title: '排序值', dataIndex: 'sort_order' },
       { title: '在售数 / 全部', render: (_, item) => `${item.on_sale_count} / ${item.product_count}` },
-      { title: '状态', render: (_, item) => <Space><Switch checked={item.status === 'enabled'} disabled={busy} aria-label={`${item.name}启用状态`} onChange={checked => void change(item, { status: checked ? 'enabled' : 'disabled' })} />{item.status === 'enabled' ? '启用' : '停用'}</Space> },
+      { title: '状态', render: (_, item) => <Space><Switch className="admin-status-switch" checked={item.status === 'enabled'} disabled={busy} aria-label={`${item.name}启用状态`} onChange={checked => void change(item, { status: checked ? 'enabled' : 'disabled' })} />{item.status === 'enabled' ? '启用' : '停用'}</Space> },
       { title: '操作', render: (_, item, index) => <Space wrap><Button disabled={busy} onClick={() => begin(item)}>编辑</Button><Button disabled={busy || index === 0} aria-label={`${item.name}上移一位`} onClick={() => void move(item, -1)}>上移</Button><Button disabled={busy || index === items.length - 1} aria-label={`${item.name}下移一位`} onClick={() => void move(item, 1)}>下移</Button></Space> },
     ]} /></div>
     <Modal title={editing ? '编辑分类' : '新增分类'} open={open} onCancel={() => setOpen(false)} onOk={() => form.submit()} confirmLoading={busy} destroyOnHidden>

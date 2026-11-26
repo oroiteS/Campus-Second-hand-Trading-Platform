@@ -18,9 +18,8 @@ import { ApiError } from '../http'
 import { svgDataUrl } from './imageData'
 import {
   MOCK_ACCOUNTS,
-  blocklistMockCurrentToken,
   cloneProfile,
-  mockClearSession,
+  endMockSession,
   mockSetSession,
   nowIso,
   registerMockToken,
@@ -317,12 +316,10 @@ export function mockRegister(body: RegisterInput): Promise<UserProfile> {
  * mock 走契约正常路径（data = {}）；Redis 故障降级（degraded/degraded_reason）
  * 由真实后端触发，消费端（ProfilePage）已按契约字段做用户可见提示。
  */
-export function mockLogout(): Promise<LogoutData> {
-  return delay(200).then(() => {
-    blocklistMockCurrentToken()
-    mockClearSession()
-    return {}
-  })
+export async function mockLogout(): Promise<LogoutData> {
+  endMockSession()
+  await delay(200)
+  return {}
 }
 
 /**

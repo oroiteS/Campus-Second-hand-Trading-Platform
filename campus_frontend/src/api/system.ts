@@ -1,5 +1,5 @@
 import { http } from './http'
-import { USE_MOCK } from './config'
+import { DEGRADABLE_READ_TIMEOUT, USE_MOCK } from './config'
 import { mockGetHealth } from './mock/system'
 import type { components } from './types'
 
@@ -12,5 +12,5 @@ export function getHealth(): Promise<HealthData> {
   if (USE_MOCK) {
     return mockGetHealth()
   }
-  return http.get<HealthData>('/health').then((res) => res.data)
+  return http.get<HealthData>('/health', { timeout: DEGRADABLE_READ_TIMEOUT }).then((res) => res.data)
 }

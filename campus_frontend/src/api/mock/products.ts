@@ -581,7 +581,7 @@ function validateFilterParams(
     }
   }
   if (Object.keys(fields).length > 0) {
-    throw new ApiError(9001, '参数校验失败', { fields })
+    throw new ApiError(9001, '参数校验失败', { fields }, 422)
   }
 }
 
@@ -625,7 +625,7 @@ export function mockListProducts(query: ProductListQuery): Promise<Paginated<Pro
       if (sort === 'price_desc') return b.price - a.price
       return b.createdAt.localeCompare(a.createdAt)
     })
-    const page = paginate(items, query.page ?? 1, query.page_size ?? 20)
+    const page = paginate(items, query.page, query.page_size)
     return { ...page, items: page.items.map(toSummary) }
   })
 }
@@ -639,15 +639,15 @@ export function mockGetProduct(id: number): Promise<ProductDetail> {
     const user = requireVerifiedSession()
     const product = findProduct(id)
     if (!product || !sameSchoolAsProduct(user, product)) {
-      throw new ApiError(9002, '商品不存在', null)
+      throw new ApiError(9002, '商品不存在', null, 404)
     }
     const isOwner = product.sellerId === user.id
     const isAdmin = user.role === 'admin'
     if (product.status === 'deleted' || product.status === 'sold') {
-      throw new ApiError(9002, '商品不存在', null)
+      throw new ApiError(9002, '商品不存在', null, 404)
     }
     if (product.status === 'off_sale' && !isOwner && !isAdmin) {
-      throw new ApiError(9002, '商品不存在', null)
+      throw new ApiError(9002, '商品不存在', null, 404)
     }
     // trading：订单买方可见（0.4.0 可见性括注兑现；买方映射见 setTradingBuyer/tradingBuyerOf）
     if (
@@ -656,7 +656,7 @@ export function mockGetProduct(id: number): Promise<ProductDetail> {
       !isAdmin &&
       tradingBuyerOf(product.id) !== user.id
     ) {
-      throw new ApiError(9002, '商品不存在', null)
+      throw new ApiError(9002, '商品不存在', null, 404)
     }
     // 服务端顺带记录点击行为（异步允许失败，不影响响应；浏览不改 updated_at）
     product.viewCount += 1
@@ -710,13 +710,14 @@ export function mockUpdateProduct(
     const user = requireStudentFor('编辑商品')
     const product = findProduct(id)
     if (!product || product.sellerId !== user.id || product.status === 'deleted' || !sameSchoolAsProduct(user, product)) {
-      throw new ApiError(9002, '商品不存在', null)
+      throw new ApiError(9002, '商品不存在', null, 404)
     }
     if (product.status === 'trading' || product.status === 'sold') {
       throw new ApiError(
         3001,
         `商品当前状态为${PRODUCT_STATUS_TEXT[product.status]}，不允许编辑；仅上架或已下架商品可编辑`,
         null,
+        409,
       )
     }
     validateProductInput(body, user.id, product)
@@ -748,13 +749,14 @@ export function mockChangeProductStatus(
     const user = requireStudentFor('上架/下架商品')
     const product = findProduct(id)
     if (!product || product.sellerId !== user.id || product.status === 'deleted' || !sameSchoolAsProduct(user, product)) {
-      throw new ApiError(9002, '商品不存在', null)
+      throw new ApiError(9002, '商品不存在', null, 404)
     }
     if (product.status === 'trading' || product.status === 'sold') {
       throw new ApiError(
         3001,
         `商品当前状态为${PRODUCT_STATUS_TEXT[product.status]}，仅上架或已下架商品可执行上下架`,
         null,
+        409,
       )
     }
     if (product.forcedOff && status === 'on_sale') {
@@ -762,6 +764,7 @@ export function mockChangeProductStatus(
         3002,
         '商品已被管理员强制下架，无法重新上架；如有疑问请联系管理员',
         null,
+        403,
       )
     }
     product.status = status
@@ -776,13 +779,14 @@ export function mockDeleteProduct(id: number): Promise<void> {
     const user = requireStudentFor('删除商品')
     const product = findProduct(id)
     if (!product || product.sellerId !== user.id || product.status === 'deleted' || !sameSchoolAsProduct(user, product)) {
-      throw new ApiError(9002, '商品不存在', null)
+      throw new ApiError(9002, '商品不存在', null, 404)
     }
     if (product.status === 'trading' || product.status === 'sold') {
       throw new ApiError(
         3001,
         `商品当前状态为${PRODUCT_STATUS_TEXT[product.status]}，不允许删除`,
         null,
+        409,
       )
     }
     product.status = 'deleted'
@@ -799,7 +803,7 @@ export function mockListMyProducts(query: MyProductsQuery): Promise<Paginated<Pr
       items = items.filter((p) => p.status === query.status)
     }
     items = [...items].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    const page = paginate(items, query.page ?? 1, query.page_size ?? 20)
+    const page = paginate(items, query.page, query.page_size)
     return { ...page, items: page.items.map(toSummary) }
   })
 }
@@ -818,7 +822,7 @@ export function mockSearchProducts(
     const user = requireVerifiedSession()
     const qError = validateSearchQ(q)
     if (qError) {
-      throw new ApiError(9001, '参数校验失败', { fields: { q: qError } })
+      throw new ApiError(9001, '参数校验失败', { fields: { q: qError } }, 422)
     }
     validateFilterParams(filters)
     const term = q.trim()
@@ -844,7 +848,8 @@ export function mockSearchProducts(
     }
 
     const filtered = applyFilters(matched, filters)
-    const page = paginate(filtered, filters.page ?? 1, filters.page_size ?? 20)
+    const results = degraded ? filtered : filtered.slice(0, 60)
+    const page = paginate(results, filters.page, filters.page_size)
     return {
       ...page,
       items: page.items.map(toSummary),

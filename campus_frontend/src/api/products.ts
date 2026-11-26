@@ -9,7 +9,7 @@ import type {
   ProductSummary,
   SearchResultData,
 } from '../types'
-import { USE_MOCK } from './config'
+import { DEGRADABLE_READ_TIMEOUT, USE_MOCK } from './config'
 import { http } from './http'
 import {
   mockChangeProductStatus,
@@ -101,6 +101,9 @@ export function searchProducts(
     return mockSearchProducts(q, filters)
   }
   return http
-    .get<SearchResultData>('/products/search', { params: { q, ...filters } })
+    .get<SearchResultData>('/products/search', {
+      params: { q, ...filters },
+      timeout: DEGRADABLE_READ_TIMEOUT,
+    })
     .then((res) => res.data)
 }

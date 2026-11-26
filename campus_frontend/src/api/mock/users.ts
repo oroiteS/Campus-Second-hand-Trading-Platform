@@ -69,8 +69,17 @@ export function mockSetSession(profile: UserProfile): void {
   currentUser = profile
 }
 
-/** 登出时清除内存会话，与 authStore 清令牌保持一致 */
-export function mockClearSession(): void {
+/** 登出校验当前令牌，并在等待响应期间阻止同一会话再次登出。 */
+export function endMockSession(): void {
+  const { token, user } = useAuthStore.getState()
+  if (!token || !user || blockedTokens.has(token)) {
+    throw new ApiError(1001, '未登录或令牌无效', null, 401)
+  }
+  const profile = lookupProfileForPublic(user.id) ?? user
+  if (profile.status !== 'active') {
+    throw new ApiError(2006, '账号已被封禁', null, 403)
+  }
+  blockedTokens.add(token)
   currentUser = null
 }
 
@@ -134,7 +143,7 @@ function requireSession(): UserProfile {
     throw new ApiError(1003, '登录已注销，请重新登录', null, 401)
   }
   const authoritative = lookupProfileForPublic(session.id)
-  if (authoritative?.status === 'banned') {
+  if ((authoritative ?? session).status !== 'active') {
     handleBannedUser()
     throw new ApiError(2006, '账号已被封禁', null, 403)
   }
@@ -154,9 +163,8 @@ export function requireMockCurrentUser(): UserProfile {
 }
 
 /**
- * 商品域准入（契约 403/1004，AC-02 最硬准入线）：会话用户须已通过校园认证
- * （approved；管理员按契约总则恒 approved）。未认证 → 统一引导认证页
- * （与 http 拦截器同源，防循环：游客页/认证页本身不触发）并抛 1004 供页面反馈。
+ * verified 准入允许在用管理员与已通过校园认证的学生。
+ * 未认证学生触发认证引导，并抛出 403/1004 供页面反馈。
  */
 let certificationProbe: { version: number; promise: Promise<void> } | null = null
 function refreshMockCertificationIdentity(): void {
@@ -180,7 +188,7 @@ function refreshMockCertificationIdentity(): void {
 
 export function requireVerifiedSession(): UserProfile {
   const user = requireSession()
-  if (user.auth_status !== 'approved') {
+  if (user.role !== 'admin' && user.auth_status !== 'approved') {
     refreshMockCertificationIdentity()
     throw new ApiError(1004, '请先完成校园认证', null, 403)
   }
@@ -206,7 +214,7 @@ export function mockGetMe(options?: { callerHandlesIdentityErrors?: boolean }): 
   const identityVersion = useAuthStore.getState().identityVersion
   return delay(300).then(() => {
     if (requestedToken !== useAuthStore.getState().token || identityVersion !== useAuthStore.getState().identityVersion) {
-      throw new ApiError(-1, '请求已失效', null)
+      throw new ApiError(-1, '请求已失效', null, 401)
     }
     const session = getMockCurrentUser()
     if (!session) {
@@ -253,7 +261,7 @@ export function mockUpdateMe(body: ProfileUpdateInput): Promise<UserProfile> {
       if (error) fields.phone = error
     }
     if (Object.keys(fields).length > 0) {
-      throw new ApiError(9001, '参数校验失败', { fields })
+      throw new ApiError(9001, '参数校验失败', { fields }, 422)
     }
     if ('nickname' in body && body.nickname !== undefined) {
       user.nickname = body.nickname
@@ -277,11 +285,11 @@ export function mockChangePassword(oldPassword: string, newPassword: string): Pr
     const user = requireSession()
     const passwordError = validatePassword(newPassword)
     if (passwordError) {
-      throw new ApiError(9001, '参数校验失败', { fields: { new_password: passwordError } })
+      throw new ApiError(9001, '参数校验失败', { fields: { new_password: passwordError } }, 422)
     }
     const account = requireMockAccount(user.id)
     if (account.password !== oldPassword) {
-      throw new ApiError(2003, '原密码错误', null)
+      throw new ApiError(2003, '原密码错误', null, 400)
     }
     account.password = newPassword
   })
@@ -324,7 +332,7 @@ export function mockUploadAvatar(file: File): Promise<UserProfile> {
     const user = requireSession()
     const fileError = validateUploadFile(file, '头像')
     if (fileError) {
-      throw new ApiError(9001, '参数校验失败', { fields: { file: fileError } })
+      throw new ApiError(9001, '参数校验失败', { fields: { file: fileError } }, 422)
     }
     const id = nextImageId()
     const fallback = (): string => avatarPlaceholder(id)
@@ -519,14 +527,14 @@ export function mockGetPublicProfile(id: number): Promise<UserPublicProfile> {
     const viewer = requireVerifiedSession()
     const profile = lookupProfileForPublic(id)
     if (!profile) {
-      throw new ApiError(9002, '用户不存在', null)
+      throw new ApiError(9002, '用户不存在', null, 404)
     }
     // 可见性：本人查看允许；管理员跨校可见；学生须与目标同校（非本校 → 404/9002 防探测）
     const sameSchool =
       viewer.role === 'admin' ||
       (viewer.school != null && profile.school != null && viewer.school.id === profile.school.id)
     if (!sameSchool) {
-      throw new ApiError(9002, '用户不存在', null)
+      throw new ApiError(9002, '用户不存在', null, 404)
     }
     return {
       id: profile.id,
@@ -546,22 +554,17 @@ export function mockListUserReviews(id: number, page = 1, pageSize = 20): Promis
     const viewer = requireVerifiedSession()
     const profile = lookupProfileForPublic(id)
     if (!profile) {
-      throw new ApiError(9002, '用户不存在', null)
+      throw new ApiError(9002, '用户不存在', null, 404)
     }
     const sameSchool =
       viewer.role === 'admin' ||
       (viewer.school != null && profile.school != null && viewer.school.id === profile.school.id)
     if (!sameSchool) {
-      throw new ApiError(9002, '用户不存在', null)
+      throw new ApiError(9002, '用户不存在', null, 404)
     }
-    const selected = paginateReviews(reviewsOfUser(id), page, pageSize)
+    const selected = paginate(reviewsOfUser(id), page, pageSize)
     return { ...selected, items: selected.items.map((item) => ({
       rating: item.rating, content: item.content ?? null, created_at: item.created_at, reviewer: '买家' as const,
     })) }
   })
-}
-
-/** 评价列表分页切片：复用 mock/paginate.ts 单文件唯一实现（遗留 #5 口径） */
-function paginateReviews(items: ReviewItem[], page: number, pageSize: number): Paginated<ReviewItem> {
-  return paginate(items, page, pageSize)
 }
