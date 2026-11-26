@@ -234,6 +234,7 @@ try {
         assert.ok(container.textContent.includes(copy), copy)
         assert.equal(container.querySelectorAll('[role="alert"]').length, 0)
         if (href) assert.ok(container.querySelector('.state-view--empty a[href="' + href + '"]'))
+        if (url === '/') assert.equal(banner(), null, '普通成功空结果只显示空态')
         if (url === '/chat/42') {
           assert.ok(container.querySelector('textarea#chat-window-input'))
           assert.doesNotMatch(container.textContent, /可以先打个招呼/)
@@ -254,6 +255,12 @@ try {
     }, { overrides: { '/recommendations/home': { items: [product], degraded: true } } })
 
     const homeUrl = '/recommendations/home'
+    const emptyReason = '本次画像存储不可用'
+    await render('/', () => {
+      assert.match(container.querySelector('.state-view--empty').textContent, /本校暂无推荐商品/)
+      assert.equal(banner()?.querySelector('p').textContent, emptyReason)
+    }, { overrides: { [homeUrl]: { items: [], degraded: true, degraded_reason: emptyReason } } })
+
     const oldReason = '旧推荐已降级'
     const homeOverrides = { [homeUrl]: { items: [product], degraded: true, degraded_reason: oldReason } }
     const recommendationLink = () => container.querySelector('ul[aria-label="推荐商品列表"] a[href="/products/42"]')
@@ -399,20 +406,43 @@ try {
     console.error = originalError
   }
 
+  const degradedHealth = {
+    status: 'degraded',
+    checked_at: '2026-09-01T09:30:00+08:00',
+    services: {
+      mysql: { status: 'up', latency_ms: 3, error: null },
+      mongodb: { status: 'up', latency_ms: 5, error: null },
+      redis: { status: 'up', latency_ms: 1, error: null },
+      chroma: { status: 'down', latency_ms: null, error: '连接超时' },
+    },
+    embedding: { mode: 'cloud', model: 'qwen3.7-text-embedding-flash', dim: 1024, status: 'up' },
+  }
+  const timeoutResponses = {
+    '/recommendations/home': { items: [], degraded: true },
+    '/products/search': { ...page, degraded: true },
+    '/health': degradedHealth,
+  }
   http.defaults.adapter = async (config) => {
     assert.equal(config.timeout, 15_000, config.url)
-    const result = { degraded: true }
+    assert.ok(Object.hasOwn(timeoutResponses, config.url), config.url)
+    const result = timeoutResponses[config.url]
     return { status: 200, statusText: 'OK', headers: {}, config, data: { code: 0, message: 'ok', data: result } }
   }
-  for (const result of await Promise.all([ui.getHomeFeed(), ui.searchProducts('键盘', {}), ui.getHealth()])) {
-    assert.equal(result.degraded, true)
-  }
+  const [feedResult, searchResult, healthResult] = await Promise.all([ui.getHomeFeed(), ui.searchProducts('键盘', {}), ui.getHealth()])
+  assert.equal(feedResult.degraded, true)
+  assert.equal(searchResult.degraded, true)
+  assert.deepEqual(healthResult, degradedHealth)
 
   const invalidLogout = { status: 401, code: 1001, message: '未登录或令牌无效', data: null }
   useAuthStore.getState().clearAuth()
   await assert.rejects(ui.mockLogout(), invalidLogout)
+  useAuthStore.getState().setAuth('invalid-token', user)
+  await assert.rejects(ui.mockLogout(), invalidLogout)
   const session = await ui.mockLogin({ account: 'student02', password: 'Pass1234' })
   useAuthStore.getState().setAuth(session.access_token, session.user)
+  const restoredUi = await import(pathToFileURL(join(temp, 'entry.js')).href + '?restored-session')
+  assert.equal(restoredUi.useAuthStore.getState().token, session.access_token)
+  assert.deepEqual(await restoredUi.mockLogout(), {})
   const initial = await ui.mockGetHomeFeed()
   assert.equal(initial.degraded, undefined)
   for (let refresh = 1; refresh <= 3; refresh += 1) {
@@ -484,7 +514,9 @@ try {
   }
 
   assert.deepEqual(await ui.mockLogout(), {})
-  await assert.rejects(ui.mockLogout(), invalidLogout)
+  await assert.rejects(ui.mockLogout(), {
+    status: 401, code: 1003, message: '登录已注销，请重新登录', data: null,
+  })
 
   const adminSession = await ui.mockLogin({ account: 'admin01', password: 'Pass1234' })
   ui.setMockAuthStatus(adminSession.user.id, 'unverified')

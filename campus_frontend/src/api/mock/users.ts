@@ -31,6 +31,13 @@ let currentUser: UserProfile | null = null
 const blockedTokens = new Set<string>()
 const tokenOwners = new Map<string, number>()
 
+// 页面刷新后，恢复 authStore 已持久化的、格式与用户 ID 均匹配的 mock 令牌。
+const { token: restoredToken, user: restoredUser } = useAuthStore.getState()
+const restoredTokenOwner = restoredToken?.match(/^mock-token-(\d+)-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)?.[1]
+if (restoredToken && restoredUser && restoredTokenOwner === String(restoredUser.id)) {
+  tokenOwners.set(restoredToken, restoredUser.id)
+}
+
 export function registerMockToken(token: string, userId: number): void { tokenOwners.set(token, userId) }
 export function invalidateMockUserTokens(userId: number): void {
   for (const [token, owner] of tokenOwners) if (owner === userId) blockedTokens.add(token)
@@ -72,8 +79,11 @@ export function mockSetSession(profile: UserProfile): void {
 /** 登出校验当前令牌，并在等待响应期间阻止同一会话再次登出。 */
 export function endMockSession(): void {
   const { token, user } = useAuthStore.getState()
-  if (!token || !user || blockedTokens.has(token)) {
+  if (!token || !user || tokenOwners.get(token) !== user.id) {
     throw new ApiError(1001, '未登录或令牌无效', null, 401)
+  }
+  if (blockedTokens.has(token)) {
+    throw new ApiError(1003, '登录已注销，请重新登录', null, 401)
   }
   const profile = lookupProfileForPublic(user.id) ?? user
   if (profile.status !== 'active') {

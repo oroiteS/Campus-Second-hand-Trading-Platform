@@ -312,7 +312,8 @@ export function mockRegister(body: RegisterInput): Promise<UserProfile> {
 }
 
 /**
- * POST /api/auth/logout：登出同时清除 mock 内存会话（与 authStore 清令牌一致）。
+ * POST /api/auth/logout：立即将令牌加入黑名单并清除 mock 内存会话。
+ * 同一令牌再次请求时返回 401/1003，客户端在首次成功后清除 authStore。
  * mock 走契约正常路径（data = {}）；Redis 故障降级（degraded/degraded_reason）
  * 由真实后端触发，消费端（ProfilePage）已按契约字段做用户可见提示。
  */
