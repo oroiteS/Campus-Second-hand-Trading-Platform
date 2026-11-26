@@ -177,6 +177,23 @@ def _delivery_for(client, user_id: int, event: str, payload: dict) -> Delivery:
     )
 
 
+def _reap_finished_event(sid: str, monkeypatch) -> threading.Event:
+    """在指定 SID 完成世代推进及业务收尾后发出信号。"""
+    finished = threading.Event()
+    original_hook = gate._reap_hook
+    assert original_hook is not None
+
+    def notify_after_reap(reaped_sid: str) -> None:
+        try:
+            original_hook(reaped_sid)
+        finally:
+            if reaped_sid == sid:
+                finished.set()
+
+    monkeypatch.setattr(gate, "_reap_hook", notify_after_reap)
+    return finished
+
+
 @contextlib.contextmanager
 def _inject_send_packet(action):
     """包裹 ``server._send_eio_packet``（与 test client mock 同为实例属性）。
@@ -1117,29 +1134,65 @@ class TestGateConcurrency:
     def test_disconnect_injected_out_of_lock_window(
         self, ws, pair, conv_id, monkeypatch
     ):
-        """场景② 锁外窗口注入 disconnect：phase③ 重验拒绝，零投递，
-        注册表一致（reaper 转世代）。"""
+        """场景② 锁外断连：phase③ 先看到 dead mark，reaper 随后转世代。"""
         alice, bob = pair
         alice_client, bob_client = ws(alice), ws(bob)
         _drain(alice_client)
         _drain(bob_client)
         delivery = _delivery_for(
             bob_client, bob["id"], "message:error", {"code": 9005, "message": "w"})
-        bob_sid = _sid_of(bob_client)  # 断开后 manager 映射被移除，先取
-        gen_before = gate.generation_of(bob_sid)
-        bob_uid = bob["id"]
-        orig_self_authority = cs.ws_self_authority
+        bob_sid, gen_before = delivery.sid, delivery.generation
+        allow_generation_bump = threading.Event()
+        reap_finished = _reap_finished_event(bob_sid, monkeypatch)
+        original_unregister = gate.unregister_generation
+
+        def unregister_after_recheck(sid: str):
+            # reaper 此时尚未取得推进世代所需的门控锁。
+            if sid == bob_sid:
+                allow_generation_bump.wait()
+            return original_unregister(sid)
 
         def authority_with_disconnect():
-            # 锁外窗口（phase① 与 phase③ 之间）注入真实 Server.disconnect
             sio_singleton.server.disconnect(bob_sid, namespace="/")
-            return orig_self_authority(bob_uid)
+            return cs.ws_self_authority(bob["id"])
 
-        monkeypatch.setattr(cs, "ws_self_authority", authority_with_disconnect)
+        monkeypatch.setattr(gate, "unregister_generation", unregister_after_recheck)
+        try:
+            gate.deliver_with_snapshot(delivery, auth_fn=authority_with_disconnect)
+            assert delivery.result == "REJECTED_CLOSED"
+            assert delivery.detail.startswith("dead mark: ")
+            assert delivery.t_commit == 0.0
+            assert _drain(bob_client) == []
+        finally:
+            allow_generation_bump.set()
+            reaped = reap_finished.wait(timeout=T_WAIT)
+        assert reaped, "reaper 未完成断连收尾"
+        rec = gate.record_of(bob_sid)
+        assert rec.alive is False
+        assert rec.generation == gen_before + 1
+
+    def test_disconnect_injected_out_of_lock_window_after_reaper_generation_bump(
+        self, ws, pair, conv_id, monkeypatch
+    ):
+        """场景② 锁外断连：reaper 先转世代，phase③ 拒绝旧世代投递。"""
+        alice, bob = pair
+        alice_client, bob_client = ws(alice), ws(bob)
+        _drain(alice_client)
+        _drain(bob_client)
+        delivery = _delivery_for(
+            bob_client, bob["id"], "message:error", {"code": 9005, "message": "w"})
+        bob_sid, gen_before = delivery.sid, delivery.generation
+        reap_finished = _reap_finished_event(bob_sid, monkeypatch)
+
+        def authority_with_disconnect():
+            sio_singleton.server.disconnect(bob_sid, namespace="/")
+            assert reap_finished.wait(timeout=T_WAIT), "reaper 未完成断连收尾"
+            return cs.ws_self_authority(bob["id"])
+
         gate.deliver_with_snapshot(delivery, auth_fn=authority_with_disconnect)
-        assert delivery.result == "REJECTED_CLOSED"
-        assert _drain(bob_client) == []  # 零投递
-        assert _wait_quiet()
+        assert delivery.result == "REJECTED_GENERATION", delivery.detail
+        assert delivery.t_commit == 0.0
+        assert _drain(bob_client) == []
         rec = gate.record_of(bob_sid)
         assert rec.alive is False
         assert rec.generation == gen_before + 1
