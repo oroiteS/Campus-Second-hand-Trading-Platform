@@ -309,7 +309,7 @@ class TestSingleInstanceLeaseGuard:
 
 
 class TestUploadsExclusiveSave:
-    """_save_exclusive：同哈希并发复用核验一致；异哈希拒绝（不覆盖）。"""
+    """save_exclusive：同哈希并发复用核验一致；异哈希拒绝（不覆盖）。"""
 
     def _rel(self, digest: str) -> str:
         return f"product/2026-11/{digest}.png"
@@ -319,8 +319,8 @@ class TestUploadsExclusiveSave:
         data = b"png-bytes"
         digest = uploads.hashlib.sha256(data).hexdigest()
         with app.app_context():
-            uploads._save_exclusive(self._rel(digest), data)
-            uploads._save_exclusive(self._rel(digest), data)  # 复用不抛
+            uploads.save_exclusive(self._rel(digest), data)
+            uploads.save_exclusive(self._rel(digest), data)  # 复用不抛
         saved = tmp_path / "uploads" / "product" / "2026-11" / f"{digest}.png"
         assert saved.read_bytes() == data
 
@@ -334,6 +334,6 @@ class TestUploadsExclusiveSave:
         target.parent.mkdir(parents=True)
         target.write_bytes(b"tampered")
         with app.app_context(), pytest.raises(ApiError) as exc_info:
-            uploads._save_exclusive(rel, b"incoming")
+            uploads.save_exclusive(rel, b"incoming")
         assert exc_info.value.error.code == 9001
         assert target.read_bytes() == b"tampered"  # 未覆盖

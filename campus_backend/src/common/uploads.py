@@ -33,7 +33,8 @@ _EXT_MIME = {
     "webp": "image/webp",
 }
 # 值域随批次扩展（b2 商品图 product；b4 聊天图 image_message，复用同一
-# 五件套校验），与模型 purpose 注释一致
+# 五件套校验），与模型 purpose 注释一致。孤儿清理只处理 product；
+# image_message 的引用和读取随会话，不按商品关联判定可清理性。
 _PURPOSES = ("avatar", "student_card", "product", "image_message")
 
 
@@ -86,7 +87,7 @@ def _file_error(reason: str) -> ApiError:
     return ApiError(ErrorCode.VALIDATION_ERROR, data={"fields": {"file": reason}})
 
 
-def _save_exclusive(rel_path: str, data: bytes) -> None:
+def save_exclusive(rel_path: str, data: bytes) -> None:
     """规范路径独占落盘（注册表锁内；同哈希复用前核验字节一致）。
 
     绝不截断覆盖：目标已存在 → 读回比对 sha256，一致复用、不一致拒绝
@@ -139,7 +140,7 @@ def validate_and_save(file_storage: "FileStorage | None", purpose: str) -> Image
     digest = hashlib.sha256(data).hexdigest()
     month_dir = datetime.now(_CST).strftime("%Y-%m")
     rel_path = f"{purpose}/{month_dir}/{digest}.{ext}"
-    _save_exclusive(rel_path, data)
+    save_exclusive(rel_path, data)
 
     # v2.3 A.5/A.6 三态：**新上传一律 unused**（owner 未绑定独立预览的
     # 半边）；模型列默认 unknown 仅服务存量旧图（迁移 server_default 同），
