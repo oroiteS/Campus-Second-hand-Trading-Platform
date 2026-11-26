@@ -24,6 +24,8 @@ const routes = [
   ['/chat/:id', 'chat/ChatWindowPage'],
   ['/users/:id', 'user/UserProfilePage'],
   ['/profile', 'account/ProfilePage'],
+  ['/certification', 'account/CertificationPage'],
+  ['/products/:id/edit', 'product/ProductPublishPage'],
   ['/login', 'auth/LoginPage'],
   ['/admin/certifications', 'admin/CertificationQueuePage'],
   ['/admin/users', 'admin/UserManagePage'],
@@ -52,7 +54,7 @@ const responses = new Map([
   ['/categories', []], ['/schools', []], ['/admin/schools', []], ['/admin/categories', []],
   ['/recommendations/home', { items: [] }], ['/products/search', page], ['/products', page],
   ['/products/mine', page], ['/favorites/mine', page], ['/orders', page], ['/conversations', page],
-  ['/conversations/42/messages', { ...page, can_write: true }],
+  ['/conversations/42/messages', { ...page, can_write: true }], ['/certification/applications/mine', []],
   ['/users/42', { ...user, id: 42, on_sale_count: 0, review_stats: { count: 0, average: null, distribution: {} } }], ['/users/42/reviews', page], ['/users/me', user],
   ['/admin/certifications', page], ['/admin/users', page], ['/admin/products', page],
   ['/admin/logs', page], ['/admin/stats/overview', overview], ['/admin/stats/trend', { days: 7, points: [] }],
@@ -145,7 +147,7 @@ try {
   async function render(url, exercise, { identity = user, overrides = {} } = {}) {
     const unexpected = []
     http.defaults.adapter = async (config) => {
-      const data = Object.hasOwn(overrides, config.url) ? overrides[config.url] : responses.get(config.url)
+      const data = await (Object.hasOwn(overrides, config.url) ? overrides[config.url] : responses.get(config.url))
       if (data === undefined) {
         unexpected.push(config.url)
         throw new Error('Unexpected HTTP request: ' + config.url)
@@ -226,7 +228,12 @@ try {
         assert.ok(container.textContent.includes(copy), copy)
         assert.equal(container.querySelectorAll('[role="alert"]').length, 0)
         if (href) assert.ok(container.querySelector('.state-view--empty a[href="' + href + '"]'))
-        if (url === '/chat/42') assert.ok(container.querySelector('textarea#chat-window-input'))
+        if (url === '/chat/42') {
+          assert.ok(container.querySelector('textarea#chat-window-input'))
+          assert.doesNotMatch(container.textContent, /可以先打个招呼/)
+          assert.match(container.textContent, /当前暂不可发送，请刷新后重试/)
+          assert.ok(button('发送').disabled)
+        }
         if (url === '/admin/stats') {
           assert.match(container.textContent, /所选时段暂无趋势数据/)
           assert.equal(container.querySelectorAll('div[role="img"]').length, 0)
@@ -265,15 +272,85 @@ try {
     }
 
     const target = { ...user, product_count: 0, order_count: 0 }
+    const cases = [
+      ['/admin/users', '没有符合条件的用户', '小明', { ...page, items: [target], total: 1, pages: 1 }],
+      ['/admin/products', '没有符合条件的商品', '机械键盘', { ...products, items: [{ ...product, seller: user, school }] }],
+      ['/admin/logs', '暂无操作日志', '测试管理日志', { ...page, items: [{ id: 1, operator: admin, target_type: 'user', target_label: '测试管理日志', action: 'ban', created_at: user.created_at }], total: 1, pages: 1 }],
+      ['/admin/categories', '暂无分类', '示例分类', [{ id: 1, name: '示例分类', status: 'enabled', sort_order: 0, on_sale_count: 0, product_count: 0 }], []],
+      ['/admin/schools', '暂无学校', '示例大学', [{ ...school, status: 'enabled', campuses: [] }], []],
+    ]
+    for (const [url, emptyCopy, rowCopy, populated, emptyResult = page] of cases) {
+      const persistent = Array.isArray(emptyResult)
+      for (const result of [emptyResult, populated]) {
+        const first = Promise.withResolvers()
+        const second = Promise.withResolvers()
+        const listOverrides = { [url]: first.promise }
+        const failure = '列表服务暂不可用'
+        const hasEmptyCopy = () => container.textContent.includes(emptyCopy)
+        await render(url, async () => {
+          assert.equal(hasEmptyCopy(), false, '首次请求待定时隐藏空态')
+          assert.ok(container.querySelector('[aria-busy="true"]'))
+          await act(async () => { first.resolve(new Error(failure)) })
+          const alert = container.querySelector('[role="alert"]')
+          assert.ok(alert?.textContent.includes(failure))
+          assert.equal(hasEmptyCopy(), false, '读取失败时隐藏空态')
+          if (persistent) assert.equal(alert.querySelector('.ant-alert-close-icon'), null)
+
+          listOverrides[url] = second.promise
+          const retry = () => button(persistent ? '重试加载' : '重试')
+          await click(retry())
+          assert.equal(hasEmptyCopy(), false, '重试待定时隐藏空态')
+          if (persistent) {
+            assert.ok(container.textContent.includes(failure), '重试期间保留读取错误')
+            assert.ok(retry())
+          }
+          await act(async () => { second.resolve(result) })
+          assert.equal(hasEmptyCopy(), result === emptyResult)
+          assert.equal(container.textContent.includes(rowCopy), result === populated)
+          assert.equal(container.querySelector('[role="alert"]'), null)
+          assert.equal(retry(), undefined)
+        }, { identity: admin, overrides: listOverrides })
+      }
+    }
+
+    for (const [identity, title] of [
+      [{ ...user, auth_status: 'pending' }, '认证审核中'],
+      [user, '已通过校园认证'],
+      [{ ...user, auth_status: 'rejected' }, '认证被驳回'],
+      [{ ...admin, auth_status: 'unverified' }, '管理员账号无需校园认证'],
+    ]) {
+      await render('/certification', () => {
+        assert.equal(container.querySelector('.ant-alert-title')?.textContent, title)
+      }, { identity })
+    }
+    await render('/products/42/edit', () => {
+      assert.equal(container.querySelector('.ant-alert-title')?.textContent, '当前状态不可编辑')
+    }, { overrides: { '/products/42': { ...product, seller: user, status: 'sold', description: '测试商品', images: [] } } })
+
+    const targetList = (row) => ({ ...page, items: [row], total: 1, pages: 1 })
+    const userListUrl = '/admin/users'
+    const userStatusUrl = userListUrl + '/1002/status'
+    const revokeUrl = userListUrl + '/1002/certification/revoke'
+    const userOverrides = { [userListUrl]: targetList(target) }
     await render('/admin/users', async () => {
-      await click(button('撤销认证'))
-      await click(button('确认撤销'))
-      assert.equal(banner()?.querySelector('p').textContent, '认证已撤销，部分关联服务暂不可用')
-      assert.ok(container.querySelector('input#user-keyword:not(:disabled)'))
-    }, { identity: admin, overrides: {
-      '/admin/users': { ...page, items: [target], total: 1, pages: 1 },
-      '/admin/users/1002/certification/revoke': { ...target, auth_status: 'unverified', degraded: true, degraded_reason: '认证已撤销，部分关联服务暂不可用' },
-    } })
+      for (const [label, endpoint, confirm, updated] of [
+        ['封禁', userStatusUrl, '确定', { ...target, status: 'banned' }],
+        ['解封', userStatusUrl, '确定', target],
+        ['撤销认证', revokeUrl, '确认撤销', { ...target, auth_status: 'unverified' }],
+      ]) {
+        userOverrides[endpoint] = { ...updated, degraded: true }
+        await click(button(label))
+        await click(button(confirm))
+        assert.equal(banner()?.querySelector('p').textContent, '用户状态已更新，部分关联服务暂不可用', label)
+        assert.ok(container.querySelector('input#user-keyword:not(:disabled)'))
+
+        userOverrides[endpoint] = updated
+        userOverrides[userListUrl] = targetList(updated)
+        await click(button(label))
+        await click(button(confirm))
+        assert.equal(banner(), null, label)
+      }
+    }, { identity: admin, overrides: userOverrides })
   } finally {
     console.warn = originalWarn
     console.error = originalError
@@ -304,7 +381,7 @@ try {
       username, reset_channel: 'student_no', reset_value: '0000000000', new_password: 'Next1234',
     }), { status: 422, code: 2004, message: '重置凭证不匹配', data: null })
   }
-  console.log('首页、搜索、登出和管理操作降级反馈，16 个页面空态、错误重试和 mock 字段口径通过。')
+  console.log('16 个页面空态、管理列表待定/失败/重试、断连聊天、五处 Alert 标题、降级反馈和 mock 字段验证通过。')
 } finally {
   for (const { port1, port2 } of messageChannels) {
     port1.close()

@@ -57,7 +57,7 @@ export function UserManagePage() {
     {(message || error) && <p role="alert">{message || error} {error && <Button onClick={retry}>重试</Button>}</p>}
     {degradation && <DegradedBanner reason={degradation.degraded_reason} fallback="用户状态已更新，部分关联服务暂不可用" />}
     <div className="admin-scroll-region admin-table-1200" role="region" aria-label="用户表格，可纵向与横向滚动" tabIndex={0} aria-busy={fetching || busy}>
-      <Table<User> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} pagination={false} locale={{ emptyText: error ? null : <span role="status">没有符合条件的用户，可调整筛选条件</span> }} columns={[
+      <Table<User> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} pagination={false} locale={{ emptyText: fetching || error ? null : <span role="status">没有符合条件的用户，可调整筛选条件</span> }} columns={[
         { title: '展示名', dataIndex: 'display_name' }, { title: '用户名', dataIndex: 'username' }, { title: '学号', dataIndex: 'student_no' },
         { title: '学校', render: (_, row) => row.school?.name ?? '—' }, { title: '角色', render: (_, row) => ROLE_TEXT[row.role] }, { title: '认证状态', render: (_, row) => <Tag>{AUTH_STATUS_TEXT[row.auth_status]}</Tag> },
         { title: '账号状态', render: (_, row) => USER_ACCOUNT_STATUS_TEXT[row.status] }, { title: '商品数', dataIndex: 'product_count' }, { title: '订单数', dataIndex: 'order_count' }, { title: '注册时间', dataIndex: 'created_at' },

@@ -24,7 +24,7 @@ export function AdminLogPage() {
     </div>
     {error && <div role="alert">{error} <Button onClick={retry}>重试</Button></div>}
     <div className="admin-scroll-region admin-table-800" role="region" aria-label="操作日志表格，可纵向与横向滚动" tabIndex={0}>
-      <Table<Log> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} locale={{ emptyText: error ? null : <span role="status">暂无操作日志，可调整筛选条件</span> }} pagination={false} columns={[
+      <Table<Log> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} locale={{ emptyText: fetching || error ? null : <span role="status">暂无操作日志，可调整筛选条件</span> }} pagination={false} columns={[
         { title: '时间', dataIndex: 'created_at' },
         { title: '操作人', render: (_, row) => row.operator.display_name },
         { title: '对象类型', render: (_, row) => <Tag>{ADMIN_LOG_TARGET_TEXT[row.target_type]}</Tag> },

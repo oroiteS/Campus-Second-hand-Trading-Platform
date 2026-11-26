@@ -722,6 +722,9 @@ try {
         await act(async () => { histories[1].resolve(histories[1].response(page(canWrite))); await nextTurn() })
         const textarea = w.document.querySelector('textarea')
         assert.ok(textarea, 'H2 完成后真实输入框可见')
+        const emptyStatus = w.document.querySelector('.chat-window > [role="status"]')
+        assert.equal(emptyStatus?.textContent, canWrite ? '还没有聊天记录，可以先打个招呼' : '还没有聊天记录')
+        assert.equal(w.document.body.textContent.includes('当前暂不可发送，请刷新后重试'), !canWrite)
         const setter = Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype, 'value').set
         await act(async () => { setter.call(textarea, '确定性交错消息'); textarea.dispatchEvent(new w.Event('input', { bubbles: true })); await nextTurn() })
         const send = w.document.querySelector('button.chat-window__send')

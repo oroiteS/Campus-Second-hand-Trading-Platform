@@ -19,6 +19,7 @@ export default function SchoolManagePage() {
   const [schools, setSchools] = useState<School[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [listError, setListError] = useState('')
   const [error, setError] = useState('')
   const [importError, setImportError] = useState('')
   const [result, setResult] = useState<ImportResult | null>(null)
@@ -33,9 +34,18 @@ export default function SchoolManagePage() {
   const merging = !!editing?.multi_campus && multi === false
   const visibleSchools = useMemo(() => filterSchools(schools, keyword), [schools, keyword])
   const load = useCallback(async () => {
-    const current = generation.current
-    setLoading(true); setError('')
-    try { const list = await listSchools(); if (generation.current === current) setSchools(list) } catch (e) { if (generation.current === current) setError(e instanceof Error ? e.message : '加载失败') } finally { if (generation.current === current) setLoading(false) }
+    const current = ++generation.current
+    setLoading(true)
+    try {
+      const list = await listSchools()
+      if (generation.current !== current) return
+      setSchools(list)
+      setListError('')
+    } catch (e) {
+      if (generation.current === current) setListError(e instanceof Error ? e.message || '加载失败' : '加载失败')
+    } finally {
+      if (generation.current === current) setLoading(false)
+    }
   }, [])
   useEffect(() => {
     let active = true
@@ -109,10 +119,10 @@ export default function SchoolManagePage() {
     </Card>
     <div className="school-manage__search">
       <Input allowClear value={keyword} onChange={e => setKeyword(e.target.value)} placeholder="搜索学校名称或校区名称" aria-label="搜索学校名称或校区名称" />
-      <p className="school-manage__count" role="status">共 {schools.length} 所学校，匹配 {visibleSchools.length} 所</p>
+      {!loading && !listError && <p className="school-manage__count" role="status">共 {schools.length} 所学校，匹配 {visibleSchools.length} 所</p>}
     </div>
-    <div className="school-manage__list admin-scroll-region" role="region" aria-label="学校列表，可纵向滚动" tabIndex={0}>{loading ? <p role="status">加载中…</p> : schools.length === 0 ? (error ? null : <p role="status">暂无学校，可新增或导入学校</p>) : visibleSchools.length === 0 ? <div className="school-manage__empty"><p role="status">没有匹配的学校，试试其他关键词</p><Button onClick={() => setKeyword('')}>清空关键词</Button></div> : visibleSchools.map(s => <Card key={s.id} className={s.status === 'disabled' ? 'school-manage__disabled' : ''} title={s.name} extra={<Button onClick={() => begin(s)}>编辑</Button>}><p>{s.multi_campus ? '多校区' : '单校区'} · {s.status === 'enabled' ? '启用' : '停用'}</p><p>{s.campuses.map(c => <Tag key={c.id}>{c.name}{c.status === 'disabled' ? '（停用）' : ''}</Tag>)}</p><Switch checked={s.status === 'enabled'} disabled={busy} aria-label={`${s.name}启用状态`} onChange={v => void toggle(s, v)} /></Card>)}</div>
-    {error && !loading && <Button onClick={() => void load()}>重试加载</Button>}
+    {listError && <Alert type="error" role="alert" title={listError} showIcon action={<Button disabled={busy} loading={loading} onClick={() => void load()}>重试加载</Button>} />}
+    <div className="school-manage__list admin-scroll-region" role="region" aria-label="学校列表，可纵向滚动" tabIndex={0}>{loading ? <p role="status">加载中…</p> : listError ? null : schools.length === 0 ? <p role="status">暂无学校，可新增或导入学校</p> : visibleSchools.length === 0 ? <div className="school-manage__empty"><p role="status">没有匹配的学校，试试其他关键词</p><Button onClick={() => setKeyword('')}>清空关键词</Button></div> : visibleSchools.map(s => <Card key={s.id} className={s.status === 'disabled' ? 'school-manage__disabled' : ''} title={s.name} extra={<Button onClick={() => begin(s)}>编辑</Button>}><p>{s.multi_campus ? '多校区' : '单校区'} · {s.status === 'enabled' ? '启用' : '停用'}</p><p>{s.campuses.map(c => <Tag key={c.id}>{c.name}{c.status === 'disabled' ? '（停用）' : ''}</Tag>)}</p><Switch checked={s.status === 'enabled'} disabled={busy} aria-label={`${s.name}启用状态`} onChange={v => void toggle(s, v)} /></Card>)}</div>
     <Modal title={editing ? '编辑学校' : '新增学校'} open={open} onCancel={() => setOpen(false)} onOk={() => form.submit()} confirmLoading={busy} destroyOnHidden>
       {error && <Alert type="error" role="alert" title={error} />}
       <Form form={form} layout="vertical" onFinish={save} initialValues={{ multi_campus: false, campuses: [] }}>

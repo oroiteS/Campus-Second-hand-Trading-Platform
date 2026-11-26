@@ -631,7 +631,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
         onRetry={refreshHistory}
       >
         <div className="chat-window">
-          {items.length === 0 && <p role="status">还没有聊天记录，可以先打个招呼</p>}
+          {items.length === 0 && <p role="status">{writable && connected ? '还没有聊天记录，可以先打个招呼' : '还没有聊天记录'}</p>}
           {page < pages && (
             <div className="chat-window__earlier">
               <Button size="small" loading={loadingEarlier} onClick={loadEarlier}>

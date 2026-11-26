@@ -10,13 +10,33 @@ export default function CategoryManagePage() {
   const [items, setItems] = useState<Category[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [listError, setListError] = useState('')
   const [error, setError] = useState('')
   const [editing, setEditing] = useState<Category | null>(null)
   const [open, setOpen] = useState(false)
   const [form] = Form.useForm<Values>()
   const reordering = useRef(false)
-  const load = useCallback(async () => { setLoading(true); setError(''); try { setItems(await listAdminCategories()) } catch (e) { setError(e instanceof Error ? e.message : '加载失败') } finally { setLoading(false) } }, [])
-  useEffect(() => { let active = true; void Promise.resolve().then(() => { if (active) void load() }); return () => { active = false } }, [load])
+  const generation = useRef(0)
+  const load = useCallback(async () => {
+    const current = ++generation.current
+    setLoading(true)
+    try {
+      const list = await listAdminCategories()
+      if (generation.current !== current) return
+      setItems(list)
+      setListError('')
+    } catch (e) {
+      if (generation.current === current) setListError(e instanceof Error ? e.message || '加载失败' : '加载失败')
+    } finally {
+      if (generation.current === current) setLoading(false)
+    }
+  }, [])
+  useEffect(() => {
+    let active = true
+    const lifetime = generation
+    void Promise.resolve().then(() => { if (active) void load() })
+    return () => { active = false; lifetime.current++ }
+  }, [load])
   const begin = (item: Category | null) => { setEditing(item); form.resetFields(); form.setFieldsValue(item ? { name: item.name, sort_order: item.sort_order } : { name: '', sort_order: 0 }); setOpen(true) }
   const save = async (values: Values) => { setBusy(true); setError(''); try { if (editing) await updateCategory(editing.id, values); else await createCategory(values); setOpen(false); await load() } catch (e) { setError(e instanceof Error ? e.message : '保存失败') } finally { setBusy(false) } }
   const change = async (item: Category, changes: Partial<Values>) => { setBusy(true); setError(''); try { await updateCategory(item.id, { name: item.name, ...changes }); await load() } catch (e) { setError(e instanceof Error ? e.message : '操作失败') } finally { setBusy(false) } }
@@ -49,22 +69,27 @@ export default function CategoryManagePage() {
       if (refreshed.length !== desired.length || refreshed.some((c, i) => c.id !== desired[i].id)) setError('排序期间列表发生变化，请核对当前顺序。')
     } catch (e) {
       let refreshed = false
-      try { setItems(await listAdminCategories()); refreshed = true } catch { /* 保留不确定状态，不声称列表已同步 */ }
-      setError(`${wrote ? '排序可能部分生效或结果未确定' : '排序未开始'}：${e instanceof Error ? e.message : '请求失败'}。${refreshed ? '已重新读取，请核对当前顺序。' : '重新读取失败，请重试加载后再操作。'}`)
+      try {
+        setItems(await listAdminCategories())
+        refreshed = true
+      } catch {
+        setListError('分类列表重新读取失败，请重试加载后再操作。')
+      }
+      setError(`${wrote ? '排序可能部分生效或结果未确定' : '排序未开始'}：${e instanceof Error ? e.message : '请求失败'}。${refreshed ? '已重新读取，请核对当前顺序。' : ''}`)
     } finally { reordering.current = false; setBusy(false) }
   }
   return <section className="category-manage" aria-busy={busy || loading}>
     <header><h1>分类管理</h1><Button type="primary" onClick={() => begin(null)}>新增分类</Button></header>
     <p>停用分类不影响已有商品引用；排序值越小越靠前。上下移会依次调整多个分类的排序值，不是原子操作；请避免多人同时排序。</p>
     {error && <Alert type="error" role="alert" title={error} showIcon closable={{ onClose: () => setError('') }} />}
-    <div className="admin-scroll-region" role="region" aria-label="分类表格，可纵向与横向滚动" tabIndex={0}><Table<Category> rowKey="id" loading={loading} dataSource={items} pagination={false} locale={{ emptyText: error ? null : <span role="status">暂无分类，可新增分类</span> }} columns={[
+    {listError && <Alert type="error" role="alert" title={listError} showIcon action={<Button disabled={busy} loading={loading} onClick={() => void load()}>重试加载</Button>} />}
+    <div className="admin-scroll-region" role="region" aria-label="分类表格，可纵向与横向滚动" tabIndex={0}><Table<Category> rowKey="id" loading={loading} dataSource={listError ? [] : items} pagination={false} locale={{ emptyText: loading || listError ? null : <span role="status">暂无分类，可新增分类</span> }} columns={[
       { title: '名称', dataIndex: 'name', rowScope: 'row' },
       { title: '排序值', dataIndex: 'sort_order' },
       { title: '在售数 / 全部', render: (_, item) => `${item.on_sale_count} / ${item.product_count}` },
       { title: '状态', render: (_, item) => <Space><Switch checked={item.status === 'enabled'} disabled={busy} aria-label={`${item.name}启用状态`} onChange={checked => void change(item, { status: checked ? 'enabled' : 'disabled' })} />{item.status === 'enabled' ? '启用' : '停用'}</Space> },
       { title: '操作', render: (_, item, index) => <Space wrap><Button disabled={busy} onClick={() => begin(item)}>编辑</Button><Button disabled={busy || index === 0} aria-label={`${item.name}上移一位`} onClick={() => void move(item, -1)}>上移</Button><Button disabled={busy || index === items.length - 1} aria-label={`${item.name}下移一位`} onClick={() => void move(item, 1)}>下移</Button></Space> },
     ]} /></div>
-    {error && <Button onClick={() => void load()}>重试加载</Button>}
     <Modal title={editing ? '编辑分类' : '新增分类'} open={open} onCancel={() => setOpen(false)} onOk={() => form.submit()} confirmLoading={busy} destroyOnHidden>
       {error && <Alert type="error" role="alert" title={error} />}
       <Form form={form} layout="vertical" onFinish={save}><Form.Item name="name" label="分类名称" rules={[{ required: true, whitespace: true, max: 50 }]}><Input maxLength={50} /></Form.Item><Form.Item name="sort_order" label="排序值" rules={[{ required: true, type: 'integer', min: 0, message: '请输入非负整数' }]}><InputNumber min={0} precision={0} /></Form.Item></Form>

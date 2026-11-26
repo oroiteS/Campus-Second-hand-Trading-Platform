@@ -252,6 +252,8 @@ export function FilterBar({
           </span>
           <Segmented
             id={`${idPrefix}-sort`}
+            className="filter-bar__sort"
+            classNames={{ item: 'filter-bar__sort-item', label: 'filter-bar__sort-label' }}
             options={SORT_OPTIONS}
             value={sort}
             onChange={(value) => {

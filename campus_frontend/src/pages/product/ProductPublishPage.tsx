@@ -412,7 +412,7 @@ function PublishFormBody(props: PublishFormBodyProps) {
           type="warning"
           showIcon
           role="alert"
-          message="当前状态不可编辑"
+          title="当前状态不可编辑"
           description={
             <span>
               {blockedMessage}
