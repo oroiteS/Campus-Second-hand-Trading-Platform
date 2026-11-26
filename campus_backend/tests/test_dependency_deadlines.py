@@ -9,7 +9,7 @@ from threading import Event, Thread
 
 import pytest
 
-from src.common import chroma_client, embedding_client
+from src.common import chroma_client, deadline, embedding_client
 from src.services import system_service
 
 _GET_COLLECTION = chroma_client.get_collection
@@ -206,3 +206,108 @@ def test_all_health_probes_share_one_wall_clock_budget(client, app, monkeypatch)
         assert data["embedding"]["status"] == "down"
     finally:
         stop.set()
+
+
+def test_nested_request_budget_restores_deadline_and_short_circuits(app, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(deadline, "monotonic", lambda: now)
+    assert deadline.effective_timeout(3.0) == 3.0
+    with app.app_context():
+        with deadline.request_budget(10.0):
+            now = 108.0
+            with deadline.request_budget(5.0):
+                assert deadline.effective_timeout(3.0) == 2.0
+            with (
+                pytest.raises(TimeoutError, match="request deadline exceeded"),
+                deadline.request_budget(1.0),
+            ):
+                now = 109.0
+                deadline.call_with_deadline(lambda _: pytest.fail("unexpected call"), 3.0)
+            assert deadline.effective_timeout(3.0) == 1.0
+        assert deadline.effective_timeout(3.0) == 3.0
+
+
+def test_warm_home_shares_mongo_embedding_and_chroma_budget(
+    app, client, db_create_all, school_fixtures, user_factory, make_auth_header,
+    fake_redis, fake_mongo, monkeypatch, http_stub, record_property,
+):
+    stages = []
+    collection_id = "00000000-0000-0000-0000-000000000123"
+    tenant = "default_tenant"
+    database = "default_database"
+
+    def respond(handler, stop):
+        path = handler.path.partition("?")[0]
+        if path.endswith("/cloud/embeddings") or path.endswith("/query"):
+            stages.append("query" if path.endswith("/query") else "cloud")
+            stop.wait(16)
+            return
+        if path.endswith("/local/embeddings"):
+            stages.append("local")
+            stop.wait(2.6)
+            payload = {
+                "object": "list", "model": "local",
+                "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            }
+        elif path.endswith("/auth/identity"):
+            payload = {"user_id": "test", "tenant": tenant, "databases": [database]}
+        elif path.endswith(f"/tenants/{tenant}"):
+            payload = {"name": tenant}
+        elif path.endswith(f"/databases/{database}"):
+            payload = {"id": collection_id, "name": database, "tenant": tenant}
+        elif path.endswith("/collections"):
+            stages.append("collection")
+            stop.wait(2.6)
+            payload = {
+                "id": collection_id, "name": "product_vectors", "configuration_json": {},
+                "schema": None, "metadata": {"hnsw:space": "cosine"}, "dimension": 1024,
+                "tenant": tenant, "database": database,
+            }
+        elif path.endswith("/count"):
+            stages.append("count")
+            stop.wait(2.7)
+            payload = 1
+        else:
+            _send_json(handler, {"message": f"unexpected path {path}"}, 404)
+            return
+        _send_json(handler, payload)
+
+    port = http_stub(respond)
+    app.config.update(
+        EMBEDDING_MODE="auto", EMBEDDING_API_KEY="fixture", EMBEDDING_MODEL="cloud",
+        EMBEDDING_LOCAL_ENABLED=True, EMBEDDING_LOCAL_MODEL="local",
+        EMBEDDING_BASE_URL=f"http://127.0.0.1:{port}/cloud",
+        EMBEDDING_LOCAL_BASE_URL=f"http://127.0.0.1:{port}/local",
+        CHROMA_HOST="127.0.0.1", CHROMA_PORT=port,
+    )
+    for name, function in _EMBEDDING_FUNCTIONS.items():
+        monkeypatch.setattr(embedding_client, name, function)
+    for name in ("_client", "_collection", "_signature"):
+        monkeypatch.setattr(chroma_client, name, None)
+    monkeypatch.setattr(chroma_client, "get_collection", _GET_COLLECTION)
+
+    school_id = school_fixtures.multi.id
+    user_id = user_factory(school_id=school_id, auth_status="approved")["id"]
+    profiles = fake_mongo["user_profiles"]
+    profiles.insert_one({"user_id": user_id, "vector": [1.0, 0.0], "model": "local"})
+    fake_redis.setex(
+        f"product:home:{school_id}:{user_id}", 300, json.dumps({"model": "local", "items": []}),
+    )
+    find_one = profiles.find_one
+
+    def slow_find_one(*args, **kwargs):
+        stages.append("mongo")
+        time.sleep(1.8)
+        return find_one(*args, **kwargs)
+
+    monkeypatch.setattr(profiles, "find_one", slow_find_one)
+    headers = make_auth_header(user_id)
+    started = time.monotonic()
+    response = client.get("/api/recommendations/home", headers=headers)
+    elapsed = time.monotonic() - started
+    record_property("home_elapsed_seconds", elapsed)
+    assert response.status_code == 200
+    assert response.get_json()["data"]["degraded"] is True
+    assert elapsed < 12.0
+    assert stages == ["mongo", "cloud", "local", "collection"]

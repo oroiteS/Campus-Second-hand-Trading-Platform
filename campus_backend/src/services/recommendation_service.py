@@ -24,6 +24,7 @@ from flask import g
 
 from src.common import chroma_client, embedding_client, mongo_client, redis_client
 from src.common.auth import scoped_key
+from src.common.deadline import call_with_deadline, request_budget
 from src.common.redis_client import PRODUCT_DB_OFFSET
 from src.model import Product, db
 from src.services import product_service
@@ -92,7 +93,8 @@ def _write_cache(user, items: list[dict], model: str) -> None:
 
 def _profile_vector(user_id: int) -> tuple[list[float], str | None] | None:
     """读画像向量；无文档返回 None（冷启动），故障上抛（降级矩阵处理）。"""
-    profile = mongo_client.get_db()["user_profiles"].find_one({"user_id": user_id})
+    profiles = mongo_client.get_db()["user_profiles"]
+    profile = call_with_deadline(lambda _: profiles.find_one({"user_id": user_id}), 3.0)
     if profile is None:
         return None
     return list(profile["vector"]), profile.get("model")
@@ -189,4 +191,5 @@ def home_feed(user, refresh: bool = False) -> dict:
     """管理员返回空列表，学生可用 refresh 强制换一批。"""
     if user.role == "admin":
         return {"items": []}
-    return _compute(user, None if refresh else _read_cache(user))
+    with request_budget(10.0):
+        return _compute(user, None if refresh else _read_cache(user))

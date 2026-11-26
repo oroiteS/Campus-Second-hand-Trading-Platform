@@ -178,6 +178,7 @@ class FakeRedisPipeline:
         finally:
             self.reset()
 
+
 class FakeRedis:
     """内存 Redis 桩：覆盖限流（incr/expire/get/delete）与黑名单（setex/exists）。
 
@@ -287,9 +288,14 @@ class FakeRedis:
     def incr(self, name: str, amount: int = 1) -> int:
         self._maybe_fail()
         self._check_type(name, self.store)
-        value = int(self.store.get(name, "0")) + amount
-        self._touch(name)
+        try:
+            value = int(self.store.get(name, "0")) + amount
+        except ValueError as exc:
+            raise ResponseError("value is not an integer or out of range") from exc
+        if not -(2**63) <= value < 2**63:
+            raise ResponseError("increment or decrement would overflow")
         self.store[name] = str(value)
+        self._touch(name)
         return value
 
     def expire(self, name: str, time: int) -> bool:

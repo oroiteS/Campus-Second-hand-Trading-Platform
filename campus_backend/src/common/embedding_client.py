@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 from flask import current_app, g
 
-from src.common.deadline import Deadline, call_with_deadline
+from src.common.deadline import Deadline, call_with_deadline, effective_timeout
 
 # 批量上限（条/次）：超出自动分批（发布单条、rebuild_all 批量共用本入口）
 BATCH_SIZE = 32
@@ -106,6 +106,8 @@ def _candidate_endpoints(mode: str) -> list[_Endpoint]:
 
 def _request_embeddings(endpoint: _Endpoint, texts: list[str], timeout: float):
     """共享健康探活与业务推理的传输和墙钟时限。"""
+    timeout = effective_timeout(timeout)
+
     def request(deadline: Deadline):
         from openai import DefaultHttpxClient, OpenAI
 

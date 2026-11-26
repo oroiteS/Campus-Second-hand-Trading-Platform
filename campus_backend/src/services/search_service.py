@@ -10,6 +10,7 @@ import logging
 from flask import g
 
 from src.common import chroma_client, embedding_client
+from src.common.deadline import request_budget
 from src.common.errors import ApiError, ErrorCode
 from src.model import Product
 from src.services import product_service
@@ -126,7 +127,8 @@ def search(user, q: str, filters: dict, page: int, page_size: int) -> dict:
     normalized_q = _validate_q(q)
     normalized_filters = product_service.validate_list_filters(filters)
     try:
-        result = _vector_search(normalized_q, normalized_filters, page, page_size)
+        with request_budget(10.0):
+            result = _vector_search(normalized_q, normalized_filters, page, page_size)
         if result is not None:
             return result
         logger.warning("搜索降级：缺少同模型的在售向量")
