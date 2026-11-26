@@ -37,6 +37,7 @@ from itertools import count
 from types import SimpleNamespace
 
 import pytest
+from redis.exceptions import ResponseError
 
 from src.app import create_app
 from src.common import redis_client, security
@@ -113,6 +114,43 @@ def client(app):
     return app.test_client()
 
 
+class FakeRedisPipeline:
+    """先缓存命令，再执行整个事务。Redis 命令执行错误不回滚其他命令。"""
+
+    def __init__(self, client):
+        self.client = client
+        self.commands = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.commands.clear()
+
+    def __getattr__(self, name):
+        command = getattr(self.client, name)
+
+        def enqueue(*args, **kwargs):
+            self.commands.append((command, args, kwargs))
+            return self
+
+        return enqueue
+
+    def execute(self):
+        results = []
+        first_error = None
+        for command, args, kwargs in self.commands:
+            try:
+                results.append(command(*args, **kwargs))
+            except ResponseError as exc:
+                if first_error is None:
+                    first_error = exc
+        self.commands.clear()
+        if first_error is not None:
+            raise first_error
+        return results
+
+
 class FakeRedis:
     """内存 Redis 桩：覆盖限流（incr/expire/get/delete）与黑名单（setex/exists）。
 
@@ -153,6 +191,10 @@ class FakeRedis:
         if self.fail:
             raise ConnectionError("模拟 Redis 故障")
 
+    def pipeline(self, transaction: bool = True) -> FakeRedisPipeline:
+        assert transaction
+        return FakeRedisPipeline(self)
+
     def get(self, name: str) -> str | None:
         self._maybe_fail()
         return self.store.get(name)
@@ -190,6 +232,7 @@ class FakeRedis:
                 or self.zsets.pop(key, None) is not None
             )
             if existed:
+                self.ttls.pop(key, None)
                 removed += 1
         return removed
 
@@ -208,8 +251,10 @@ class FakeRedis:
 
     def expire(self, name: str, time: int) -> bool:
         self._maybe_fail()
+        if not self.exists(name):
+            return False
         self.ttls[name] = time
-        return name in self.store
+        return True
 
     # ---- 哈希操作（b3be 评价统计缓存；b4be 扩单字段与 hincrby）----
 

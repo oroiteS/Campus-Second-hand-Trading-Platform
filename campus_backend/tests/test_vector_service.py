@@ -6,10 +6,15 @@ autouse fake_redis），不触真实存储。
 
 import json
 import time
+from types import SimpleNamespace
 
+import chromadb
 import pytest
+from chromadb.errors import NotFoundError
 
+from src.common import chroma_client
 from src.common.chroma_client import delete_collection as real_delete_collection
+from src.common.chroma_client import get_collection as real_get_collection
 from src.model import Product
 from src.services import vector_service
 
@@ -205,6 +210,57 @@ class TestRemoveProduct:
 
 
 class TestRebuildAll:
+    def test_cold_rebuild_deletes_before_recreating_collection(
+        self, app, product, fake_mongo, fake_chroma, fake_embedding, monkeypatch,
+    ):
+        calls = []
+        name = "product_vectorscold"
+        app.config["CHROMA_COLLECTION_SUFFIX"] = "cold"
+        fake_chroma.vectors["obsolete"] = object()
+
+        class Client:
+            def delete_collection(self, name):
+                calls.append(("delete", name))
+                fake_chroma.vectors.clear()
+
+            def get_or_create_collection(self, name, metadata):
+                calls.append(("create", name))
+                assert metadata == {"hnsw:space": "cosine"}
+                return fake_chroma
+
+        def connect(host, port):
+            calls.append(("connect", host, port))
+            return Client()
+
+        monkeypatch.setattr(chromadb, "HttpClient", connect)
+        monkeypatch.setattr(chroma_client, "_client", None)
+        monkeypatch.setattr(chroma_client, "_signature", None)
+        monkeypatch.setattr(chroma_client, "_collection", None)
+        monkeypatch.setattr(chroma_client, "delete_collection", real_delete_collection)
+        monkeypatch.setattr(chroma_client, "get_collection", real_get_collection)
+
+        assert vector_service.rebuild_all() == {"total": 1, "synced": 1, "failed": 0}
+        assert calls == [
+            ("connect", app.config["CHROMA_HOST"], app.config["CHROMA_PORT"]),
+            ("delete", name),
+            ("create", name),
+        ]
+        assert set(fake_chroma.vectors) == {str(product.id)}
+
+    def test_failed_chroma_delete_aborts_rebuild(self, product, fake_mongo, monkeypatch):
+        def fail_delete(name):
+            raise ConnectionError("Chroma connection lost while deleting collection")
+
+        client = SimpleNamespace(delete_collection=fail_delete)
+        monkeypatch.setattr(chroma_client, "_ensure_client", lambda: (client, ("host", 8000, "")))
+        monkeypatch.setattr(chroma_client, "delete_collection", real_delete_collection)
+        monkeypatch.setattr(vector_service, "attempt_sync",
+                            lambda product: pytest.fail("集合删除失败后仍在同步"))
+        _mongo(fake_mongo).insert_one({"product_id": product.id})
+        with pytest.raises(ConnectionError, match="connection lost"):
+            vector_service.rebuild_all()
+        assert _mongo(fake_mongo).find_one({"product_id": product.id}) is not None
+
     def test_rebuild_recreates_everything(
         self, app, product, db_create_all, fake_mongo, fake_chroma, fake_embedding,
         school_fixtures, user_factory, category_fixtures, product_factory,
@@ -259,11 +315,6 @@ class TestDeleteCollection:
     """S-2：delete_collection 不得因「连接未初始化」而静默 no-op。"""
 
     def test_initialises_client_when_uninitialised(self, app, monkeypatch):
-        import sys
-        from types import SimpleNamespace
-
-        from src.common import chroma_client
-
         deleted: list[str] = []
 
         class _Client:
@@ -273,9 +324,7 @@ class TestDeleteCollection:
             def get_or_create_collection(self, name: str, metadata=None):
                 raise AssertionError("删除路径不应重建集合")
 
-        monkeypatch.setitem(
-            sys.modules, "chromadb", SimpleNamespace(HttpClient=lambda host, port: _Client())
-        )
+        monkeypatch.setattr(chromadb, "HttpClient", lambda host, port: _Client())
         monkeypatch.setattr(chroma_client, "_client", None)
         monkeypatch.setattr(chroma_client, "_signature", None)
         monkeypatch.setattr(chroma_client, "_collection", object())
@@ -287,25 +336,18 @@ class TestDeleteCollection:
         assert chroma_client._collection is None
 
     def test_missing_collection_tolerated(self, app, monkeypatch, caplog):
-        import sys
-        from types import SimpleNamespace
-
-        from src.common import chroma_client
-
         class _Client:
             def delete_collection(self, name: str) -> None:
-                raise RuntimeError("Collection does not exist")
+                raise NotFoundError(f"Collection [{name}] does not exist")
 
-        monkeypatch.setitem(
-            sys.modules, "chromadb", SimpleNamespace(HttpClient=lambda host, port: _Client())
-        )
+        monkeypatch.setattr(chromadb, "HttpClient", lambda host, port: _Client())
         monkeypatch.setattr(chroma_client, "_client", None)
         monkeypatch.setattr(chroma_client, "_signature", None)
 
-        with caplog.at_level("WARNING"), app.app_context():
+        with caplog.at_level("INFO"), app.app_context():
             real_delete_collection()  # 不上抛
 
-        assert any("集合删除失败" in r.message for r in caplog.records)
+        assert any("集合尚不存在" in r.message for r in caplog.records)
 
 
 class TestFakeChromaStubSemantics:

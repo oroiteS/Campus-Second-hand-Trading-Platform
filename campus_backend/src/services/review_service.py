@@ -7,7 +7,7 @@
   缓存失效在 commit 后（缓存非事务资源，失败降级容忍）。
 - **v2.3 五入口锁序**：评价入口经 ``order_service._locked_order_for_action``
   （买卖双方用户 id 升序 → 商品 → 订单行锁 + 锁后复核双方认证/学校）；
-  信誉重算的卖家行锁（``_recalc_credit_score``）与锁序中的卖家行锁同事务
+  信誉重算的卖家行锁（``recalc_credit_score``）与锁序中的卖家行锁同事务
   重复加锁无害（已持有）。
 - **一单一评**：uk_order 兜底，IntegrityError 转 9003；重复评价同语义。
 - **评价窗口**：``completed_at + REVIEW_WINDOW_DAYS``，超窗 4001
@@ -22,6 +22,7 @@
 
 import json
 import logging
+from contextlib import suppress
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -45,6 +46,7 @@ RATING_MIN, RATING_MAX = 1, 5
 CONTENT_MAX = 500
 # 评价列表缓存 TTL（契约 GET /users/{id}/reviews 描述钉死 300s）
 LIST_CACHE_TTL = 300
+REVIEW_STATS_TTL_SECONDS = 3600
 # 平均分两位小数
 _AVERAGE_QUANT = Decimal("0.01")
 
@@ -117,16 +119,23 @@ def _stats_from_hash(raw: dict) -> dict:
 
 def _write_stats_cache(user_id: int, stats: dict) -> None:
     """重写 stats HASH（评价提交后调用；失败降级容忍，下次读回源 DB）。"""
+    key = review_stats_key(user_id)
+    client = None
     try:
-        redis_client.get_redis(REVIEW_DB_OFFSET).hset(
-            review_stats_key(user_id),
+        client = redis_client.get_redis(REVIEW_DB_OFFSET)
+        client.hset(
+            key,
             mapping={
                 "count": stats["count"],
                 "average": "" if stats["average"] is None else stats["average"],
                 **stats["distribution"],
             },
         )
+        client.expire(key, REVIEW_STATS_TTL_SECONDS)
     except Exception as exc:  # noqa: BLE001 - 缓存降级：可用性优先
+        if client is not None:
+            with suppress(Exception):
+                client.delete(key)
         current_app.logger.warning(
             "评价统计缓存写入失败（降级容忍）user_id=%s: %s", user_id, exc
         )
@@ -209,7 +218,7 @@ def create(buyer: User, order_id: int, payload: dict) -> dict:
     db.session.add(review)
     try:
         db.session.flush()
-        _recalc_credit_score(order.seller_id)
+        recalc_credit_score(order.seller_id)
         db.session.commit()
     except IntegrityError:  # uk_order 兜底（并发重复评价）
         db.session.rollback()
@@ -230,7 +239,7 @@ def create(buyer: User, order_id: int, payload: dict) -> dict:
     }
 
 
-def _recalc_credit_score(seller_id: int) -> None:
+def recalc_credit_score(seller_id: int) -> None:
     """全量 ``AVG(rating)`` 两位小数回写 ``users.credit_score``（决策点 18）。
 
     先 ``SELECT ... FOR UPDATE`` 锁卖家行：并发评价同一卖家时后到事务阻塞

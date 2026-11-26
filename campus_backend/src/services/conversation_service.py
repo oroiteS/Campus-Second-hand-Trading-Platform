@@ -158,7 +158,7 @@ def unread_count(conversation: Conversation, viewer_id: int) -> int:
 
     b4 联调 F2：缓存读取本身可用、但键/字段缺失（miss，含写失败自愈
     DEL 作废后的首次读）时，回源 COUNT 后**回填重建** meta（_rebuild_
-    unread_meta，失败下次 miss 重试）——与写失败即 DEL（_invalidate_meta）
+    unread_meta，失败下次 miss 重试）——与写失败即 DEL（_invalidate_cache）
     在读取路径闭环。读取本身故障（Redis 仍不可用）时只回源不回填（写必
     失败，避免无谓写放大）。
 
@@ -239,24 +239,12 @@ def _rebuild_unread_meta(conversation: Conversation, field: str, count: int) -> 
         logger.warning("meta 未读重建失败（下次 miss 重试）key=%s: %s", key, exc)
 
 
-def _invalidate_meta(conversation_id: int) -> None:
-    """meta 键 DEL 作废（b4 联调 F2 自愈写侧）：写失败不残留半写缓存。
-
-    降级窗口内 meta 半写（如 hincrby 漏记一条未读增量）会在恢复后随
-    「缓存优先」被永久读出错误值（联调实测 30 vs 权威 31），且键无 TTL
-    无自愈路径。与其带病服务，写失败即 DEL 作废：下次 unread 读取
-    miss → 回源 MySQL COUNT → 回填重建（unread_count 重建路径）。DEL
-    自身失败（Redis 整体不可用）仅日志——该残留场景由 meta TTL 过期
-    兜底（CHAT_META_TTL_SECONDS）。
-    """
+def _invalidate_cache(key: str) -> None:
+    """尽力作废半写缓存，后续读取失效时回源 MySQL。"""
     try:
-        _chat_redis().delete(meta_key(conversation_id))
-    except Exception as exc:  # noqa: BLE001 - 作废失败仅日志（TTL 兜底）
-        logger.warning(
-            "meta 作废失败（等待 TTL 过期兜底）conversation_id=%s: %s",
-            conversation_id,
-            exc,
-        )
+        _chat_redis().delete(key)
+    except Exception as exc:  # noqa: BLE001 - 缓存作废失败仅日志
+        logger.warning("聊天缓存作废失败 key=%s: %s", key, exc)
 
 
 # ---- 成员校验（REST / WS 共用）----
@@ -780,6 +768,7 @@ def _clear_unread_cache(
     """
     key_recent = recent_key(conversation.id)
     key_meta = meta_key(conversation.id)
+    recent_pending = False
     try:
         client = _chat_redis()
         entries = client.lrange(key_recent, 0, -1)
@@ -796,10 +785,13 @@ def _clear_unread_cache(
                 changed = True
             parsed.append(item)
         if changed:
-            # 整表重写（≤50 条）：delete + rpush 逐条保持新→旧顺序
-            client.delete(key_recent)
-            for item in parsed:
-                client.rpush(key_recent, json.dumps(item, ensure_ascii=False))
+            recent_pending = True
+            with client.pipeline(transaction=True) as pipe:
+                pipe.delete(key_recent)
+                pipe.rpush(key_recent, *(json.dumps(item, ensure_ascii=False) for item in parsed))
+                pipe.expire(key_recent, CHAT_META_TTL_SECONDS)
+                pipe.execute()
+            recent_pending = False
         client.hset(key_meta, key=_unread_field(conversation, viewer_id), value=0)
         client.expire(key_meta, CHAT_META_TTL_SECONDS)  # F2：成功写顺续期（见常量注）
     except Exception as exc:  # noqa: BLE001 - 缓存降级（MySQL 已权威置值）
@@ -808,8 +800,9 @@ def _clear_unread_cache(
             conversation.id,
             exc,
         )
-        # F2 写失败自愈：作废半写 meta，恢复后经 unread 读 miss 回源重建
-        _invalidate_meta(conversation.id)
+        if recent_pending:
+            _invalidate_cache(key_recent)
+        _invalidate_cache(key_meta)
 
 
 # ---- 发送（WS 专用，FR-CHT-04 权威序）----
@@ -931,10 +924,15 @@ def _cache_message(
     unread_field = "unread_a" if receiver_id == conversation.user_a_id else "unread_b"
     key_recent = recent_key(conversation.id)
     key_meta = meta_key(conversation.id)
+    recent_pending = True
     try:
         client = _chat_redis()
-        client.lpush(key_recent, json.dumps(entry, ensure_ascii=False))
-        client.ltrim(key_recent, 0, RECENT_MAX_ITEMS - 1)
+        with client.pipeline(transaction=True) as pipe:
+            pipe.lpush(key_recent, json.dumps(entry, ensure_ascii=False))
+            pipe.ltrim(key_recent, 0, RECENT_MAX_ITEMS - 1)
+            pipe.expire(key_recent, CHAT_META_TTL_SECONDS)
+            pipe.execute()
+        recent_pending = False
         client.hincrby(key_meta, unread_field, 1)
         client.hset(key_meta, key="last_message_id", value=message.id)
         client.hset(key_meta, key="last_message_at", value=iso8(message.created_at))
@@ -943,6 +941,7 @@ def _cache_message(
         current_app.logger.warning(
             "消息缓存写入失败（仅日志，MySQL 权威）message_id=%s: %s", message.id, exc
         )
-        # F2 写失败自愈：作废半写 meta（如 hincrby 漏记的未读增量），
-        # 恢复后经 unread 读 miss → 回源 COUNT → 回填重建
-        _invalidate_meta(conversation.id)
+        # Redis 的 EXEC 不回滚已执行的命令，recent 半写时也必须作废。
+        if recent_pending:
+            _invalidate_cache(key_recent)
+        _invalidate_cache(key_meta)

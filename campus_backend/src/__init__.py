@@ -5,10 +5,19 @@ main → app → router → routes → services → model；common/ 为横切件
 只被 router/routes/services 引用，不反向依赖。
 """
 
-# 包加载自举：保证 src.config（其模块级 load_dotenv）先于任何子模块执行。
-# b1 隐含缺陷修复（b2be 真机冒烟发现）：src.common.auth 会经
-# ``from src.model import ...`` 先于 app.py 的 src.config 行触发 model 加载，
-# 使 ``prefix()`` 在类定义期读不到 DB_TABLE_PREFIX，ORM 表名失去前缀、
-# 与迁移建的 ``b2be-`` 表脱节。在此单一入口点补上该顺序保证，任何
-# ``import src.*`` 路径（含迁移脚本直连 src.model）都先完成 dotenv 加载。
-from src import config as _config  # noqa: F401
+import sys
+from importlib.util import find_spec, module_from_spec
+
+from src.config import Config
+
+# ORM 在类定义时绑定表名与外键。由包入口在执行模型模块前注入前缀，
+# 使应用、服务和 Alembic 无论从哪个入口导入，都共用同一份模型声明。
+_model_spec = find_spec(f"{__name__}.model")
+model = module_from_spec(_model_spec)
+model._TABLE_PREFIX = Config.DB_TABLE_PREFIX
+sys.modules[_model_spec.name] = model
+try:
+    _model_spec.loader.exec_module(model)
+except BaseException:
+    del sys.modules[_model_spec.name]
+    raise

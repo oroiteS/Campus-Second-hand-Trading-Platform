@@ -7,8 +7,10 @@ read 幂等与范围 ``id<=last`` / image 消息组装 ImageRef）+ 消息权威
 """
 
 import json
+from unittest.mock import Mock
 
 import pytest
+from redis.exceptions import ResponseError
 
 from src.common.errors import ApiError
 from src.model import ChatMessage, Conversation, Image, User, db
@@ -250,7 +252,10 @@ class TestListMessagesAPI:
         alice, bob = pair
         _service_send(alice["id"], conv_id, content="a", client_msg_id="c0")
         _service_send(bob["id"], conv_id, content="b", client_msg_id="c1")
+        recent = cs.recent_key(conv_id)
+        fake_redis.expire(recent, 30)
         cs.mark_read(db.session.get(User, alice["id"]), conv_id, {})  # alice 读掉 b
+        assert fake_redis.ttls[recent] == 3600
         cached = client.get(
             f"/api/conversations/{conv_id}/messages", headers=make_auth_header(alice["id"])
         ).get_json()["data"]["items"]
@@ -414,6 +419,7 @@ class TestSendMessageService:
         assert conv.last_message_at is not None
         recent = fake_redis.lrange(cs.recent_key(conv_id), 0, -1)
         assert len(recent) == 1
+        assert fake_redis.ttls[cs.recent_key(conv_id)] == 3600
         entry = json.loads(recent[0])
         assert entry["message_id"] == message["id"] and entry["read_at"] is None
         meta = fake_redis.hgetall(cs.meta_key(conv_id))
@@ -454,6 +460,42 @@ class TestSendMessageService:
         assert row is not None and row.content == "degraded"
         conv = db.session.get(Conversation, conv_id)
         assert conv.last_message_id == row.id
+
+    @pytest.mark.parametrize("rewrite", [False, True], ids=["first-write", "read-rewrite"])
+    def test_recent_expire_error_discards_partial_list(
+        self, pair, conv_id, fake_redis, monkeypatch, rewrite,
+    ):
+        alice, bob = pair
+        recent = cs.recent_key(conv_id)
+        message = None
+        if rewrite:
+            message = _service_send(alice["id"], conv_id)["message"]
+            assert fake_redis.ttls[recent] == cs.CHAT_META_TTL_SECONDS
+        real_expire = fake_redis.expire
+        failed_entries = []
+
+        def reject_recent_expiry(key, seconds):
+            if key == recent:
+                assert key not in fake_redis.ttls
+                failed_entries.extend(json.loads(item) for item in fake_redis.lists[key])
+                raise ResponseError("模拟 EXEC 内 EXPIRE 失败")
+            return real_expire(key, seconds)
+
+        monkeypatch.setattr(fake_redis, "expire", reject_recent_expiry)
+        pipeline = Mock(wraps=fake_redis.pipeline)
+        monkeypatch.setattr(fake_redis, "pipeline", pipeline)
+        if rewrite:
+            result, _ = cs.mark_read(db.session.get(User, bob["id"]), conv_id, {})
+            assert result["last_read_message_id"] == message["id"]
+        else:
+            message = _service_send(alice["id"], conv_id)["message"]
+
+        pipeline.assert_called_once_with(transaction=True)
+        assert [entry["message_id"] for entry in failed_entries] == [message["id"]]
+        assert not fake_redis.exists(recent) and recent not in fake_redis.ttls
+        items = cs.list_messages(db.session.get(User, bob["id"]), conv_id, 1, 20)["items"]
+        assert [item["id"] for item in items] == [message["id"]]
+        assert (items[0]["read_at"] is not None) == rewrite
 
     @pytest.mark.parametrize(
         "payload,field",

@@ -282,6 +282,7 @@ class TestReviewCache:
         raw = fake_redis.hashes.get(review_stats_key(seller["id"]))
         assert raw is not None
         assert raw["count"] == "1" and raw["average"] == "4.0" and raw["4"] == "1"
+        assert fake_redis.ttls[review_stats_key(seller["id"])] == 3600
         # 读穿：改库不失效缓存时 stats 仍读旧值（缓存优先语义）
         db.session.expire_all()
         first = review_service.review_stats(seller["id"])
@@ -319,3 +320,22 @@ class TestReviewCache:
             assert stats["count"] == 1 and stats["average"] == 3.0
         finally:
             fake_redis.fail = False
+
+    def test_stats_expiry_failure_evicts_partial_hash(
+        self, db_create_all, fake_redis, monkeypatch, caplog,
+    ):
+        def fail_expire(*args):
+            raise ConnectionError("EXPIRE failed")
+
+        key = review_stats_key(123)
+        fake_redis.hset(key, mapping={"count": 99})
+        with monkeypatch.context() as patch:
+            patch.setattr(fake_redis, "expire", fail_expire)
+            assert review_service.review_stats(123)["count"] == 99
+            review_service._write_stats_cache(
+                123, {"count": 1, "average": 5, "distribution": {"5": 1}},
+            )
+            assert not fake_redis.exists(key)
+        assert "评价统计缓存写入失败" in caplog.text
+        assert review_service.review_stats(123)["count"] == 0
+        assert fake_redis.ttls[key] == 3600
