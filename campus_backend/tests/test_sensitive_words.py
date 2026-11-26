@@ -7,17 +7,17 @@ from src.common import sensitive_words
 
 class TestSensitiveWordsMatch:
     def test_match_hits_single_word(self):
-        assert sensitive_words.match("出一个二手枪模型") == ["枪"]
+        assert sensitive_words.match("出一个宿舍违规电器") == ["违规电器"]
 
     def test_match_hits_multiple_words_in_wordlist_order(self):
         """多词命中：按词表顺序保序（非文本出现顺序）。"""
-        text = "加微信卖弹药，傻逼玩意"
+        text = "恶意差评就算了，还让加微信买违禁品示例"
         hits = sensitive_words.match(text)
         assert hits == [w for w in sensitive_words.WORDS if w in text]
-        assert set(hits) == {"弹药", "加微信", "傻逼"}
+        assert hits == ["违禁品示例", "加微信", "恶意差评"]
 
     def test_match_dedupes_repeated_word(self):
-        assert sensitive_words.match("枪枪枪") == ["枪"]
+        assert sensitive_words.match("违规电器违规电器") == ["违规电器"]
 
     def test_match_clean_text_returns_empty(self):
         assert sensitive_words.match("九成新iPad，价格可小刀") == []
@@ -25,7 +25,7 @@ class TestSensitiveWordsMatch:
 
     def test_wordlist_is_tuple_of_unique_nonempty_str(self):
         assert isinstance(sensitive_words.WORDS, tuple)
-        assert len(sensitive_words.WORDS) >= 30  # 演示用数十条
+        assert len(sensitive_words.WORDS) >= 10  # 精简无害演示词表
         assert all(isinstance(w, str) and w for w in sensitive_words.WORDS)
         assert len(set(sensitive_words.WORDS)) == len(sensitive_words.WORDS)
 
