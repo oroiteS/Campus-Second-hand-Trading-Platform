@@ -353,7 +353,7 @@ export function mockResetPassword(body: PasswordResetInput): Promise<void> {
         ? found.profile.student_no === body.reset_value
         : found.profile.email === body.reset_value)
     if (!found || !credentialMatched) {
-      throw new ApiError(2004, '重置凭证不匹配', null)
+      throw new ApiError(2004, '重置凭证不匹配', null, 422)
     }
     found.password = body.new_password
   })

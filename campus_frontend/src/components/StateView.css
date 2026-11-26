@@ -24,3 +24,12 @@
   justify-content: center;
   padding: var(--space-6) 0;
 }
+
+.state-view--empty a[href],
+.state-view--empty button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+}

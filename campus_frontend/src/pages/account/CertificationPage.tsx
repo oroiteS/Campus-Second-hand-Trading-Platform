@@ -95,17 +95,17 @@ export function CertificationPage() {
         </p>
 
         {submitNotice && (
-          <Alert type="success" showIcon role="status" message={submitNotice} />
+          <Alert type="success" showIcon role="status" title={submitNotice} />
         )}
         {submitError && (
-          <Alert type="error" showIcon role="alert" message={submitError} />
+          <Alert type="error" showIcon role="alert" title={submitError} />
         )}
 
         {status === 'pending' && (
           <Alert
             type="info"
             showIcon
-            message="认证审核中"
+            title="认证审核中"
             description="管理员正在审核你的认证材料，审核期间无需重复提交。"
           />
         )}
@@ -114,7 +114,7 @@ export function CertificationPage() {
           <Alert
             type="success"
             showIcon
-            message="已通过校园认证"
+            title="已通过校园认证"
             description="你可以使用商品发布、浏览与交易等全部学生功能。"
             action={
               fromPath ? (
@@ -131,7 +131,7 @@ export function CertificationPage() {
             type="error"
             showIcon
             role="alert"
-            message="认证被驳回"
+            title="认证被驳回"
             description={`驳回原因：${rejectReason}。可修改材料后重新提交。`}
           />
         )}
@@ -162,7 +162,7 @@ export function CertificationPage() {
           <Alert
             type="info"
             showIcon
-            message="管理员账号无需校园认证"
+            title="管理员账号无需校园认证"
             description="管理员不参与校园认证流程，可直接访问管理后台。"
           />
         )}

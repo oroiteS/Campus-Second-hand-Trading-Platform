@@ -84,10 +84,10 @@ export function LoginPage() {
       <PageHeader title="登录" description="使用用户名或学号登录校园二手交易平台" />
       <form className="auth-form" onSubmit={handleSubmit} noValidate>
         {formNotice && (
-          <Alert type="success" showIcon role="status" message={formNotice} />
+          <Alert type="success" showIcon role="status" title={formNotice} />
         )}
         {formError && (
-          <Alert type="error" showIcon role="alert" message={formError} />
+          <Alert type="error" showIcon role="alert" title={formError} />
         )}
 
         <div className="form-field">

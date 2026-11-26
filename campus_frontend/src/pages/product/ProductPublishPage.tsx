@@ -405,14 +405,14 @@ function PublishFormBody(props: PublishFormBodyProps) {
   return (
     <>
       {formError && (
-        <Alert type="error" showIcon role="alert" message={formError} className="publish-alert" />
+        <Alert type="error" showIcon role="alert" title={formError} className="publish-alert" />
       )}
       {blockedMessage && (
         <Alert
           type="warning"
           showIcon
           role="alert"
-          message="当前状态不可编辑"
+          title="当前状态不可编辑"
           description={
             <span>
               {blockedMessage}

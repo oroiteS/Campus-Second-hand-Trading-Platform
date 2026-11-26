@@ -110,7 +110,7 @@ export function ForgotPasswordPage() {
       <PageHeader title="找回密码" description="通过注册学号或邮箱核验身份后重置密码" />
       <form className="auth-form" onSubmit={handleSubmit} noValidate>
         {formError && (
-          <Alert type="error" showIcon role="alert" message={formError} />
+          <Alert type="error" showIcon role="alert" title={formError} />
         )}
 
         <div className="form-field">
