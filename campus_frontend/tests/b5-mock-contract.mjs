@@ -102,13 +102,13 @@ try {
   window.location.assign = (path) => redirects.push(path)
   window.location.pathname = '/login'
   api.useAuthStore.setState({ token: null, user: null })
-  await assert.rejects(api.listSchools(), errorIs(401, 1001, '令牌缺失或无效', null))
+  await assert.rejects(api.listSchools(), errorIs(401, 1001, '未登录或令牌无效，请重新登录', null))
   assert.equal(api.useAuthStore.getState().token, null)
   assert.equal(api.useAuthStore.getState().user, null)
   assert.deepEqual(redirects, [])
   window.location.pathname = '/admin'
   api.useAuthStore.setState({ token: 'stale-token-without-user', user: null })
-  await assert.rejects(api.createSchool({ name: '', multi_campus: false }), errorIs(401, 1001, '令牌缺失或无效', null))
+  await assert.rejects(api.createSchool({ name: '', multi_campus: false }), errorIs(401, 1001, '未登录或令牌无效，请重新登录', null))
   assert.equal(api.useAuthStore.getState().token, null)
   assert.equal(api.useAuthStore.getState().user, null)
   assert.deepEqual(redirects, ['/login'])

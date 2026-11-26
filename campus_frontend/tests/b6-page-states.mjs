@@ -113,7 +113,7 @@ try {
     'export { mockGetHomeFeed } from ' + JSON.stringify(join(root, 'src/api/mock/recommendations.ts')),
     'export { allMockProducts, mockSearchProducts } from ' + JSON.stringify(join(root, 'src/api/mock/products.ts')),
     'export { mockCreateConversation, mockListConversations, mockListMessages, mockMarkRead } from ' + JSON.stringify(join(root, 'src/api/mock/conversations.ts')),
-    'export { mockListUserReviews, setMockAuthStatus } from ' + JSON.stringify(join(root, 'src/api/mock/users.ts')),
+    'export { mockGetMe, mockListUserReviews, setMockAuthStatus } from ' + JSON.stringify(join(root, 'src/api/mock/users.ts')),
     'export { mockGetHealth } from ' + JSON.stringify(join(root, 'src/api/mock/system.ts')),
     'export { getHomeFeed } from ' + JSON.stringify(join(root, 'src/api/recommendations.ts')),
     'export { searchProducts } from ' + JSON.stringify(join(root, 'src/api/products.ts')),
@@ -433,16 +433,22 @@ try {
   assert.equal(searchResult.degraded, true)
   assert.deepEqual(healthResult, degradedHealth)
 
-  const invalidLogout = { status: 401, code: 1001, message: '未登录或令牌无效', data: null }
+  const invalidLogout = { status: 401, code: 1001, message: '未登录或令牌无效，请重新登录', data: null }
+  const revokedToken = { status: 401, code: 1003, message: '登录已注销，请重新登录', data: null }
   useAuthStore.getState().clearAuth()
   await assert.rejects(ui.mockLogout(), invalidLogout)
   useAuthStore.getState().setAuth('invalid-token', user)
   await assert.rejects(ui.mockLogout(), invalidLogout)
+  const originalSession = await ui.mockLogin({ account: 'student02', password: 'Pass1234' })
+  useAuthStore.getState().setAuth(originalSession.access_token, originalSession.user)
+  const restoredUi = await import(pathToFileURL(join(temp, 'entry.js')).href + '?restored-session')
+  assert.equal(restoredUi.useAuthStore.getState().token, originalSession.access_token)
+  assert.deepEqual(await restoredUi.mockLogout(), {})
+  await assert.rejects(ui.mockLogout(), revokedToken)
+  await assert.rejects(ui.mockGetMe({ callerHandlesIdentityErrors: true }), revokedToken)
+
   const session = await ui.mockLogin({ account: 'student02', password: 'Pass1234' })
   useAuthStore.getState().setAuth(session.access_token, session.user)
-  const restoredUi = await import(pathToFileURL(join(temp, 'entry.js')).href + '?restored-session')
-  assert.equal(restoredUi.useAuthStore.getState().token, session.access_token)
-  assert.deepEqual(await restoredUi.mockLogout(), {})
   const initial = await ui.mockGetHomeFeed()
   assert.equal(initial.degraded, undefined)
   for (let refresh = 1; refresh <= 3; refresh += 1) {
@@ -514,9 +520,7 @@ try {
   }
 
   assert.deepEqual(await ui.mockLogout(), {})
-  await assert.rejects(ui.mockLogout(), {
-    status: 401, code: 1003, message: '登录已注销，请重新登录', data: null,
-  })
+  await assert.rejects(ui.mockLogout(), revokedToken)
 
   const adminSession = await ui.mockLogin({ account: 'admin01', password: 'Pass1234' })
   ui.setMockAuthStatus(adminSession.user.id, 'unverified')

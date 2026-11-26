@@ -73,7 +73,7 @@ try {
   const beforeReviewErrors = reviewSnapshot()
   api.useAuthStore.getState().clearAuth()
   await assert.rejects(api.mockReviewOrder(1003, null), (e) => {
-    assert.deepEqual(envelope(e), { status: 401, code: 1001, message: '令牌缺失或无效', data: null }); return true
+    assert.deepEqual(envelope(e), { status: 401, code: 1001, message: '未登录或令牌无效，请重新登录', data: null }); return true
   })
   api.useAuthStore.getState().setAuth('student-token', user)
   const missingOrder = { status: 404, code: 9002, message: '订单不存在', data: null }
@@ -250,9 +250,9 @@ try {
   const adminUser = { ...user, id: 987654, role: 'admin' }
   const sessionMatrix = [
     ['未登录 + 全非法 body（认证先于一切字段/资源检查）', 'anon', { product_id: 'x' },
-      { status: 401, code: 1001, message: '令牌缺失或无效', data: null }],
+      { status: 401, code: 1001, message: '未登录或令牌无效，请重新登录', data: null }],
     ['未登录 + 完全合法 body（认证先于资源/字段校验且零写）', 'anon', legalBody(),
-      { status: 401, code: 1001, message: '令牌缺失或无效', data: null }],
+      { status: 401, code: 1001, message: '未登录或令牌无效，请重新登录', data: null }],
     ['令牌入黑名单 + 合法 body', 'blocked', legalBody(),
       { status: 401, code: 1003, message: '登录已注销，请重新登录', data: null }],
     ['管理员 + 全非法 body（准入先于字段校验）', 'admin', { product_id: 'x' },

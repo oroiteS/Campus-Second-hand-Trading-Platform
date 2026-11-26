@@ -28,8 +28,42 @@ import { MOCK_SCHOOLS } from './schools'
  * 从 authStore 持久化登录态惰性恢复（对齐真实后端「凭持久化令牌重建会话」的刷新体验）。
  */
 let currentUser: UserProfile | null = null
+const REVOKED_TOKENS_KEY = 'campus_mock_revoked_tokens_v1'
+const INVALID_TOKEN_MESSAGE = '未登录或令牌无效，请重新登录'
+const revokedTokens = new Set<string>()
 const blockedTokens = new Set<string>()
 const tokenOwners = new Map<string, number>()
+
+function syncRevokedTokens(): void {
+  try {
+    const stored = globalThis.window?.localStorage?.getItem(REVOKED_TOKENS_KEY)
+    if (!stored) return
+    const tokens: unknown = JSON.parse(stored)
+    if (!Array.isArray(tokens)) return
+    for (const token of tokens) {
+      if (typeof token === 'string') revokedTokens.add(token)
+    }
+  } catch {
+    // 存储不可用或记录损坏时保留内存中的注销记录。
+  }
+}
+
+function isMockTokenBlocked(token: string): boolean {
+  syncRevokedTokens()
+  return revokedTokens.has(token) || blockedTokens.has(token)
+}
+
+function revokeMockToken(token: string): void {
+  syncRevokedTokens()
+  revokedTokens.add(token)
+  try {
+    globalThis.window?.localStorage?.setItem(REVOKED_TOKENS_KEY, JSON.stringify([...revokedTokens]))
+  } catch {
+    // 存储写入失败时，当前实例仍能识别已注销令牌。
+  }
+}
+
+syncRevokedTokens()
 
 // 页面刷新后，恢复 authStore 已持久化的、格式与用户 ID 均匹配的 mock 令牌。
 const { token: restoredToken, user: restoredUser } = useAuthStore.getState()
@@ -80,16 +114,16 @@ export function mockSetSession(profile: UserProfile): void {
 export function endMockSession(): void {
   const { token, user } = useAuthStore.getState()
   if (!token || !user || tokenOwners.get(token) !== user.id) {
-    throw new ApiError(1001, '未登录或令牌无效', null, 401)
+    throw new ApiError(1001, INVALID_TOKEN_MESSAGE, null, 401)
   }
-  if (blockedTokens.has(token)) {
+  if (isMockTokenBlocked(token)) {
     throw new ApiError(1003, '登录已注销，请重新登录', null, 401)
   }
   const profile = lookupProfileForPublic(user.id) ?? user
   if (profile.status !== 'active') {
     throw new ApiError(2006, '账号已被封禁', null, 403)
   }
-  blockedTokens.add(token)
+  revokeMockToken(token)
   currentUser = null
 }
 
@@ -114,7 +148,7 @@ export function getMockCurrentUser(): UserProfile | null {
  */
 function sessionMissing(): never {
   handleTokenInvalid()
-  throw new ApiError(1001, '令牌缺失或无效', null, 401)
+  throw new ApiError(1001, INVALID_TOKEN_MESSAGE, null, 401)
 }
 
 /** 深拷贝用户资料（含嵌套可空对象），避免 mock 内部状态被外部改动 */
@@ -148,7 +182,7 @@ export function nowIso(): string {
 function requireSession(): UserProfile {
   const session = getMockCurrentUser() ?? sessionMissing()
   const token = useAuthStore.getState().token
-  if (token && blockedTokens.has(token)) {
+  if (token && isMockTokenBlocked(token)) {
     handleTokenInvalid('登录已注销，请重新登录')
     throw new ApiError(1003, '登录已注销，请重新登录', null, 401)
   }
@@ -229,10 +263,10 @@ export function mockGetMe(options?: { callerHandlesIdentityErrors?: boolean }): 
     const session = getMockCurrentUser()
     if (!session) {
       if (!options?.callerHandlesIdentityErrors) handleTokenInvalid()
-      throw new ApiError(1001, '令牌缺失或无效', null, 401)
+      throw new ApiError(1001, INVALID_TOKEN_MESSAGE, null, 401)
     }
     const token = useAuthStore.getState().token
-    if (token && blockedTokens.has(token)) {
+    if (token && isMockTokenBlocked(token)) {
       if (!options?.callerHandlesIdentityErrors) handleTokenInvalid('登录已注销，请重新登录')
       throw new ApiError(1003, '登录已注销，请重新登录', null, 401)
     }
