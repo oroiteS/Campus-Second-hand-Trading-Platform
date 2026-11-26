@@ -9,8 +9,8 @@
 
 | 维度 | Flask 后端 | 本侧车 |
 | --- | --- | --- |
-| 运行时 | Python **3.12**（`campus_backend/.venv`） | 独立 venv `~/my/torch_python/.venv` |
-| 依赖 | Flask / SQLAlchemy / openai…（**无 torch**） | torch 2.14（MPS）+ transformers 5.20 + tokenizers + safetensors |
+| 运行时 | Python **3.12**（`campus_backend/.venv`） | 独立推理 venv（本机已迁移至主 Python `~/my/python/.venv`，历史默认 `~/my/torch_python/.venv`） |
+| 依赖 | Flask / SQLAlchemy / openai…（**无 torch**） | torch 2.14（MPS）+ transformers 5.20+ + tokenizers + safetensors |
 | 生命周期 | 随请求进程常驻 | 独立长驻进程，可单独重启/降级 |
 
 torch 及推理栈与机器、芯片、CUDA/MPS 强相关，且**不允许**装进后端工程；两者
@@ -21,7 +21,7 @@ HTTP（OpenAI 兼容协议）通信。
 ## 依赖（已装，无需再装）
 
 ```bash
-~/my/torch_python/.venv/bin/python -c \
+~/my/python/.venv/bin/python -c \
   "import torch, transformers, tokenizers, safetensors; print(transformers.__version__)"
 ```
 
@@ -32,7 +32,7 @@ HTTP（OpenAI 兼容协议）通信。
 
 ```bash
 cd <仓库根>
-~/my/torch_python/.venv/bin/python tools/local_embedding/server.py
+~/my/python/.venv/bin/python tools/local_embedding/server.py
 # 默认监听 http://127.0.0.1:8010
 ```
 
