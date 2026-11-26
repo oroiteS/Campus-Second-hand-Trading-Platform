@@ -547,9 +547,14 @@ class TestSendMessageService:
         assert newest["content"] == "m54"  # 最新在头
 
 
-@pytest.mark.parametrize("send_during_watch", [True, False])
-def test_read_through_message_50_preserves_concurrent_message_51(
-    client, pair, conv_id, make_auth_header, fake_redis, monkeypatch, send_during_watch,
+@pytest.mark.parametrize(
+    "send_during_watch, send_after_invalidation",
+    [(True, False), (True, True), (False, False)],
+    ids=["watch-conflict", "send-on-cold-meta", "newer-than-cutoff"],
+)
+def test_read_through_message_50_preserves_later_unread_messages(
+    client, pair, conv_id, make_auth_header, fake_redis, monkeypatch,
+    send_during_watch, send_after_invalidation,
 ):
     alice, bob = pair
     for number in range(1, 51):
@@ -579,14 +584,27 @@ def test_read_through_message_50_preserves_concurrent_message_51(
     )
     assert response.status_code == 200
     assert not fake_redis.exists(cs.recent_key(conv_id), cs.meta_key(conv_id))
+    expected_unread = 1
+    if send_after_invalidation:
+        newest = _service_send(alice["id"], conv_id, content="52")["message"]
+        expected_unread = 2
+        assert not fake_redis.exists(cs.meta_key(conv_id))
     history = client.get(f"/api/conversations/{conv_id}/messages", headers=headers)
     assert history.status_code == 200
     items = history.get_json()["data"]["items"]
     assert len(items) == 20
     assert items[0]["id"] == newest["id"] and items[0]["read_at"] is None
-    assert all(item["read_at"] is not None for item in items[1:])
+    assert [item["content"] for item in items[:expected_unread]] == (
+        ["52", "51"] if send_after_invalidation else ["51"]
+    )
+    assert all(item["read_at"] is None for item in items[:expected_unread])
+    assert all(item["read_at"] is not None for item in items[expected_unread:])
     sql_unread = ChatMessage.query.filter_by(
         conversation_id=conv_id, receiver_id=bob["id"], read_at=None,
     ).count()
     data = client.get("/api/conversations", headers=headers).get_json()["data"]
-    assert data["items"][0]["unread_count"] == sql_unread == 1
+    assert data["items"][0]["unread_count"] == sql_unread == expected_unread
+    meta = fake_redis.hgetall(cs.meta_key(conv_id))
+    assert meta["unread_a"] == "0"
+    assert meta["unread_b"] == str(expected_unread)
+    assert meta["last_message_id"] == str(newest["id"])

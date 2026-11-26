@@ -8,7 +8,6 @@ import json
 import time
 from types import SimpleNamespace
 
-import chromadb
 import pytest
 from chromadb.errors import NotFoundError
 
@@ -263,6 +262,9 @@ class TestRebuildAll:
         fake_chroma.vectors["obsolete"] = object()
 
         class Client:
+            def close(self):
+                pass
+
             def delete_collection(self, name):
                 calls.append(("delete", name))
                 fake_chroma.vectors.clear()
@@ -272,11 +274,11 @@ class TestRebuildAll:
                 assert metadata == {"hnsw:space": "cosine"}
                 return fake_chroma
 
-        def connect(host, port):
+        def connect(host, port, deadline):
             calls.append(("connect", host, port))
             return Client()
 
-        monkeypatch.setattr(chromadb, "HttpClient", connect)
+        monkeypatch.setattr(chroma_client, "_open_client", connect)
         monkeypatch.setattr(chroma_client, "_client", None)
         monkeypatch.setattr(chroma_client, "_signature", None)
         monkeypatch.setattr(chroma_client, "_collection", None)
@@ -296,7 +298,7 @@ class TestRebuildAll:
             raise ConnectionError("Chroma connection lost while deleting collection")
 
         client = SimpleNamespace(delete_collection=fail_delete)
-        monkeypatch.setattr(chroma_client, "_ensure_client", lambda: (client, ("host", 8000, "")))
+        monkeypatch.setattr(chroma_client, "_ensure_client", lambda *args: client)
         monkeypatch.setattr(chroma_client, "delete_collection", real_delete_collection)
         monkeypatch.setattr(vector_service, "attempt_sync",
                             lambda product: pytest.fail("集合删除失败后仍在同步"))
@@ -362,13 +364,16 @@ class TestDeleteCollection:
         deleted: list[str] = []
 
         class _Client:
+            def close(self):
+                pass
+
             def delete_collection(self, name: str) -> None:
                 deleted.append(name)
 
             def get_or_create_collection(self, name: str, metadata=None):
                 raise AssertionError("删除路径不应重建集合")
 
-        monkeypatch.setattr(chromadb, "HttpClient", lambda host, port: _Client())
+        monkeypatch.setattr(chroma_client, "_open_client", lambda *args: _Client())
         monkeypatch.setattr(chroma_client, "_client", None)
         monkeypatch.setattr(chroma_client, "_signature", None)
         monkeypatch.setattr(chroma_client, "_collection", object())
@@ -381,10 +386,13 @@ class TestDeleteCollection:
 
     def test_missing_collection_tolerated(self, app, monkeypatch, caplog):
         class _Client:
+            def close(self):
+                pass
+
             def delete_collection(self, name: str) -> None:
                 raise NotFoundError(f"Collection [{name}] does not exist")
 
-        monkeypatch.setattr(chromadb, "HttpClient", lambda host, port: _Client())
+        monkeypatch.setattr(chroma_client, "_open_client", lambda *args: _Client())
         monkeypatch.setattr(chroma_client, "_client", None)
         monkeypatch.setattr(chroma_client, "_signature", None)
 

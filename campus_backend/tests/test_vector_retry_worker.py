@@ -3,6 +3,8 @@
 import json
 import time
 
+import pytest
+
 from src.services import vector_retry_worker, vector_service
 
 
@@ -11,6 +13,40 @@ def _enqueue(fake_redis, product_id: int, ts: float | None = None) -> None:
         {"product_id": product_id, "ts": int(ts if ts is not None else time.time())}
     )
     fake_redis.rpush(vector_service.VECTOR_RETRY_QUEUE_KEY, message)
+
+
+def test_sync_and_redis_requeue_fail_without_logging_sdk_exception(
+    app, fake_redis, monkeypatch, caplog,
+):
+    secret = "sk-worker-secret-sentinel-777"
+
+    class SDKError(Exception):
+        pass
+
+    def fail_sync(product):
+        raise SDKError(secret)
+
+    def fail_requeue(*args):
+        raise ConnectionError("Redis requeue failed")
+
+    monkeypatch.setattr(vector_retry_worker, "get_active_by_id", lambda product_id: object())
+    monkeypatch.setattr(vector_retry_worker.events_subscribers, "ensure_indexes_if_pending",
+                        lambda: None)
+    monkeypatch.setattr(vector_service, "attempt_sync", fail_sync)
+    _enqueue(fake_redis, 1)
+    _enqueue(fake_redis, 2)
+    monkeypatch.setattr(fake_redis, "rpush", fail_requeue)
+
+    with pytest.raises(ConnectionError) as exc:
+        vector_retry_worker.process_once(app)
+    assert isinstance(exc.value.__context__, SDKError)
+    vector_retry_worker._run_round(app)
+
+    assert "回队失败: ConnectionError" in caplog.text
+    assert "单轮异常: ConnectionError" in caplog.text
+    assert secret not in caplog.text
+    assert all(record.exc_info is None and secret not in record.getMessage()
+               for record in caplog.records)
 
 
 class TestProcessOnce:

@@ -1,8 +1,6 @@
 """Embedding 业务客户端（b2be2）：批量向量化与可用性探测，OpenAI 兼容端点。
 
-全项目仅本模块（与 system_service 的探活）import openai。与 b0 health
-探活的关系（取舍注明）：探活是「单条真实请求」语义（短超时、计入延迟、
-如实上报 mode/latency）；本模块负责批量向量化、端点选择和业务降级。
+本模块负责 OpenAI 请求、批量向量化、端点选择和业务降级。
 
 端点按 ``EMBEDDING_MODE`` 分派（语义与 config.py 一致）：
 
@@ -22,13 +20,15 @@ from urllib.parse import urlparse
 
 from flask import current_app, g
 
+from src.common.deadline import Deadline, call_with_deadline
+
 # 批量上限（条/次）：超出自动分批（发布单条、rebuild_all 批量共用本入口）
 BATCH_SIZE = 32
 # 单批请求超时（秒）与失败重试次数（共尝试 1 + RETRIES 次）
-TIMEOUT_S = 10.0
+TIMEOUT_S = 3.0
 RETRIES = 1
-PROBE_TIMEOUT_S = 3.0
-INTERACTIVE_TIMEOUT_S = 3.0
+PROBE_TIMEOUT_S = TIMEOUT_S
+INTERACTIVE_TIMEOUT_S = TIMEOUT_S
 
 logger = logging.getLogger(__name__)
 
@@ -104,27 +104,42 @@ def _candidate_endpoints(mode: str) -> list[_Endpoint]:
     return candidates
 
 
+def _request_embeddings(endpoint: _Endpoint, texts: list[str], timeout: float):
+    """共享健康探活与业务推理的传输和墙钟时限。"""
+    def request(deadline: Deadline):
+        from openai import DefaultHttpxClient, OpenAI
+
+        http_client = DefaultHttpxClient(
+            trust_env=not _is_loopback(endpoint.base_url), timeout=timeout,
+        )
+        try:
+            deadline.close_on_timeout(http_client.close)
+            client = OpenAI(
+                base_url=endpoint.base_url,
+                api_key=endpoint.api_key,
+                timeout=timeout,
+                max_retries=0,
+                http_client=http_client,
+            )
+            return client.embeddings.create(input=texts, model=endpoint.model)
+        finally:
+            http_client.close()
+
+    return call_with_deadline(request, timeout)
+
+
+def ping_endpoint(base_url: str, api_key: str, model: str, timeout: float) -> None:
+    if not base_url or not api_key:
+        raise ValueError("embedding base_url/api_key 未配置，拒绝发起请求")
+    _request_embeddings(_Endpoint("probe", base_url, api_key, model), ["ping"], timeout)
+
+
 def _embed_batch(
     endpoint: _Endpoint, texts: list[str], *, timeout: float = TIMEOUT_S
 ) -> list[list[float]]:
     """一次真实向量化请求，重试由调用方控制。"""
-    from openai import DefaultHttpxClient, OpenAI
-
-    direct = _is_loopback(endpoint.base_url)
-    http_client = DefaultHttpxClient(trust_env=False, timeout=timeout) if direct else None
-    try:
-        with OpenAI(
-            base_url=endpoint.base_url,
-            api_key=endpoint.api_key,
-            timeout=timeout,
-            max_retries=0,  # SDK 内建重试关闭，重试语义由本模块自行控制
-            http_client=http_client,
-        ) as client:
-            response = client.embeddings.create(input=texts, model=endpoint.model)
-            return [item.embedding for item in response.data]
-    finally:
-        if http_client is not None:
-            http_client.close()
+    response = _request_embeddings(endpoint, texts, timeout)
+    return [item.embedding for item in response.data]
 
 
 def _embed_at(

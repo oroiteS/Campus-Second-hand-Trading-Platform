@@ -907,7 +907,7 @@ class TestLocalSidecarDirectConnection:
         ],
     )
     def test_is_loopback(self, url, expected):
-        assert system_service._is_loopback(url) is expected
+        assert embedding_client._is_loopback(url) is expected
 
     def test_local_ping_uses_proxy_bypassing_client(self, monkeypatch):
         """回环地址构建的客户端必须 trust_env=False（零系统代理依赖）。"""
@@ -952,10 +952,17 @@ class TestLocalSidecarDirectConnection:
             client.close()
 
     def test_cloud_ping_keeps_env_trust(self, monkeypatch):
-        """云端地址不受影响：仍使用默认客户端（可走系统代理出海）。"""
+        """云端客户端保留对系统代理的支持。"""
         captured = {}
 
         import openai
+
+        class _FakeClient:
+            def __init__(self, **kwargs):
+                captured["client_kwargs"] = kwargs
+
+            def close(self):
+                captured["closed"] = True
 
         class _FakeOpenAI:
             def __init__(self, **kwargs):
@@ -966,10 +973,13 @@ class TestLocalSidecarDirectConnection:
                 def create(**_kwargs):
                     return object()
 
+        monkeypatch.setattr(openai, "DefaultHttpxClient", _FakeClient)
         monkeypatch.setattr(openai, "OpenAI", _FakeOpenAI)
         system_service._embedding_ping("https://cloud.invalid/v1", "k", "m", 5.0)
-        assert captured["openai_kwargs"]["http_client"] is None
+        assert captured["client_kwargs"]["trust_env"] is True
+        assert captured["openai_kwargs"]["http_client"] is not None
         assert captured["openai_kwargs"]["max_retries"] == 0
+        assert captured["closed"] is True
 
 
 def test_embedding_sdk_fault_redacts_body_across_consumers(

@@ -240,7 +240,7 @@ def test_seed_cli_propagates_chroma_delete_failure(app, db_create_all, monkeypat
         raise ConnectionError("Chroma connection lost while deleting collection")
 
     client = SimpleNamespace(delete_collection=fail_delete)
-    monkeypatch.setattr(chroma_client, "_ensure_client", lambda: (client, ("host", 8000, "")))
+    monkeypatch.setattr(chroma_client, "_ensure_client", lambda *args: client)
     monkeypatch.setattr(chroma_client, "delete_collection", real_delete_collection)
     monkeypatch.setattr(seed_data.vector_service, "attempt_sync",
                         lambda product: pytest.fail("集合删除失败后仍在同步"))

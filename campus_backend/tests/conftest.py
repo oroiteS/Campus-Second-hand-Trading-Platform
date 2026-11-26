@@ -116,7 +116,7 @@ def client(app):
 
 
 class FakeRedisPipeline:
-    """先缓存命令，再执行整个事务。Redis 命令执行错误不回滚其他命令。"""
+    """WATCH 到 MULTI 之间立即读（含 EXISTS），EXEC 校验所有监视键。"""
 
     def __init__(self, client):
         self.client = client
@@ -277,6 +277,7 @@ class FakeRedis:
         return removed
 
     def exists(self, *names: str) -> int:
+        """返回各类型键的存在数，供 WATCH 中的即时存在性检查使用。"""
         self._maybe_fail()
         return sum(
             name in self.store or name in self.lists or name in self.hashes or name in self.zsets
