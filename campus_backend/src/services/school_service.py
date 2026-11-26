@@ -324,8 +324,10 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
     campus_items: list[dict] = []
     closing = new_multi is False and old_multi is True
     if new_multi is True:
-        if campuses_in is not None:
+        if campuses_submitted:
             campus_items = _validate_campus_items(campuses_in, allow_ids=True, fields=fields)
+        elif not existing:
+            fields["campuses"] = "多校区学校必须提供至少一个校区"
         if merge_campus_id is not None:
             fields["merge_campus_id"] = "仅关闭多校区时接受 merge_campus_id"
     elif closing:

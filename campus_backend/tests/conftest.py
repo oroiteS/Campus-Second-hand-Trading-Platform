@@ -253,11 +253,15 @@ class FakeRedis:
         """HASH 删字段（redis-py 同构，返回实际删除字段数；b4 R2 F5 增量）。"""
         self._maybe_fail()
         bucket = self.hashes.get(name)
+        if bucket is None:
+            return 0
         removed = 0
         for field in keys:
-            if bucket is not None and str(field) in bucket:
+            if str(field) in bucket:
                 del bucket[str(field)]
                 removed += 1
+        if not bucket:
+            del self.hashes[name]
         return removed
 
     def keys(self, pattern: str = "*") -> list[str]:
@@ -277,7 +281,10 @@ class FakeRedis:
         items = self.lists.get(name)
         if not items:
             return None
-        return items.pop(0)
+        value = items.pop(0)
+        if not items:
+            del self.lists[name]
+        return value
 
     def llen(self, name: str) -> int:
         self._maybe_fail()
@@ -305,9 +312,13 @@ class FakeRedis:
     def ltrim(self, name: str, start: int, end: int) -> bool:
         """闭区间截留（负索引支持）；空键 / 越界清空，恒返回 True。"""
         self._maybe_fail()
-        items = self.lists.get(name, [])
-        if items:
-            self.lists[name] = self._list_window(items, start, end)
+        items = self.lists.get(name)
+        if items is not None:
+            remaining = self._list_window(items, start, end)
+            if remaining:
+                self.lists[name] = remaining
+            else:
+                del self.lists[name]
         return True
 
     def lrange(self, name: str, start: int, end: int) -> list[str]:
@@ -391,6 +402,8 @@ class FakeRedis:
             if member in bucket:
                 del bucket[member]
                 removed += 1
+        if not bucket:
+            del self.zsets[key]
         return removed
 
 

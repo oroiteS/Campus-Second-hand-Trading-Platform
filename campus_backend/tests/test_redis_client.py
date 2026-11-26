@@ -65,6 +65,45 @@ def test_fake_redis_binds_supported_arguments_both_ways(method, args, kwargs):
         assert target.bind(*bound.args, **bound.kwargs).arguments == bound.arguments
 
 
+def test_fake_redis_zset_key_removed_when_empty(fake_redis):
+    name = "scores"
+    fake_redis.zadd(name, {"first": 1, "second": 2})
+    assert fake_redis.zrem(name, "first") == 1
+    assert fake_redis.exists(name) == 1
+    assert fake_redis.zrem(name, "second") == 1
+    assert fake_redis.exists(name) == 0
+
+    fake_redis.zadd(name, {"first": 1, "second": 2})
+    assert fake_redis.zremrangebyscore(name, "-inf", 1) == 1
+    assert fake_redis.exists(name) == 1
+    assert fake_redis.zremrangebyscore(name, "-inf", "+inf") == 1
+    assert fake_redis.exists(name) == 0
+
+
+def test_fake_redis_list_key_removed_when_empty(fake_redis):
+    name = "queue"
+    fake_redis.rpush(name, "first", "second")
+    assert fake_redis.lpop(name) == "first"
+    assert fake_redis.exists(name) == 1
+    assert fake_redis.lpop(name) == "second"
+    assert fake_redis.exists(name) == 0
+
+    fake_redis.lpush(name, "first", "second")
+    assert fake_redis.ltrim(name, 0, 0) is True
+    assert fake_redis.exists(name) == 1
+    assert fake_redis.ltrim(name, 1, -1) is True
+    assert fake_redis.exists(name) == 0
+
+
+def test_fake_redis_hash_key_removed_when_empty(fake_redis):
+    name = "fields"
+    fake_redis.hset(name, mapping={"first": "1", "second": "2"})
+    assert fake_redis.hdel(name, "first") == 1
+    assert fake_redis.exists(name) == 1
+    assert fake_redis.hdel(name, "second") == 1
+    assert fake_redis.exists(name) == 0
+
+
 @pytest.fixture()
 def _isolated_client_cache():
     """连接缓存快照还原：构造出的真实客户端不残留到其他用例。"""

@@ -507,6 +507,49 @@ class TestRecalcMatrix:
 
 
 class TestSchoolEditRules:
+    def test_open_multi_campus_requires_nonempty_campus_set(
+        self, client, admin, make_auth_header
+    ):
+        headers = make_auth_header(admin["id"])
+        name = "无校区学院"
+        response = client.post(
+            "/api/admin/schools",
+            json={"name": name, "multi_campus": False},
+            headers=headers,
+        )
+        created = response.get_json()
+        assert (response.status_code, created["code"]) == (200, 0)
+        school_id = created["data"]["id"]
+        path = f"/api/admin/schools/{school_id}"
+        payload = {"name": name, "multi_campus": True}
+        campuses = db.session.query(Campus).filter_by(school_id=school_id)
+        updates = db.session.query(AdminLog).filter_by(
+            target_type="school", target_id=school_id, action="school_update"
+        )
+
+        for campus_fields in ({}, {"campuses": []}, {"campuses": [{"name": ""}]}):
+            response = client.put(path, json={**payload, **campus_fields}, headers=headers)
+            body = response.get_json()
+            assert (response.status_code, body["code"]) == (422, 9001)
+            assert body["data"]["fields"]["campuses"]
+            school = db.session.get(School, school_id, populate_existing=True)
+            assert school.multi_campus is False
+            assert campuses.count() == 0
+            assert updates.count() == 0
+
+        response = client.put(path, json={**payload, "multi_campus": False}, headers=headers)
+        assert (response.status_code, response.get_json()["code"]) == (200, 0)
+        assert campuses.count() == 0
+
+        response = client.put(
+            path, json={**payload, "campuses": [{"name": "主校区"}]}, headers=headers
+        )
+        assert (response.status_code, response.get_json()["code"]) == (200, 0)
+        school = db.session.get(School, school_id, populate_existing=True)
+        assert school.multi_campus is True
+        campus = campuses.one()
+        assert (campus.name, campus.status) == ("主校区", "enabled")
+
     def test_false_to_false_omit_keeps_campuses(self, admin, school_fixtures):
         single = school_fixtures.single
         result = school_service.admin_update_school(
