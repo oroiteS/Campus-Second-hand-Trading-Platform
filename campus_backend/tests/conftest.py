@@ -190,6 +190,7 @@ class FakeRedis:
                 or self.zsets.pop(key, None) is not None
             )
             if existed:
+                self.ttls.pop(key, None)
                 removed += 1
         return removed
 
@@ -208,8 +209,10 @@ class FakeRedis:
 
     def expire(self, name: str, time: int) -> bool:
         self._maybe_fail()
+        if not self.exists(name):
+            return False
         self.ttls[name] = time
-        return name in self.store
+        return True
 
     # ---- 哈希操作（b3be 评价统计缓存；b4be 扩单字段与 hincrby）----
 

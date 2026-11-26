@@ -800,6 +800,7 @@ def _clear_unread_cache(
             client.delete(key_recent)
             for item in parsed:
                 client.rpush(key_recent, json.dumps(item, ensure_ascii=False))
+            client.expire(key_recent, CHAT_META_TTL_SECONDS)
         client.hset(key_meta, key=_unread_field(conversation, viewer_id), value=0)
         client.expire(key_meta, CHAT_META_TTL_SECONDS)  # F2：成功写顺续期（见常量注）
     except Exception as exc:  # noqa: BLE001 - 缓存降级（MySQL 已权威置值）
@@ -935,6 +936,7 @@ def _cache_message(
         client = _chat_redis()
         client.lpush(key_recent, json.dumps(entry, ensure_ascii=False))
         client.ltrim(key_recent, 0, RECENT_MAX_ITEMS - 1)
+        client.expire(key_recent, CHAT_META_TTL_SECONDS)
         client.hincrby(key_meta, unread_field, 1)
         client.hset(key_meta, key="last_message_id", value=message.id)
         client.hset(key_meta, key="last_message_at", value=iso8(message.created_at))

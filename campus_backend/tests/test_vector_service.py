@@ -5,11 +5,15 @@ autouse fake_redis），不触真实存储。
 """
 
 import json
+import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from src.common import chroma_client
 from src.common.chroma_client import delete_collection as real_delete_collection
+from src.common.chroma_client import get_collection as real_get_collection
 from src.model import Product
 from src.services import vector_service
 
@@ -205,6 +209,43 @@ class TestRemoveProduct:
 
 
 class TestRebuildAll:
+    def test_cold_rebuild_deletes_before_recreating_collection(
+        self, app, product, fake_mongo, fake_chroma, fake_embedding, monkeypatch,
+    ):
+        calls = []
+        name = "product_vectorscold"
+        app.config["CHROMA_COLLECTION_SUFFIX"] = "cold"
+        fake_chroma.vectors["obsolete"] = object()
+
+        class Client:
+            def delete_collection(self, name):
+                calls.append(("delete", name))
+                fake_chroma.vectors.clear()
+
+            def get_or_create_collection(self, name, metadata):
+                calls.append(("create", name))
+                assert metadata == {"hnsw:space": "cosine"}
+                return fake_chroma
+
+        def connect(host, port):
+            calls.append(("connect", host, port))
+            return Client()
+
+        monkeypatch.setitem(sys.modules, "chromadb", SimpleNamespace(HttpClient=connect))
+        monkeypatch.setattr(chroma_client, "_client", None)
+        monkeypatch.setattr(chroma_client, "_signature", None)
+        monkeypatch.setattr(chroma_client, "_collection", None)
+        monkeypatch.setattr(chroma_client, "delete_collection", real_delete_collection)
+        monkeypatch.setattr(chroma_client, "get_collection", real_get_collection)
+
+        assert vector_service.rebuild_all() == {"total": 1, "synced": 1, "failed": 0}
+        assert calls == [
+            ("connect", app.config["CHROMA_HOST"], app.config["CHROMA_PORT"]),
+            ("delete", name),
+            ("create", name),
+        ]
+        assert set(fake_chroma.vectors) == {str(product.id)}
+
     def test_rebuild_recreates_everything(
         self, app, product, db_create_all, fake_mongo, fake_chroma, fake_embedding,
         school_fixtures, user_factory, category_fixtures, product_factory,
@@ -259,11 +300,6 @@ class TestDeleteCollection:
     """S-2：delete_collection 不得因「连接未初始化」而静默 no-op。"""
 
     def test_initialises_client_when_uninitialised(self, app, monkeypatch):
-        import sys
-        from types import SimpleNamespace
-
-        from src.common import chroma_client
-
         deleted: list[str] = []
 
         class _Client:
@@ -287,11 +323,6 @@ class TestDeleteCollection:
         assert chroma_client._collection is None
 
     def test_missing_collection_tolerated(self, app, monkeypatch, caplog):
-        import sys
-        from types import SimpleNamespace
-
-        from src.common import chroma_client
-
         class _Client:
             def delete_collection(self, name: str) -> None:
                 raise RuntimeError("Collection does not exist")

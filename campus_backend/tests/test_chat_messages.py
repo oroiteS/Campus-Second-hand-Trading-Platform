@@ -250,7 +250,10 @@ class TestListMessagesAPI:
         alice, bob = pair
         _service_send(alice["id"], conv_id, content="a", client_msg_id="c0")
         _service_send(bob["id"], conv_id, content="b", client_msg_id="c1")
+        recent = cs.recent_key(conv_id)
+        fake_redis.expire(recent, 30)
         cs.mark_read(db.session.get(User, alice["id"]), conv_id, {})  # alice 读掉 b
+        assert fake_redis.ttls[recent] == 3600
         cached = client.get(
             f"/api/conversations/{conv_id}/messages", headers=make_auth_header(alice["id"])
         ).get_json()["data"]["items"]
@@ -414,6 +417,7 @@ class TestSendMessageService:
         assert conv.last_message_at is not None
         recent = fake_redis.lrange(cs.recent_key(conv_id), 0, -1)
         assert len(recent) == 1
+        assert fake_redis.ttls[cs.recent_key(conv_id)] == 3600
         entry = json.loads(recent[0])
         assert entry["message_id"] == message["id"] and entry["read_at"] is None
         meta = fake_redis.hgetall(cs.meta_key(conv_id))

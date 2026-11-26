@@ -1,7 +1,7 @@
 """集中定义全部配置项——全项目唯一读取环境变量的地方。
 
-其他模块一律从 ``app.config`` 取值，不得散落 ``os.getenv``（唯一例外见
-``src/model.py`` 的 ``prefix()``，原因见其注释）。
+运行期从 ``app.config`` 取值。ORM 在声明表名时通过本模块获取前缀，
+此时尚未创建应用上下文。
 
 变量清单对齐项目规范「配置管理」；worktree 隔离参数（表前缀 / 独立
 Mongo 库 / Redis 库基址 / Chroma 集合后缀）同样经环境变量注入。
@@ -9,9 +9,10 @@ Mongo 库 / Redis 库基址 / Chroma 集合后缀）同样经环境变量注入�
 
 import logging
 import os
+import re
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 from dotenv import load_dotenv
 
@@ -27,6 +28,11 @@ load_dotenv(BASE_DIR / ".env", override=False)
 def _env_str(key: str, default: str = "") -> str:
     value = os.getenv(key)
     return default if value is None else value
+
+
+def get_table_prefix() -> str:
+    """在应用上下文建立前向 ORM 和迁移提供表名前缀。"""
+    return _env_str("DB_TABLE_PREFIX")
 
 
 def _strip_inline_comment(raw: str) -> str:
@@ -143,6 +149,22 @@ def _env_choice(key: str, default: str, allowed: tuple[str, ...]) -> str:
     return default
 
 
+def _cors_origins() -> list[str]:
+    return [origin.strip() for origin in _env_str("CORS_ORIGINS").split(",") if origin.strip()]
+
+
+def _is_http_origin(origin: str) -> bool:
+    """接受浏览器的 HTTP(S) Origin 形式，包含可选端口和 IPv6。"""
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    host = rf"(?:{label}(?:\.{label})*\.?|\[[0-9a-f:.]+\])"
+    if not re.fullmatch(rf"https?://{host}(?::[0-9]+)?", origin):
+        return False
+    try:
+        return urlsplit(origin).port != 0
+    except ValueError:
+        return False
+
+
 class Config:
     """基础配置：全部配置项集中于此。"""
 
@@ -150,6 +172,7 @@ class Config:
     HOST = "127.0.0.1"  # 监听地址（本地开发默认仅绑回环，不走环境变量）
     PORT = _env_int("PORT", 5000)
     SECRET_KEY = _env_str("SECRET_KEY", "dev-insecure-secret-key")
+    CORS_ORIGINS = _cors_origins() or ["*"]
     JWT_EXPIRE_MINUTES = _env_int("JWT_EXPIRE_MINUTES", 1440)
     DEBUG = False
     TESTING = False
@@ -172,7 +195,7 @@ class Config:
     SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True, "pool_recycle": 3600}
 
     # ---- worktree 表前缀（业务表与 Alembic 版本表共用）----
-    DB_TABLE_PREFIX = _env_str("DB_TABLE_PREFIX", "")
+    DB_TABLE_PREFIX = get_table_prefix()
 
     # ---- MongoDB ----
     # 默认值只指向本机（无认证、无 authSource 歧义）；库名由 MONGO_DB 决定。
@@ -263,10 +286,31 @@ class DevConfig(Config):
 class ProdConfig(Config):
     """生产环境（FLASK_ENV=production）。"""
 
-    DEBUG = False
+    CORS_ORIGINS = _cors_origins()
+
+
+class TestingConfig(Config):
+    """测试环境（FLASK_ENV=testing）。"""
+
+    TESTING = True
+
+
+def validate_config(config_object: object, config: dict) -> None:
+    if isinstance(config_object, type) and issubclass(config_object, ProdConfig):
+        origins = config["CORS_ORIGINS"]
+        if not isinstance(origins, (list, tuple)) or not origins or not all(
+            isinstance(origin, str) and _is_http_origin(origin) for origin in origins
+        ):
+            raise ValueError("生产环境 CORS_ORIGINS 必须配置显式 HTTP(S) origin 白名单")
+        if len(config["SECRET_KEY"].encode("utf-8")) < 32:
+            raise ValueError("生产环境 SECRET_KEY 至少需要 32 字节（UTF-8）")
 
 
 def get_config_class() -> type[Config]:
-    """按 FLASK_ENV 选择配置类；未知取值一律按开发处理。"""
-    env = os.getenv("FLASK_ENV", "development")
-    return ProdConfig if env == "production" else DevConfig
+    """按 FLASK_ENV 选择配置类，拼写错误时拒绝启动。"""
+    env = _env_str("FLASK_ENV", "development")
+    configs = {"development": DevConfig, "production": ProdConfig, "testing": TestingConfig}
+    try:
+        return configs[env]
+    except KeyError:
+        raise ValueError(f"未知 FLASK_ENV {env!r}，可用值：{', '.join(configs)}") from None

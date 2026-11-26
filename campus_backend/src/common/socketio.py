@@ -6,9 +6,8 @@
 ``routes/chat_ws.py`` 的 ``register_socketio_handlers``（router 接线）。
 
 服务形态（决策点 9）：单进程 ``threading`` 模式，不引入 message queue
-（演示与课程定位 YAGNI；跨进程扩展备案答辩讲清）。``cors_allowed_origins``
-与 ``app.py`` 既有 CORS ``origins:"*"`` 同口径（S-R1-1 CORS 收紧备案 b6
-一并处理，本批不单独收紧）。
+（演示与课程定位 YAGNI；跨进程扩展备案答辩讲清）。``app.py`` 将
+``CORS_ORIGINS`` 同时传给 REST 和 Socket.IO。
 
 ------------------------------------------------------------------------------
 E1 出站门控生产复用声明（R9/be-4 衔接①；对账方案 ④A1/A2）
@@ -110,7 +109,7 @@ from flask_socketio import SocketIO
 
 logger = logging.getLogger(__name__)
 
-socketio = SocketIO(async_mode="threading", cors_allowed_origins="*")
+socketio = SocketIO(async_mode="threading")
 
 # ---------------------------------------------------------------------------
 # 钉死阈值（E1 G5，逐字沿用；生产不得调整——调整即偏离清单，重跑 E1）

@@ -1,9 +1,6 @@
-"""应用工厂：创建 Flask、初始化扩展、注册路由与全局错误处理。
+"""应用工厂：创建 Flask、初始化扩展、注册路由与全局错误处理。"""
 
-import 顺序约定：``src.config``（其模块级 load_dotenv）必须先于
-``src.model`` 加载，保证 model 的 ``prefix()`` 在类定义期读得到
-DB_TABLE_PREFIX——下面的字母序 import 恰好满足，勿调整顺序。
-"""
+import re
 
 from flask import Flask, request
 from flask_cors import CORS
@@ -16,7 +13,7 @@ from src.common import responses
 from src.common.auth import inject_scope, register_jwt_hooks
 from src.common.errors import ApiError, ErrorCode, map_http_status
 from src.common.xlsx_guard import initialize_import_runtime
-from src.config import get_config_class
+from src.config import get_config_class, validate_config
 from src.model import db
 
 # v2.3 §链.8：五个已有订单写入口的 endpoint 名（蓝图.视图函数）——按已
@@ -34,11 +31,18 @@ _MYSQL_LOCK_WAIT_TIMEOUT = 1205
 _BUSY_MESSAGE = "系统繁忙，请稍后重试"  # 契约 0.6.0 逐字（创建/其他接口）
 
 
+def _configured_app(config_object: object) -> Flask:
+    app = Flask(__name__)
+    source = config_object or get_config_class()
+    app.config.from_object(source)
+    validate_config(source, app.config)
+    initialize_import_runtime(app.config)
+    return app
+
+
 def create_app(config_object: object = None) -> Flask:
     """创建并装配 Flask 应用。"""
-    app = Flask(__name__)
-    app.config.from_object(config_object or get_config_class())
-    initialize_import_runtime(app.config)
+    app = _configured_app(config_object)
     # Socket.IO 模块会启动 Gate 线程，路由链可能导入解析器；两者均须后置。
     from src.common.socketio import socketio
     from src.router import register_routes
@@ -49,10 +53,16 @@ def create_app(config_object: object = None) -> Flask:
     # Alembic 版本表同样带 DB_TABLE_PREFIX 前缀，随 worktree 隔离）
     db.init_app(app)
     Migrate().init_app(app, db, version_table=f"{app.config['DB_TABLE_PREFIX']}alembic_version")
-    CORS(app, resources={r"/api/*": {"origins": "*"}})
+    origins = app.config["CORS_ORIGINS"]
+    # Flask-CORS 会将带方括号的字符串（例如 IPv6 origin）视为正则。
+    rest_origins = [
+        origin if origin == "*" else re.compile(rf"\A{re.escape(origin)}\Z")
+        for origin in origins
+    ]
+    CORS(app, resources={r"/api/*": {"origins": rest_origins}})
     # b4be：Socket.IO 初始化（CORS 之后；实例在 common/socketio.py 唯一创建）。
     # TESTING 也初始化——socketio.test_client 依赖 init_app（决策点 9）。
-    socketio.init_app(app)
+    socketio.init_app(app, cors_allowed_origins=origins)
     _configure_jwt(JWTManager(app))
     # 每请求进入即注入同校作用域上下文（g.school_id / g.scope_all）
     app.before_request(inject_scope)
@@ -107,8 +117,7 @@ def create_app(config_object: object = None) -> Flask:
 def create_maintenance_app(lease, config_object: object = None) -> Flask:
     """P2 受控维护专用工厂：显式接收本进程 lease，经守卫验证后复用。
 
-    （docs/plan/backend/05-管理模块.md P2 修订 :41/:42；维护模式，仅供
-    ``scripts/b5_audit_conversations.py`` 离线审计使用，不对外服务。）
+    供离线审计和种子脚本使用，无请求入口。
 
     与 ``create_app`` 的分野（既有段零触碰）：
 
@@ -136,9 +145,7 @@ def create_maintenance_app(lease, config_object: object = None) -> Flask:
             "维护工厂拒绝启动：未显式提供进程内 lease（环境开关不构成凭证；"
             "请经 acquire_single_instance_lock 取得后传入）"
         )
-    app = Flask(__name__)
-    app.config.from_object(config_object or get_config_class())
-    initialize_import_runtime(app.config)
+    app = _configured_app(config_object)
     canonical = validate_single_instance_lease(lease, app.config["UPLOAD_DIR"])
     app.extensions["single_instance_lock"] = lease  # 复用同一对象，不另取锁
     app.json.ensure_ascii = False
