@@ -282,6 +282,7 @@ class TestReviewCache:
         raw = fake_redis.hashes.get(review_stats_key(seller["id"]))
         assert raw is not None
         assert raw["count"] == "1" and raw["average"] == "4.0" and raw["4"] == "1"
+        assert fake_redis.ttls[review_stats_key(seller["id"])] == 3600
         # 读穿：改库不失效缓存时 stats 仍读旧值（缓存优先语义）
         db.session.expire_all()
         first = review_service.review_stats(seller["id"])
@@ -296,7 +297,7 @@ class TestReviewCache:
         seller, buyer, _, order = _completed_order(
             db_create_all, school_fixtures, user_factory, category_fixtures, product_factory
         )
-        page_key = review_list_cache_key(seller["id"], 1)
+        page_key = review_list_cache_key(seller["id"], 1, 20)
         review_service.list_public_reviews(seller["id"], 1, 20)
         assert page_key in fake_redis.store  # 预热命中
         review_service.create(_user(buyer["id"]), order.id, {"rating": 5})
@@ -319,3 +320,94 @@ class TestReviewCache:
             assert stats["count"] == 1 and stats["average"] == 3.0
         finally:
             fake_redis.fail = False
+
+    def test_stats_expiry_failure_evicts_partial_hash(
+        self, db_create_all, fake_redis, monkeypatch, caplog,
+    ):
+        def fail_expire(*args):
+            raise ConnectionError("EXPIRE failed")
+
+        key = review_stats_key(123)
+        fake_redis.hset(key, mapping={"count": 99})
+        with monkeypatch.context() as patch:
+            patch.setattr(fake_redis, "expire", fail_expire)
+            assert review_service.review_stats(123)["count"] == 99
+            review_service._write_stats_cache(
+                123, {"count": 1, "average": 5, "distribution": {"5": 1}},
+            )
+            assert not fake_redis.exists(key)
+        assert "评价统计缓存写入失败" in caplog.text
+        assert review_service.review_stats(123)["count"] == 0
+        assert fake_redis.ttls[key] == 3600
+
+
+@pytest.mark.parametrize("drop_before_exec", [True, False])
+def test_stats_commit_reply_loss_cannot_leave_persistent_key(
+    db_create_all, fake_redis, monkeypatch, drop_before_exec,
+):
+    key = review_stats_key(123)
+    pipeline = fake_redis.pipeline
+
+    def disconnected_pipeline(*, transaction):
+        assert transaction
+        pipe = pipeline(transaction=transaction)
+        execute = pipe.execute
+
+        def disconnect():
+            if not drop_before_exec:
+                # EXEC runs server-side even when the client loses its response.
+                execute()
+            fake_redis.fail = True
+            raise ConnectionError("连接持续中断")
+
+        pipe.execute = disconnect
+        return pipe
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_redis, "pipeline", disconnected_pipeline)
+        review_service._write_stats_cache(
+            123, {"count": 1, "average": 5, "distribution": {"5": 1}},
+        )
+    assert fake_redis.fail
+    fake_redis.fail = False
+    if drop_before_exec:
+        assert not fake_redis.exists(key)
+    else:
+        assert fake_redis.hgetall(key)["count"] == "1"
+        assert fake_redis.ttls[key] == 3600
+
+
+@pytest.mark.parametrize("sizes", [(1, 20), (20, 1)])
+def test_public_review_cache_keys_include_page_size(
+    client, db_create_all, school_fixtures, user_factory, category_fixtures,
+    product_factory, make_auth_header, fake_redis, sizes,
+):
+    seller, buyer, _, order = _completed_order(
+        db_create_all, school_fixtures, user_factory, category_fixtures, product_factory
+    )
+    review_service.create(_user(buyer["id"]), order.id, {"rating": 4})
+    second_product = product_factory(seller, category_fixtures.items[0].id)
+    buyer_row = _user(buyer["id"])
+    other = order_service.create(
+        buyer_row, {"product_id": second_product.id}, Decimal(second_product.price)
+    )
+    order_service.pay_intent(buyer_row, other.id, None)
+    order_service.pay_status(buyer_row, other.id)
+    order_service.complete(buyer_row, other.id)
+    review_service.create(_user(buyer["id"]), other.id, {"rating": 5})
+
+    for size in sizes:
+        response = client.get(
+            f"/api/users/{seller['id']}/reviews",
+            headers=make_auth_header(buyer["id"]),
+            query_string={"page": 1, "page_size": size},
+        )
+        assert response.status_code == 200
+        data = response.get_json()["data"]
+        assert data["page_size"] == size
+        assert len(data["items"]) == min(size, 2)
+
+    keys = [review_list_cache_key(seller["id"], 1, size) for size in sizes]
+    assert fake_redis.exists(*keys) == 2
+    review_service._invalidate_list_cache(seller["id"])
+    assert not fake_redis.exists(*keys)

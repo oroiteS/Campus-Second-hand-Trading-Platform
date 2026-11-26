@@ -10,6 +10,42 @@
   outline-offset: var(--focus-offset);
 }
 
+.admin-layout .ant-switch.admin-status-switch[role='switch'] {
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  background: transparent;
+}
+
+/* 视觉轨道和滑块在按钮的触控区域内垂直居中。 */
+.admin-status-switch::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin-block: auto;
+  height: var(--space-5);
+  border-radius: var(--radius-full);
+  background: var(--color-text-secondary);
+  transition: background-color var(--transition-fast);
+  pointer-events: none;
+}
+
+.admin-status-switch:not(:disabled):hover::before {
+  background: var(--color-text);
+}
+
+.admin-status-switch[aria-checked='true']::before {
+  background: var(--color-primary);
+}
+
+.admin-status-switch[aria-checked='true']:not(:disabled):hover::before {
+  background: var(--color-primary-hover);
+}
+
+.admin-layout .admin-status-switch .ant-switch-handle {
+  top: 50%;
+  transform: translateY(-50%);
+}
+
 .admin-page-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));

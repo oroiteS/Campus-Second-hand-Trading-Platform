@@ -5,7 +5,7 @@
 
 import pytest
 
-from src.services import vector_service
+from src.services import vector_retry_worker, vector_service
 
 PRODUCTS_URL = "/api/products"
 
@@ -68,6 +68,37 @@ class TestPublishToVector:
         assert doc is not None and doc["status"] == "on_sale"
         assert str(product_id) in fake_chroma.vectors
         assert fake_chroma.metadatas[str(product_id)]["seller_id"] == seller["id"]
+
+    def test_publish_chroma_failure_replays_mongo_vector_without_embedding(
+        self, app, client, seller_and_headers, category_fixtures, owned_product_images,
+        fake_mongo, fake_chroma, fake_embedding, fake_redis, wired, monkeypatch,
+    ):
+        def fail_upsert(**kwargs):
+            raise ConnectionError("Chroma 写入失败")
+
+        seller, headers = seller_and_headers
+        image_ids = owned_product_images(seller["id"], 1)
+        with monkeypatch.context() as failing_chroma:
+            failing_chroma.setattr(fake_chroma, "upsert", fail_upsert)
+            response = _publish(client, headers, category_fixtures.items[0].id, image_ids)
+
+        assert response.status_code == 200
+        product_id = response.get_json()["data"]["id"]
+        mongo = fake_mongo["product_vectors"]
+        doc = mongo.find_one({"product_id": product_id})
+        queue = vector_service.VECTOR_RETRY_QUEUE_KEY
+        assert doc["vector"]
+        assert str(product_id) not in fake_chroma.vectors
+        assert fake_redis.llen(queue) == 1
+        assert len(fake_embedding.calls) == 1
+
+        assert vector_retry_worker.process_once(app) == {"replayed": 1, "dropped": 0, "failed": 0}
+        assert fake_redis.llen(queue) == 0
+        assert len(fake_embedding.calls) == 1
+        assert fake_chroma.vectors[str(product_id)] == doc["vector"]
+        assert fake_chroma.documents[str(product_id)] == fake_embedding.calls[0]
+        assert fake_chroma.metadatas[str(product_id)] == {**doc["metadata"], "model": doc["model"]}
+        assert mongo.find_one({"product_id": product_id}) == doc
 
     def test_edit_title_rebuilds_vector(
         self, app, client, seller_and_headers, category_fixtures, owned_product_images,

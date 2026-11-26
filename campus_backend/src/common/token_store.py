@@ -64,26 +64,32 @@ def remove_jti(user_id: int, jti: str) -> None:
 
 
 def revoke_all(user_id: int, now: float) -> int:
-    """封禁时调用：未过期 jti 逐个拉黑后清空登记集合，返回拉黑数量。
+    """返回拉黑数量。Redis 不可用时保留原有的返回契约。"""
+    revoked, failed = revoke_all_with_status(user_id, now)
+    return 0 if failed else revoked
+
+
+def revoke_all_with_status(user_id: int, now: float) -> tuple[int, bool]:
+    """封禁时拉黑未过期 jti，返回实际拉黑数量与 Redis 清理失败标志。
 
     - ``ZRANGEBYSCORE(key, now, '+inf')`` 取**未过期**条目（方向钉死）；
     - 逐个 ``SET auth:blacklist:{jti}``（TTL = ``ceil(score - now) ≥ 1``
       秒，与既有登出拉黑同键同语义）→ ``DEL`` 集合；
-    - Redis 故障返回 0 并告警（拒绝语义由版本层 + 汇合点保证）。
+    - Redis 故障告警（拒绝语义由版本层 + 汇合点保证）。
     """
+    revoked = 0
     try:
         client: Redis = redis_client.get_redis()
         key = _jtis_key(user_id)
         rows = client.zrangebyscore(key, now, "+inf", withscores=True)
-        revoked = 0
         for jti, score in rows:
             ttl = max(int(math.ceil(float(score) - now)), 1)
             client.setex(scoped_key("auth:blacklist", jti), ttl, "1")
             revoked += 1
         client.delete(key)
-        return revoked
+        return revoked, False
     except Exception as exc:  # noqa: BLE001 - 降级边界（R5/B7）：不阻断封禁
         current_app.logger.warning(
             "revoke_all 失败（降级：版本层兜底）user_id=%s: %s", user_id, exc
         )
-        return 0
+        return revoked, True

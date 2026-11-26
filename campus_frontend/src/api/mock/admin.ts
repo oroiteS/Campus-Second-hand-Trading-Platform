@@ -13,6 +13,7 @@ import {
   MOCK_ACCOUNTS, MOCK_SELLERS, displayNameOf, invalidateMockUserTokens, lookupProfileForPublic,
   nowIso, requireMockCurrentUser, setMockAccountStatus, setMockAuthStatus, toUserSummary,
 } from './users'
+import { paginate } from './paginate'
 
 type S = components['schemas']
 type Query<K extends keyof operations> = operations[K] extends { parameters: { query?: infer Q } } ? NonNullable<Q> : never
@@ -37,22 +38,6 @@ function notFound(): never { throw new ApiError(9002, '资源不存在', null, 4
 function conflict(message = '当前状态不允许该操作'): never { throw new ApiError(9003, message, null, 409) }
 function invalid(field: string, message: string): never {
   throw new ApiError(9001, '参数校验失败', { fields: { [field]: message } }, 422)
-}
-function pageOf<T>(items: T[], rawPage: unknown = 1, rawSize: unknown = 20): Paginated<T> {
-  const parse = (value: unknown, fallback: number, field: 'page' | 'page_size'): number => {
-    if (value === '' || value === undefined || value === null) return fallback
-    if ((typeof value !== 'number' && typeof value !== 'string') ||
-        (typeof value === 'string' && !/^[+-]?\d+$/u.test(value.trim())) || !Number.isInteger(Number(value))) {
-      return invalid(field, field === 'page' ? '页码必须为整数' : '每页条数必须为整数')
-    }
-    const number = Number(value)
-    if (number < 1) return invalid(field, field === 'page' ? '页码不得小于 1' : '每页条数不得小于 1')
-    if (field === 'page_size' && number > 100) return invalid(field, '每页条数不得大于 100')
-    return number
-  }
-  const page = parse(rawPage, 1, 'page')
-  const size = parse(rawSize, 20, 'page_size')
-  return { items: items.slice((page - 1) * size, page * size), page, page_size: size, total: items.length, pages: Math.ceil(items.length / size) }
 }
 function log(targetType: S['AdminLogItem']['target_type'], id: number, label: string, action: S['AdminLogItem']['action'], reason: string | null = null): void {
   const operator = requireAdmin()
@@ -100,7 +85,7 @@ export async function listCertifications(query: Query<'listAdminCertifications'>
   const rows = mockAllApplications().filter(({ application }) => application.status === status)
     .map(({ userId, application }) => certificationItem(userId, application))
     .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id)
-  return pageOf(rows, query.page, query.page_size)
+  return paginate(rows, query.page, query.page_size)
 }
 export async function reviewCertification(id: number, body: S['CertificationReviewInput']): Promise<S['CertificationAdminItem']> {
   requireAdmin()
@@ -143,7 +128,7 @@ export async function listAdminUsers(query: Query<'listAdminUsers'>): Promise<Pa
     (!query.keyword || [profile.display_name, profile.username, profile.student_no].some((value) => value.includes(query.keyword!))))
     .map(userItem)
     .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
-  return pageOf(rows, query.page, query.page_size)
+  return paginate(rows, query.page, query.page_size)
 }
 export async function setUserStatus(id: number, body: S['UserStatusInput']): Promise<S['AdminUserItem']> {
   const admin = requireAdmin()
@@ -184,7 +169,7 @@ export async function listAdminProducts(query: Query<'listAdminProducts'>): Prom
     (!query.moderation_status || product.moderationStatus === query.moderation_status) &&
     (!query.keyword || product.title.includes(query.keyword))).map(adminProduct)
     .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
-  return pageOf(rows, query.page, query.page_size)
+  return paginate(rows, query.page, query.page_size)
 }
 export async function takedownProduct(id: number, body: S['TakedownInput']): Promise<S['AdminProductItem']> {
   requireAdmin()
@@ -543,5 +528,5 @@ export async function listAdminLogs(query: Query<'listAdminLogs'>): Promise<Pagi
   const selected = logs.filter((item) => (!query.target_type || item.target_type === query.target_type) &&
     (!query.operator_id || item.operator.id === query.operator_id))
     .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
-  return pageOf(selected, query.page, query.page_size)
+  return paginate(selected, query.page, query.page_size)
 }

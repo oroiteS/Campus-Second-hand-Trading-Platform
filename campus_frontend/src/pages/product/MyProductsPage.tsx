@@ -133,10 +133,10 @@ function MyProducts() {
       />
 
       {actionNotice && (
-        <Alert type="success" showIcon role="status" message={actionNotice} closable />
+        <Alert type="success" showIcon role="status" title={actionNotice} closable />
       )}
       {actionError && (
-        <Alert type="error" showIcon role="alert" message={actionError} closable />
+        <Alert type="error" showIcon role="alert" title={actionError} closable />
       )}
 
       <StateView
@@ -145,7 +145,9 @@ function MyProducts() {
         onRetry={retry}
         empty={(data?.items.length ?? 0) === 0 && !fetching}
         emptyDescription={
-          statusFilter === 'all' ? '还没有发布过商品，去发布第一件吧' : '该状态下暂无商品'
+          statusFilter === 'all'
+            ? <span>还没有发布过商品，<Link to="/publish">发布第一件</Link></span>
+            : '该状态下暂无商品，可切换状态查看'
         }
       >
         {data && (

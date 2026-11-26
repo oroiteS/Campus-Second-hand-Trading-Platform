@@ -9,8 +9,8 @@
 
 | 维度 | Flask 后端 | 本侧车 |
 | --- | --- | --- |
-| 运行时 | Python **3.12**（`campus_backend/.venv`） | 独立 venv `~/my/torch_python/.venv` |
-| 依赖 | Flask / SQLAlchemy / openai…（**无 torch**） | torch 2.14（MPS）+ transformers 5.20 + tokenizers + safetensors |
+| 运行时 | Python **3.12**（`campus_backend/.venv`） | 独立推理 venv（本机已迁移至主 Python `~/my/python/.venv`，历史默认 `~/my/torch_python/.venv`） |
+| 依赖 | Flask / SQLAlchemy / openai…（**无 torch**） | torch 2.14（MPS）+ transformers 5.20+ + tokenizers + safetensors |
 | 生命周期 | 随请求进程常驻 | 独立长驻进程，可单独重启/降级 |
 
 torch 及推理栈与机器、芯片、CUDA/MPS 强相关，且**不允许**装进后端工程；两者
@@ -21,7 +21,7 @@ HTTP（OpenAI 兼容协议）通信。
 ## 依赖（已装，无需再装）
 
 ```bash
-~/my/torch_python/.venv/bin/python -c \
+~/my/python/.venv/bin/python -c \
   "import torch, transformers, tokenizers, safetensors; print(transformers.__version__)"
 ```
 
@@ -32,7 +32,7 @@ HTTP（OpenAI 兼容协议）通信。
 
 ```bash
 cd <仓库根>
-~/my/torch_python/.venv/bin/python tools/local_embedding/server.py
+~/my/python/.venv/bin/python tools/local_embedding/server.py
 # 默认监听 http://127.0.0.1:8010
 ```
 
@@ -258,7 +258,7 @@ EMBEDDING_LOCAL_ENABLED=true                             # 仅 auto 模式用于
 
 ```bash
 cd tools/local_embedding
-~/my/torch_python/.venv/bin/python test_server.py
+~/my/python/.venv/bin/python test_server.py
 ```
 
 四层，共 100+ 项断言：
@@ -312,7 +312,7 @@ not doc_prepared[0].startswith(embedder.query_prefix)  # document 不带 query �
 ## 常见问题
 
 **1. `ModuleNotFoundError: No module named 'transformers'`**
-跑错解释器了。必须用 `~/my/torch_python/.venv/bin/python`，不是
+跑错解释器了。必须用 `~/my/python/.venv/bin/python`（主 Python 推理环境，已替代历史 `~/my/torch_python/.venv`），不是
 `campus_backend/.venv/bin/python`（3.12，没有 torch）。
 
 **2. 启动日志出现「可选依赖 sklearn/scipy 存在但不可用 … 已在进程内标记为不可用」**

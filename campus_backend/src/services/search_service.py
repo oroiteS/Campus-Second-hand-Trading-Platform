@@ -1,18 +1,6 @@
-"""向量搜索服务（b2be2）：Chroma 余弦召回 → MySQL 精筛保序分页 + LIKE 降级。
+"""向量搜索服务。Chroma 按学校、在售状态和模型召回，MySQL 精筛后保序分页。
 
-四要素（契约 §3.1 search）：① q 拼检索指令前缀（``EMBEDDING_QUERY_PREFIX``）
-→ embedding；② Chroma ``query(n_results=90)``（召回上限 60 的 1.5 倍供
-过滤损耗），where 本校 + ``status=on_sale`` 双条件（防跨校召回与已售泄
-漏；管理员 scope_all 跨校只读，仅 status 条件——与列表口径一致）；③ 业
-务精筛（分类/价格/成色/校区）在 MySQL 侧数据上进行；④ 结果按相似度
-（召回序）保序分页。结果不写缓存（条件组合爆炸）。
-
-**降级**（``is_available`` + 异常双判定）：MySQL ``LIKE %q%`` 标题匹配
-（created_at 倒序），响应附加 ``degraded: true`` + ``degraded_reason``。
-``degraded_reason`` 为固定对外文案（``VECTOR_DEGRADED_REASON``），异常类型/消息/
-主机等内部细节一律只进 ``logger.warning``（S-6：不随响应出网）。LIKE 与
-列表 keyword 同口径：``%``/``_`` 不转义直配（参数化无注入面，既有备案
-口径，b2be 评审记录）。
+向量不可用或在售商品缺少兼容索引时，按标题匹配并标记降级。
 """
 
 from __future__ import annotations
@@ -22,6 +10,7 @@ import logging
 from flask import g
 
 from src.common import chroma_client, embedding_client
+from src.common.deadline import request_budget
 from src.common.errors import ApiError, ErrorCode
 from src.model import Product
 from src.services import product_service
@@ -31,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 # 召回上限：搜索召回 60 × 1.5 倍过滤损耗余量（任务卡钉死 90）
 RECALL_LIMIT = 90
+VECTOR_TOP_K = 60
 # 指令前缀与查询的拼接分隔（Qwen3 指令感知格式：指令独占一行在前）
 _INSTRUCTION_SEP = "\n"
 # q 长度上限（契约 §3.0 对照表）
@@ -70,7 +60,7 @@ def _apply_business_filters(products: list[Product], filters: dict) -> list[Prod
 
 
 def _paginate_items(items: list[Product], page: int, page_size: int) -> dict:
-    """保序内存分页（候选 ≤ 90，无 N+1 顾虑；序列化复用概要形态）。"""
+    """保序内存分页（结果 ≤ 60，无 N+1 顾虑；序列化复用概要形态）。"""
     total = len(items)
     offset = (page - 1) * page_size
     return {
@@ -82,29 +72,26 @@ def _paginate_items(items: list[Product], page: int, page_size: int) -> dict:
     }
 
 
-def _where_clause() -> dict:
-    """Chroma where：学生本校 + on_sale 双条件；管理员仅 on_sale（跨校只读）。"""
-    status_condition = {"status": "on_sale"}
-    if getattr(g, "scope_all", False):
-        return status_condition
-    return {"$and": [{"school_id": int(g.school_id)}, status_condition]}
-
-
-def _vector_search(normalized_q: str, filters: dict, page: int, page_size: int) -> dict:
-    """向量召回 → 精筛 → 保序分页；任何一步异常上抛给调用方降级。"""
+def _vector_search(normalized_q: str, filters: dict, page: int, page_size: int) -> dict | None:
+    """召回、精筛并分页。索引缺少兼容数据时返回 None，交给 LIKE 路径。"""
     prefixed = f"{_query_prefix()}{_INSTRUCTION_SEP}{normalized_q}"
-    vector = embedding_client.embed_texts([prefixed])[0]
+    vector = embedding_client.embed_texts([prefixed], interactive=True)[0]
+    model = embedding_client.active_model()
+    scope_all = getattr(g, "scope_all", False)
+    conditions = [{"status": "on_sale"}, {"model": model}]
+    if not scope_all:
+        conditions.insert(0, {"school_id": int(g.school_id)})
     response = chroma_client.get_collection().query(
         query_embeddings=[vector],
         n_results=RECALL_LIMIT,
-        where=_where_clause(),
+        where={"$and": conditions},
     )
     ids = [int(item_id) for item_id in response["ids"][0]]
-    # MySQL 精筛：id 保序取回（相似度序），再过业务条件
-    products = product_service.get_on_sale_by_ids(
-        g.school_id, ids, scope_all=getattr(g, "scope_all", False)
-    )
-    return _paginate_items(_apply_business_filters(products, filters), page, page_size)
+    products = product_service.get_on_sale_by_ids(g.school_id, ids, scope_all=scope_all)
+    if not products and product_service.has_on_sale_products(g.school_id, scope_all=scope_all):
+        return None
+    filtered = _apply_business_filters(products, filters)
+    return _paginate_items(filtered[:VECTOR_TOP_K], page, page_size)
 
 
 def _query_prefix() -> str:
@@ -136,40 +123,15 @@ def _like_fallback(
 
 
 def search(user, q: str, filters: dict, page: int, page_size: int) -> dict:
-    """向量搜索主入口（``GET /api/products/search``）。
-
-    降级判定为 ``is_available`` + 异常双判定：探测不可用直接降级；探测
-    可用但真实调用（embed/chroma query）失败同样降级，绝不 5xx。
-
-    顺序（W-2）：``q`` 与筛选校验**先于** embedding 探活——非法筛选直接
-    9001，不做无谓探测，也不会出现"先打降级日志再抛 9001"的误导噪音。
-    归一化结果只供向量路径（``_apply_business_filters`` 消费 Decimal 等
-    强类型值）；降级路径仍传原始 filters，归一化由 ``list_on_sale`` 内的
-    校验完成（N-1：避免归一化后二次校验类型门拒收 Decimal）。
-
-    对外 ``degraded_reason`` 恒为固定文案（``VECTOR_DEGRADED_REASON``）：原始异常
-    与探测原因只进日志，不随响应出网（S-6）。``degraded: true`` 语义不变。
-    """
+    """校验查询后直接向量化，端点失败或索引不兼容时返回 LIKE 降级结果。"""
     normalized_q = _validate_q(q)
     normalized_filters = product_service.validate_list_filters(filters)
-
-    available, probe_reason = embedding_client.is_available()
-    if available:
-        try:
-            return _vector_search(normalized_q, normalized_filters, page, page_size)
-        except Exception as exc:  # noqa: BLE001 - 向量链路异常 → LIKE 降级
-            logger.warning(
-                "搜索降级 q=%r user_id=%s：向量链路异常 %s: %s",
-                normalized_q,
-                user.id,
-                type(exc).__name__,
-                exc,
-            )
-    else:
-        logger.warning(
-            "搜索降级 q=%r user_id=%s：embedding 探测不可用（%s）",
-            normalized_q,
-            user.id,
-            probe_reason,
-        )
+    try:
+        with request_budget(10.0):
+            result = _vector_search(normalized_q, normalized_filters, page, page_size)
+        if result is not None:
+            return result
+        logger.warning("搜索降级：缺少同模型的在售向量")
+    except Exception as exc:  # noqa: BLE001 - 向量链路异常时使用 LIKE
+        logger.warning("搜索降级：向量链路异常 %s", embedding_client.summarize_error(exc))
     return _like_fallback(normalized_q, filters, VECTOR_DEGRADED_REASON, page, page_size)

@@ -6,11 +6,13 @@
 真实环境复核）。
 """
 
+import errno
 import fcntl
 import os
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -309,7 +311,7 @@ class TestSingleInstanceLeaseGuard:
 
 
 class TestUploadsExclusiveSave:
-    """_save_exclusive：同哈希并发复用核验一致；异哈希拒绝（不覆盖）。"""
+    """save_exclusive：同哈希并发复用核验一致；异哈希拒绝（不覆盖）。"""
 
     def _rel(self, digest: str) -> str:
         return f"product/2026-11/{digest}.png"
@@ -319,8 +321,8 @@ class TestUploadsExclusiveSave:
         data = b"png-bytes"
         digest = uploads.hashlib.sha256(data).hexdigest()
         with app.app_context():
-            uploads._save_exclusive(self._rel(digest), data)
-            uploads._save_exclusive(self._rel(digest), data)  # 复用不抛
+            uploads.save_exclusive(self._rel(digest), data)
+            uploads.save_exclusive(self._rel(digest), data)  # 复用不抛
         saved = tmp_path / "uploads" / "product" / "2026-11" / f"{digest}.png"
         assert saved.read_bytes() == data
 
@@ -334,6 +336,34 @@ class TestUploadsExclusiveSave:
         target.parent.mkdir(parents=True)
         target.write_bytes(b"tampered")
         with app.app_context(), pytest.raises(ApiError) as exc_info:
-            uploads._save_exclusive(rel, b"incoming")
+            uploads.save_exclusive(rel, b"incoming")
         assert exc_info.value.error.code == 9001
         assert target.read_bytes() == b"tampered"  # 未覆盖
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_exclusive_upload_recovers_after_disk_failure(app, monkeypatch, existing):
+    rel_path = "student_card/seed/example.png"
+    directory = Path(app.config["UPLOAD_DIR"]) / "student_card/seed"
+    target = directory / "example.png"
+    data = b"complete PNG"
+    with app.app_context():
+        if existing:
+            assert uploads.save_exclusive(rel_path, data) == target
+
+        def fail_mid_write(fd):
+            os.ftruncate(fd, 2)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(file_coordination.os, "fsync", fail_mid_write)
+            with pytest.raises(OSError) as failure:
+                uploads.save_exclusive(rel_path, data)
+            assert failure.value.errno == errno.ENOSPC
+            assert list(directory.iterdir()) == ([target] if existing else [])
+            if existing:
+                assert target.read_bytes() == data
+
+        assert uploads.save_exclusive(rel_path, data) == (None if existing else target)
+        assert target.read_bytes() == data
+        assert list(directory.iterdir()) == [target]

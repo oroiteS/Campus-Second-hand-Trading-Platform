@@ -6,10 +6,14 @@ autouse fake_redis），不触真实存储。
 
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
+from chromadb.errors import NotFoundError
 
+from src.common import chroma_client
 from src.common.chroma_client import delete_collection as real_delete_collection
+from src.common.chroma_client import get_collection as real_get_collection
 from src.model import Product
 from src.services import vector_service
 
@@ -77,9 +81,29 @@ class TestSyncProduct:
     ):
         vector_service.sync_product(product)
         calls_after_first = list(fake_embedding.calls)
-        # 同一商品重复同步：文本与 metadata 未变 → 不调 embedding、不重写
+        # 文本、metadata 和模型均未变：复用存量向量补写 Chroma。
         vector_service.sync_product(product)
         assert fake_embedding.calls == calls_after_first
+
+    @pytest.mark.parametrize("invalid", [None, [], "invalid", "non_numeric"])
+    def test_invalid_stored_vector_is_recomputed(
+        self, app, product, fake_mongo, fake_chroma, fake_embedding, invalid,
+    ):
+        vector_service.attempt_sync(product)
+        doc = _mongo(fake_mongo).docs[0]
+        expected = doc["vector"]
+        if invalid is None:
+            del doc["vector"]
+        elif invalid == "non_numeric":
+            doc["vector"] = ["invalid"] * app.config["EMBEDDING_DIM"]
+        else:
+            doc["vector"] = invalid
+
+        vector_service.attempt_sync(product)
+
+        assert len(fake_embedding.calls) == 2
+        assert _mongo(fake_mongo).docs[0]["vector"] == expected
+        assert fake_chroma.vectors[str(product.id)] == expected
 
     def test_text_change_recomputes_and_rewrites(
         self, app, product, fake_mongo, fake_chroma, fake_embedding
@@ -164,6 +188,30 @@ class TestUpdateStatusMetadata:
         assert doc["status"] == "off_sale"
         assert doc["vector"] == fake_chroma.vectors[str(product.id)]  # 向量未变
 
+    def test_status_sync_keeps_chroma_model_paired_with_vector_after_fault(
+        self, app, product, fake_mongo, fake_chroma, fake_embedding, monkeypatch,
+    ):
+        from src.common import embedding_client
+
+        vector_service.attempt_sync(product)
+        item_id = str(product.id)
+        old = fake_chroma.vectors[item_id]
+        new = [value * -1 for value in old]
+        with monkeypatch.context() as patch:
+            patch.setattr(embedding_client, "active_model", lambda: "recovered-cloud")
+            patch.setattr(embedding_client, "embed_texts", lambda texts: [new])
+            fake_chroma.fail["fail"] = True
+            with pytest.raises(ConnectionError):
+                vector_service.attempt_sync(product)
+        assert fake_chroma.vectors[item_id] == old
+
+        fake_chroma.fail["fail"] = False
+        product.status = "off_sale"
+        vector_service.update_status_metadata(product)
+        assert fake_chroma.vectors[item_id] == new
+        assert fake_chroma.metadatas[item_id]["model"] == "recovered-cloud"
+        assert fake_chroma.metadatas[item_id]["status"] == "off_sale"
+
     def test_missing_doc_falls_back_to_full_sync(
         self, app, product, fake_mongo, fake_chroma, fake_embedding
     ):
@@ -205,6 +253,60 @@ class TestRemoveProduct:
 
 
 class TestRebuildAll:
+    def test_cold_rebuild_deletes_before_recreating_collection(
+        self, app, product, fake_mongo, fake_chroma, fake_embedding, monkeypatch,
+    ):
+        calls = []
+        name = "product_vectorscold"
+        app.config["CHROMA_COLLECTION_SUFFIX"] = "cold"
+        fake_chroma.vectors["obsolete"] = object()
+
+        class Client:
+            def close(self):
+                pass
+
+            def delete_collection(self, name):
+                calls.append(("delete", name))
+                fake_chroma.vectors.clear()
+
+            def get_or_create_collection(self, name, metadata):
+                calls.append(("create", name))
+                assert metadata == {"hnsw:space": "cosine"}
+                return fake_chroma
+
+        def connect(host, port, deadline):
+            calls.append(("connect", host, port))
+            return Client()
+
+        monkeypatch.setattr(chroma_client, "_open_client", connect)
+        monkeypatch.setattr(chroma_client, "_client", None)
+        monkeypatch.setattr(chroma_client, "_signature", None)
+        monkeypatch.setattr(chroma_client, "_collection", None)
+        monkeypatch.setattr(chroma_client, "delete_collection", real_delete_collection)
+        monkeypatch.setattr(chroma_client, "get_collection", real_get_collection)
+
+        assert vector_service.rebuild_all() == {"total": 1, "synced": 1, "failed": 0}
+        assert calls == [
+            ("connect", app.config["CHROMA_HOST"], app.config["CHROMA_PORT"]),
+            ("delete", name),
+            ("create", name),
+        ]
+        assert set(fake_chroma.vectors) == {str(product.id)}
+
+    def test_failed_chroma_delete_aborts_rebuild(self, product, fake_mongo, monkeypatch):
+        def fail_delete(name):
+            raise ConnectionError("Chroma connection lost while deleting collection")
+
+        client = SimpleNamespace(delete_collection=fail_delete)
+        monkeypatch.setattr(chroma_client, "_ensure_client", lambda *args: client)
+        monkeypatch.setattr(chroma_client, "delete_collection", real_delete_collection)
+        monkeypatch.setattr(vector_service, "attempt_sync",
+                            lambda product: pytest.fail("集合删除失败后仍在同步"))
+        _mongo(fake_mongo).insert_one({"product_id": product.id})
+        with pytest.raises(ConnectionError, match="connection lost"):
+            vector_service.rebuild_all()
+        assert _mongo(fake_mongo).find_one({"product_id": product.id}) is not None
+
     def test_rebuild_recreates_everything(
         self, app, product, db_create_all, fake_mongo, fake_chroma, fake_embedding,
         school_fixtures, user_factory, category_fixtures, product_factory,
@@ -259,23 +361,19 @@ class TestDeleteCollection:
     """S-2：delete_collection 不得因「连接未初始化」而静默 no-op。"""
 
     def test_initialises_client_when_uninitialised(self, app, monkeypatch):
-        import sys
-        from types import SimpleNamespace
-
-        from src.common import chroma_client
-
         deleted: list[str] = []
 
         class _Client:
+            def close(self):
+                pass
+
             def delete_collection(self, name: str) -> None:
                 deleted.append(name)
 
             def get_or_create_collection(self, name: str, metadata=None):
                 raise AssertionError("删除路径不应重建集合")
 
-        monkeypatch.setitem(
-            sys.modules, "chromadb", SimpleNamespace(HttpClient=lambda host, port: _Client())
-        )
+        monkeypatch.setattr(chroma_client, "_open_client", lambda *args: _Client())
         monkeypatch.setattr(chroma_client, "_client", None)
         monkeypatch.setattr(chroma_client, "_signature", None)
         monkeypatch.setattr(chroma_client, "_collection", object())
@@ -287,25 +385,21 @@ class TestDeleteCollection:
         assert chroma_client._collection is None
 
     def test_missing_collection_tolerated(self, app, monkeypatch, caplog):
-        import sys
-        from types import SimpleNamespace
-
-        from src.common import chroma_client
-
         class _Client:
-            def delete_collection(self, name: str) -> None:
-                raise RuntimeError("Collection does not exist")
+            def close(self):
+                pass
 
-        monkeypatch.setitem(
-            sys.modules, "chromadb", SimpleNamespace(HttpClient=lambda host, port: _Client())
-        )
+            def delete_collection(self, name: str) -> None:
+                raise NotFoundError(f"Collection [{name}] does not exist")
+
+        monkeypatch.setattr(chroma_client, "_open_client", lambda *args: _Client())
         monkeypatch.setattr(chroma_client, "_client", None)
         monkeypatch.setattr(chroma_client, "_signature", None)
 
-        with caplog.at_level("WARNING"), app.app_context():
+        with caplog.at_level("INFO"), app.app_context():
             real_delete_collection()  # 不上抛
 
-        assert any("集合删除失败" in r.message for r in caplog.records)
+        assert any("集合尚不存在" in r.message for r in caplog.records)
 
 
 class TestFakeChromaStubSemantics:
@@ -323,3 +417,52 @@ class TestFakeChromaStubSemantics:
         fake_chroma.update(ids=["1"], metadatas=[{"b": None, "c": 3}])
         assert fake_chroma.metadatas["1"] == {"a": 1, "c": 3}
 
+    def test_count_matches_real_signature(self, fake_chroma):
+        import inspect
+
+        import chromadb
+
+        real_sig = inspect.signature(chromadb.api.models.Collection.Collection.count)
+        fake_sig = inspect.signature(type(fake_chroma).count)
+        assert list(fake_sig.parameters) == list(real_sig.parameters)
+        assert (
+            fake_sig.parameters["read_level"].default
+            == real_sig.parameters["read_level"].default
+        )
+        assert fake_chroma.count() == 0
+        fake_chroma.upsert(ids=["1"], embeddings=[[1.0, 0.0]])
+        assert fake_chroma.count() == 1
+
+
+def test_dependency_stubs_match_used_keyword_types_and_chroma_validation(
+    fake_mongo, fake_redis, fake_chroma,
+):
+    from chromadb.errors import DuplicateIDError
+    from redis.exceptions import ResponseError
+
+    collection = fake_mongo["test"]
+    collection.insert_one({"id": 1})
+    collection.insert_one({"id": 2})
+    assert collection.find_one(filter={"id": 2}) == {"id": 2}
+
+    fake_redis.set("key", "value", ex=13)
+    assert fake_redis.ttls["key"] == 13
+    with pytest.raises(ResponseError, match="WRONGTYPE"):
+        fake_redis.rpush("key", "item")
+    assert fake_redis.get("key") == "value"
+    fake_redis.rpush("list", "item")
+    assert fake_redis.set("list", "value", ex=13, nx=True) is None
+    with pytest.raises(ResponseError, match="WRONGTYPE"):
+        fake_redis.get("list")
+    fake_redis.set("list", "replacement")
+    assert fake_redis.get("list") == "replacement"
+
+    fake_chroma.upsert(["1"], [[1.0, 0.0]], [{"status": "on_sale", "model": "v1"}], ["doc"])
+    where = {"$and": [{"status": "on_sale"}, {"model": "v1"}]}
+    result = fake_chroma.query([[1.0, 0.0]], None, None, None, None, 1, where)
+    assert result["ids"] == [["1"]]
+    assert fake_chroma.documents["1"] == "doc"
+    with pytest.raises(DuplicateIDError):
+        fake_chroma.upsert(["1", "1"], [[1.0, 0.0], [1.0, 0.0]])
+    with pytest.raises(ValueError):
+        fake_chroma.query([[1.0, 0.0]], where={"status": "on_sale", "model": "v1"})

@@ -476,6 +476,7 @@ try:
                 assert application is app
                 assert kwargs == {"host": app.config["HOST"], "port": 5020,
                                   "debug": app.config["DEBUG"],
+                                  "use_reloader": False,
                                   "allow_unsafe_werkzeug": True}
                 report["run_calls"] += 1
             sio.run = observe_run
@@ -513,6 +514,7 @@ def test_entry_guard_precedes_real_threads(tmp_path, entry, scenario, reason):
         "PYTHON_DOTENV_DISABLED": "1",
         "OPENPYXL_DEFUSEDXML": "True",
         "FLASK_ENV": "production",
+        "CORS_ORIGINS": "https://campus.example.test",
         "DB_TABLE_PREFIX": "b5be2-",
         "REDIS_DB_BASE": "8",
         "PORT": "5020",

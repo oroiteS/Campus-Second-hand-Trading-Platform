@@ -28,7 +28,7 @@ import time
 
 from flask import Flask
 
-from src.common import redis_client
+from src.common import embedding_client, redis_client
 from src.common.redis_client import SYSTEM_DB_OFFSET
 from src.services import events_subscribers, vector_service
 from src.services.product_service import get_active_by_id
@@ -46,11 +46,16 @@ def _requeue_or_drop(product_id: int, ts: int, rpush, *, label: str) -> bool:
     if age > vector_service.RETRY_MAX_AGE_S:
         logger.error("%s超 24h 仍失败，丢弃 product_id=%s（龄 %.0fs）", label, product_id, age)
         return True
-    rpush(
-        vector_service.VECTOR_RETRY_QUEUE_KEY,
-        json.dumps({"product_id": product_id, "ts": ts}),
-    )
+    _requeue(rpush, json.dumps({"product_id": product_id, "ts": ts}))
     return False
+
+
+def _requeue(rpush, raw: str) -> None:
+    try:
+        rpush(vector_service.VECTOR_RETRY_QUEUE_KEY, raw)
+    except Exception as exc:
+        logger.error("向量重试回队失败: %s", embedding_client.summarize_error(exc))
+        raise
 
 
 def process_once(app: Flask, *, limit: int = BATCH_LIMIT) -> dict:
@@ -78,11 +83,11 @@ def process_once(app: Flask, *, limit: int = BATCH_LIMIT) -> dict:
                 ts = int(message.get("ts", 0))
             except (TypeError, ValueError, KeyError):
                 dropped += 1
-                logger.error("向量重试消息不可解析，丢弃: %r", raw)
+                logger.error("向量重试消息不可解析，丢弃")
                 continue
             if product_id in attempted:
                 # 本轮失败回队的消息轮到队首：放回并结束本轮（下轮再重放）
-                rpush(vector_service.VECTOR_RETRY_QUEUE_KEY, raw)
+                _requeue(rpush, raw)
                 break
             product = get_active_by_id(product_id)
             attempted.add(product_id)
@@ -103,7 +108,8 @@ def process_once(app: Flask, *, limit: int = BATCH_LIMIT) -> dict:
             except vector_service.VectorDimMismatch as exc:
                 # 维度错误重试无法修复：丢弃 + error 日志
                 dropped += 1
-                logger.error("%s", exc)
+                logger.error("向量维度不符，丢弃 product_id=%s: %s",
+                             product_id, embedding_client.summarize_error(exc))
             except Exception:  # noqa: BLE001 - 重放失败按龄期回队或丢弃（互斥计数）
                 if _requeue_or_drop(product_id, ts, rpush, label="向量重试"):
                     dropped += 1
@@ -119,16 +125,20 @@ def process_once(app: Flask, *, limit: int = BATCH_LIMIT) -> dict:
         return {"replayed": replayed, "dropped": dropped, "failed": failed}
 
 
+def _run_round(app: Flask) -> None:
+    try:
+        process_once(app)
+    except Exception as exc:  # noqa: BLE001 - 线程常驻：单轮失败仅日志
+        logger.error("向量重试补偿线程单轮异常: %s", embedding_client.summarize_error(exc))
+
+
 def start_worker(app: Flask) -> threading.Thread:
     """启动 daemon 补偿线程（每 60s 一轮；单轮异常兜底，不影响下一轮）。"""
 
     def _loop() -> None:
         while True:
             time.sleep(INTERVAL_S)
-            try:
-                process_once(app)
-            except Exception:  # noqa: BLE001 - 线程常驻：单轮失败仅日志
-                logger.exception("向量重试补偿线程单轮异常")
+            _run_round(app)
 
     thread = threading.Thread(target=_loop, name="vector-retry-worker", daemon=True)
     thread.start()

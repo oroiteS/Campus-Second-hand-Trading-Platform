@@ -9,11 +9,20 @@
 - ``auto``：旧行为——云端优先、本地兜底。
 """
 
+from unittest.mock import Mock
+
 import pytest
 
+from src.common import embedding_client
 from src.config import Config
 from src.services import system_service
 from src.services.system_service import HealthProbes, _embedding_health
+
+_BUSINESS_FUNCTIONS = {
+    "active_model": embedding_client.active_model,
+    "embed_texts": embedding_client.embed_texts,
+    "is_available": embedding_client.is_available,
+}
 
 
 class _DualModeConfig(Config):
@@ -37,6 +46,166 @@ def dual_app():
     from src.app import create_app
 
     return create_app(_DualModeConfig)
+
+
+@pytest.fixture()
+def business_embedding(monkeypatch, fake_embedding):
+    """使用真实的业务分派逻辑，仅替换网络边界。"""
+    for name, function in _BUSINESS_FUNCTIONS.items():
+        monkeypatch.setattr(embedding_client, name, function)
+    batch = Mock()
+    monkeypatch.setattr(embedding_client, "_embed_batch", batch)
+    return batch
+
+
+class TestBusinessEndpoints:
+    @pytest.mark.parametrize("failure", [ConnectionRefusedError, RuntimeError])
+    def test_auto_falls_back_on_cloud_connection_or_request_failure(
+        self, dual_app, business_embedding, caplog, failure,
+    ):
+        batch = business_embedding
+        local_model = dual_app.config["EMBEDDING_LOCAL_MODEL"]
+
+        def embed(endpoint, texts, **kwargs):
+            if endpoint.mode == "cloud":
+                raise failure("云端失败")
+            return [[0.5] for _ in texts]
+
+        batch.side_effect = embed
+        with dual_app.app_context():
+            assert embedding_client.active_model() == local_model
+            assert [call.args[0].mode for call in batch.call_args_list] == ["cloud", "local"]
+            assert embedding_client.is_available() == (True, "ok")
+            batch.reset_mock()
+            assert embedding_client.embed_texts(["键盘"]) == [[0.5]]
+            assert embedding_client.active_model() == local_model
+        assert batch.call_count == 1
+        assert batch.call_args.args[0].model == local_model
+        assert batch.call_args.args[1] == ["键盘"]
+        assert "回退本地侧车" in caplog.text
+
+    def test_auto_retries_whole_batch_on_local_and_records_effective_model(
+        self, dual_app, business_embedding, monkeypatch,
+    ):
+        batch = business_embedding
+        monkeypatch.setattr(embedding_client, "BATCH_SIZE", 1)
+
+        def embed(endpoint, texts, **kwargs):
+            if endpoint.mode == "local":
+                return [[0.5]]
+            if texts == ["第二批"]:
+                raise RuntimeError("云端请求失败")
+            return [[1.0]]
+
+        batch.side_effect = embed
+        with dual_app.app_context():
+            assert embedding_client.is_available() == (True, "ok")
+            assert embedding_client.active_model() == dual_app.config["EMBEDDING_MODEL"]
+            assert embedding_client.embed_texts(["第一批", "第二批"]) == [[0.5], [0.5]]
+            assert embedding_client.active_model() == dual_app.config["EMBEDDING_LOCAL_MODEL"]
+
+    def test_auto_both_down(self, dual_app, business_embedding):
+        batch = business_embedding
+        batch.side_effect = ConnectionError("端点不可用")
+        with dual_app.app_context():
+            available, reason = embedding_client.is_available()
+            assert not available and reason
+            assert [call.args[0].mode for call in batch.call_args_list] == ["cloud", "local"]
+            with pytest.raises(ConnectionError, match="端点不可用"):
+                embedding_client.embed_texts(["键盘"])
+        assert batch.call_args.args[0].mode == "local"
+
+    def test_auto_incomplete_cloud_configuration_uses_local(self, dual_app, business_embedding):
+        batch = business_embedding
+        dual_app.config["EMBEDDING_API_KEY"] = " "
+        batch.return_value = [[0.5]]
+        with dual_app.app_context():
+            assert embedding_client.is_available() == (True, "ok")
+            assert embedding_client.embed_texts(["键盘"]) == [[0.5]]
+            assert embedding_client.active_model() == dual_app.config["EMBEDDING_LOCAL_MODEL"]
+        assert [call.args[0].mode for call in batch.call_args_list] == ["local", "local"]
+
+    @pytest.mark.parametrize("mode", ["local", "cloud", "auto"])
+    def test_only_selected_endpoint_is_called_when_fallback_is_disabled(
+        self, dual_app, business_embedding, mode,
+    ):
+        batch = business_embedding
+        dual_app.config.update(EMBEDDING_MODE=mode, EMBEDDING_LOCAL_ENABLED=False)
+        batch.side_effect = ConnectionRefusedError
+        expected = "local" if mode == "local" else "cloud"
+        expected_timeout = 3.0
+        with dual_app.app_context():
+            available, _ = embedding_client.is_available()
+            assert available is False
+            assert batch.call_args_list[0].kwargs["timeout"] == expected_timeout
+            with pytest.raises(ConnectionRefusedError):
+                embedding_client.embed_texts(["键盘"])
+        assert all(call.args[0].mode == expected for call in batch.call_args_list)
+        assert batch.call_count == 1 + embedding_client.RETRIES + 1
+
+    @pytest.mark.parametrize(
+        ("mode", "expected_timeout"),
+        [("local", 3.0), ("cloud", 3.0)],
+    )
+    def test_fixed_mode_is_available_uses_real_inference_and_fails_on_503(
+        self, dual_app, business_embedding, mode, expected_timeout,
+    ):
+        """固定模式下 TCP 可达但真实推理返回 503 时，is_available 必须判不可用且严格隔离模式。"""
+        from flask import g
+
+        batch = business_embedding
+        dual_app.config.update(EMBEDDING_MODE=mode, EMBEDDING_LOCAL_ENABLED=True)
+        batch.side_effect = RuntimeError("Error code: 503 - Service Unavailable")
+        with dual_app.app_context():
+            available, reason = embedding_client.is_available()
+            assert available is False
+            assert mode in reason
+            assert g.get("_embedding_endpoint") is None
+            assert g.get("_embedding_probe") is None
+        assert len(batch.call_args_list) == 1
+        assert batch.call_args.args[0].mode == mode
+        assert batch.call_args.args[1] == ["ping"]
+        assert batch.call_args.kwargs["timeout"] == expected_timeout
+
+    def test_auto_fallback_model_is_used_for_mongo_vector_write(
+        self, dual_app, business_embedding, fake_mongo, fake_chroma,
+    ):
+        from types import SimpleNamespace
+
+        from src.services import behavior_service, vector_service
+
+        batch = business_embedding
+        vector = [0.5] * dual_app.config["EMBEDDING_DIM"]
+        product = SimpleNamespace(
+            id=306, title="键盘", description="", condition="good", category=None,
+            category_id=1, price=199.0, school_id=1, campus_id=1, seller_id=2, status="on_sale",
+        )
+
+        def embed(endpoint, texts, **kwargs):
+            if endpoint.mode == "cloud":
+                raise ConnectionRefusedError
+            return [vector]
+
+        batch.side_effect = embed
+        with dual_app.app_context():
+            vector_service.attempt_sync(product)
+
+        # 云端恢复后，基于本地存量向量生成的画像仍应标注本地模型。
+        batch.return_value = [vector]
+        batch.side_effect = None
+        with dual_app.app_context():
+            assert embedding_client.is_available() == (True, "ok")
+            assert embedding_client.active_model() == dual_app.config["EMBEDDING_MODEL"]
+            behavior_service.record_view(3, product)
+            product.status = "off_sale"
+            vector_service.update_status_metadata(product)
+
+        doc = fake_mongo["product_vectors"].find_one({"product_id": product.id})
+        profile = fake_mongo["user_profiles"].find_one({"user_id": 3})
+        assert doc["model"] == profile["model"] == dual_app.config["EMBEDDING_LOCAL_MODEL"]
+        assert doc["vector"] == fake_chroma.vectors[str(product.id)] == vector
+        assert fake_chroma.metadatas[str(product.id)]["model"] == doc["model"]
+        assert fake_chroma.metadatas[str(product.id)]["status"] == doc["status"] == "off_sale"
 
 
 @pytest.fixture()
@@ -132,7 +301,7 @@ class TestDualModeMapping:
         }
         # 云端可用时不应触碰本地侧车
         assert [call["base_url"] for call in out["calls"]] == [_DualModeConfig.EMBEDDING_BASE_URL]
-        assert out["calls"][0]["timeout_s"] == system_service._EMBEDDING_TIMEOUT_S == 5.0
+        assert out["calls"][0]["timeout_s"] == system_service._EMBEDDING_TIMEOUT_S == 3.0
 
     def test_cloud_down_local_up_reports_local(self, dual_app):
         out = _health(dual_app, cloud_ok=False, local_ok=True, mode="auto")
@@ -415,7 +584,7 @@ class TestLocalMode:
             _DualModeConfig.EMBEDDING_LOCAL_BASE_URL
         ]
         # 本地探活仍用 15s 超时，且不校验云端凭据
-        assert out["calls"][0]["timeout_s"] == system_service._EMBEDDING_LOCAL_TIMEOUT_S == 15.0
+        assert out["calls"][0]["timeout_s"] == system_service._EMBEDDING_LOCAL_TIMEOUT_S == 3.0
         assert out["calls"][0]["api_key"] == "local"
 
     def test_local_down_reports_null_mode_and_local_model(self, dual_app, caplog):
@@ -521,7 +690,7 @@ class TestCloudMode:
             "status": "up",
         }
         assert [call["base_url"] for call in out["calls"]] == [_DualModeConfig.EMBEDDING_BASE_URL]
-        assert out["calls"][0]["timeout_s"] == 5.0
+        assert out["calls"][0]["timeout_s"] == 3.0
 
     def test_cloud_down_reports_null_mode_and_no_local_attempt(self, dual_app, caplog):
         with caplog.at_level("WARNING"):
@@ -738,7 +907,7 @@ class TestLocalSidecarDirectConnection:
         ],
     )
     def test_is_loopback(self, url, expected):
-        assert system_service._is_loopback(url) is expected
+        assert embedding_client._is_loopback(url) is expected
 
     def test_local_ping_uses_proxy_bypassing_client(self, monkeypatch):
         """回环地址构建的客户端必须 trust_env=False（零系统代理依赖）。"""
@@ -783,10 +952,17 @@ class TestLocalSidecarDirectConnection:
             client.close()
 
     def test_cloud_ping_keeps_env_trust(self, monkeypatch):
-        """云端地址不受影响：仍使用默认客户端（可走系统代理出海）。"""
+        """云端客户端保留对系统代理的支持。"""
         captured = {}
 
         import openai
+
+        class _FakeClient:
+            def __init__(self, **kwargs):
+                captured["client_kwargs"] = kwargs
+
+            def close(self):
+                captured["closed"] = True
 
         class _FakeOpenAI:
             def __init__(self, **kwargs):
@@ -797,7 +973,82 @@ class TestLocalSidecarDirectConnection:
                 def create(**_kwargs):
                     return object()
 
+        monkeypatch.setattr(openai, "DefaultHttpxClient", _FakeClient)
         monkeypatch.setattr(openai, "OpenAI", _FakeOpenAI)
         system_service._embedding_ping("https://cloud.invalid/v1", "k", "m", 5.0)
-        assert captured["openai_kwargs"]["http_client"] is None
+        assert captured["client_kwargs"]["trust_env"] is True
+        assert captured["openai_kwargs"]["http_client"] is not None
         assert captured["openai_kwargs"]["max_retries"] == 0
+        assert captured["closed"] is True
+
+
+def test_embedding_sdk_fault_redacts_body_across_consumers(
+    app, client, db_create_all, school_fixtures, user_factory, product_factory, category_fixtures,
+    make_auth_header, business_embedding, monkeypatch, caplog,
+):
+    from openai import APIStatusError, DefaultHttpxClient
+
+    from src.services import behavior_service, vector_service
+
+    app.config.update(
+        EMBEDDING_MODE="auto", EMBEDDING_BASE_URL="https://cloud.invalid/v1",
+        EMBEDDING_API_KEY="key", EMBEDDING_MODEL="cloud",
+        EMBEDDING_LOCAL_BASE_URL="http://127.0.0.1:8010/v1",
+        EMBEDDING_LOCAL_MODEL="local", EMBEDDING_LOCAL_ENABLED=True,
+    )
+    secret = "sk-test-secret-marker-999"
+    with DefaultHttpxClient() as http:
+        request = http.build_request("POST", "https://cloud.invalid/v1/embeddings")
+    from types import SimpleNamespace
+
+    response = SimpleNamespace(request=request, status_code=503, headers={})
+    sdk_failure = APIStatusError(secret, response=response, body={"error": secret})
+    calls = []
+    ping_succeeds = False
+
+    def embed_batch(endpoint, texts, *, timeout):
+        calls.append((endpoint.mode, texts, timeout))
+        if texts == ["ping"] and ping_succeeds:
+            return [[0.0]]
+        raise sdk_failure
+
+    def fail_health(base_url, api_key, model, timeout_s):
+        calls.append((model, ["health"], timeout_s))
+        raise sdk_failure
+
+    business_embedding.side_effect = embed_batch
+    monkeypatch.setattr(system_service, "_embedding_ping", fail_health)
+    for ping in ("_ping_mysql", "_ping_mongodb", "_ping_redis", "_ping_chroma"):
+        monkeypatch.setattr(system_service, ping, lambda *args: None)
+
+    seller = user_factory(school_id=school_fixtures.multi.id, auth_status="approved")
+    viewer = user_factory(school_id=school_fixtures.multi.id, auth_status="approved")
+    product = product_factory(seller, category_fixtures.items[0].id, title="键盘")
+    headers = make_auth_header(viewer["id"])
+    with caplog.at_level("DEBUG"):
+        health = client.get("/api/health")
+        assert health.status_code == 200 and health.get_json()["data"]["status"] == "degraded"
+        assert calls == [("cloud", ["health"], 3.0), ("local", ["health"], 3.0)]
+        calls.clear()
+
+        home = client.get("/api/recommendations/home", headers=headers)
+        assert home.status_code == 200 and home.get_json()["data"]["degraded"] is True
+        assert calls == [("cloud", ["ping"], 3.0), ("local", ["ping"], 3.0)]
+        calls.clear()
+
+        search = client.get("/api/products/search", headers=headers, query_string={"q": "键盘"})
+        assert search.status_code == 200 and search.get_json()["data"]["degraded"] is True
+        assert [mode for mode, _, _ in calls] == ["cloud", "local"]
+        assert all(texts != ["ping"] and timeout == 3.0 for _, texts, timeout in calls)
+
+        # 行为现场向量化在探活成功后故障。同步、metadata 补建和重建也都经过真实客户端。
+        ping_succeeds = True
+        assert behavior_service._product_vector(product) is None
+        vector_service.sync_product(product)
+        vector_service.update_status_metadata(product)
+        vector_service.rebuild_all()
+
+    for operation in ("搜索降级", "商品向量补算失败", "向量同步失败", "向量重建失败"):
+        assert operation in caplog.text
+    assert "APIStatusError (HTTP 503)" in caplog.text
+    assert secret not in caplog.text

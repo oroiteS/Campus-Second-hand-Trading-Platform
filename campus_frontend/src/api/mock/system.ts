@@ -1,6 +1,6 @@
-import dayjs from 'dayjs'
 import { delay } from '../../utils/delay'
 import type { components } from '../types'
+import { nowIso } from './users'
 
 type HealthData = components['schemas']['HealthData']
 
@@ -13,7 +13,7 @@ export function mockGetHealth(): Promise<HealthData> {
   return delay(400).then(() => {
     const data: HealthData = {
       status: 'degraded',
-      checked_at: dayjs().format('YYYY-MM-DDTHH:mm:ssZ'),
+      checked_at: nowIso(),
       services: {
         mysql: { status: 'up', latency_ms: 3, error: null },
         mongodb: { status: 'up', latency_ms: 5, error: null },

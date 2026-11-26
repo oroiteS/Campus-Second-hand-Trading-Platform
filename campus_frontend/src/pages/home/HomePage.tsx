@@ -100,6 +100,13 @@ export function HomePage() {
     <div className="page-container">
       <PageHeader title="校园二手交易平台" description="本校学生自发的二手好物集市" />
 
+      {!loading && !error && feed?.degraded && (
+        <DegradedBanner
+          reason={feed.degraded_reason}
+          fallback="个性化推荐暂不可用，已为你展示随机推荐商品"
+        />
+      )}
+
       <div className="home-entry">
         <form className="home-entry__search" role="search" onSubmit={handleSearch} noValidate>
           <label htmlFor="home-search-input" className="visually-hidden">
@@ -152,8 +159,6 @@ export function HomePage() {
           )}
         </div>
 
-        {feed?.degraded && <DegradedBanner reason={feed.degraded_reason} />}
-
         <StateView
           loading={loading}
           error={error}
@@ -162,7 +167,7 @@ export function HomePage() {
           emptyDescription={
             phase === 'admin'
               ? '管理员账号无个性化推荐'
-              : '本校暂无在售商品，等你发布第一件'
+              : <span>本校暂无推荐商品，<Link to="/publish">发布商品</Link></span>
           }
         >
           {feed && (

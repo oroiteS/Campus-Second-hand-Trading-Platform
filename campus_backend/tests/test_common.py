@@ -1,11 +1,18 @@
 """common 公共件测试：错误码表、分页解析、统一响应封装、表名前缀助手。"""
 
+import ast
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from src.common.errors import ApiError, ErrorCode
 from src.common.pagination import parse_pagination
 from src.common.responses import failure, success
-from src.model import prefix
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
 class TestErrorCodeTable:
@@ -87,8 +94,51 @@ class TestEnvelopeHelpers:
 
 
 class TestTablePrefix:
-    def test_prefix_uses_env(self, monkeypatch):
-        monkeypatch.setenv("DB_TABLE_PREFIX", "b0be-")
-        assert prefix("users") == "b0be-users"
-        monkeypatch.setenv("DB_TABLE_PREFIX", "")
-        assert prefix("users") == "users"
+    @pytest.mark.parametrize("table_prefix", ["", "testp-"])
+    @pytest.mark.parametrize("first_import", ["src.model", "src.app"])
+    def test_startup_prefix(self, table_prefix, first_import):
+        code = """
+import sys
+from importlib import import_module
+
+import_module(sys.argv[1])
+from src.app import create_app
+from src.model import FK_USERS_AVATAR_IMAGE, User, db, prefix
+from tests.conftest import TestConfig
+
+expected = sys.argv[2]
+app = create_app(TestConfig)
+migration = import_module("migrations.versions.b7da4a2a0b72_b1_user_domain_tables")
+assert User.__tablename__ == migration.prefix("users") == expected + "users"
+assert prefix("users") == expected + "users"
+assert FK_USERS_AVATAR_IMAGE == migration.FK_USERS_AVATAR_IMAGE == (
+    expected + "fk_users_avatar_image"
+)
+assert app.extensions["migrate"].configure_args["version_table"] == expected + "alembic_version"
+for table in db.metadata.tables.values():
+    assert table.name.startswith(expected)
+    for foreign_key in table.foreign_keys:
+        assert foreign_key.column.table.name.startswith(expected)
+        if foreign_key.constraint.name is not None:
+            assert foreign_key.constraint.name.startswith(expected)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code, first_import, table_prefix],
+            cwd=BACKEND_DIR,
+            env={**os.environ, "DB_TABLE_PREFIX": table_prefix},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_model_imports_only_external_modules(self):
+        source = (BACKEND_DIR / "src/model.py").read_text(encoding="utf-8")
+        allowed = sys.stdlib_module_names | {"flask_sqlalchemy"}
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                assert all(alias.name.split(".")[0] in allowed for alias in node.names)
+            if isinstance(node, ast.ImportFrom):
+                assert node.level == 0 and (node.module or "").split(".")[0] in allowed
+        assert "getenv" not in source and "environ" not in source

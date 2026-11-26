@@ -159,7 +159,7 @@ function chatImagePlaceholder(label: string, fill: string): { id: number; url: s
 export function requireChatStudent(action: string): UserProfile {
   const user = requireVerifiedSession()
   if (user.role === 'admin') {
-    throw new ApiError(9003, `管理员无聊天能力，不能${action}`, null)
+    throw new ApiError(9003, `管理员无聊天能力，不能${action}`, null, 409)
   }
   return user
 }
@@ -398,10 +398,10 @@ export function mockCreateConversation(peerId: number): Promise<ConversationSumm
       me.school != null &&
       peer.school.id === me.school.id
     if (!peerEligible) {
-      throw new ApiError(9002, '对方不存在或不可发起会话', null)
+      throw new ApiError(9002, '对方不存在或不可发起会话', null, 404)
     }
     if (peerId === me.id) {
-      throw new ApiError(9001, '参数校验失败', { fields: { peer_id: '不能与自己发起会话' } })
+      throw new ApiError(9001, '参数校验失败', { fields: { peer_id: '不能与自己发起会话' } }, 422)
     }
     const userAId = Math.min(me.id, peerId)
     const userBId = Math.max(me.id, peerId)
@@ -453,7 +453,7 @@ export function mockMarkRead(
     if (lastMessageId != null && !conv.messages.some((m) => m.id === lastMessageId)) {
       throw new ApiError(9001, '参数校验失败', {
         fields: { last_message_id: '已读截止消息 id 须为该会话内已存在的消息' },
-      })
+      }, 422)
     }
     const { lastReadMessageId } = markReadUpTo(conv, me.id, lastMessageId ?? null)
     return {

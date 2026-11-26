@@ -18,9 +18,8 @@ import { ApiError } from '../http'
 import { svgDataUrl } from './imageData'
 import {
   MOCK_ACCOUNTS,
-  blocklistMockCurrentToken,
   cloneProfile,
-  mockClearSession,
+  endMockSession,
   mockSetSession,
   nowIso,
   registerMockToken,
@@ -313,16 +312,15 @@ export function mockRegister(body: RegisterInput): Promise<UserProfile> {
 }
 
 /**
- * POST /api/auth/logout：登出同时清除 mock 内存会话（与 authStore 清令牌一致）。
+ * POST /api/auth/logout：立即将令牌加入黑名单并清除 mock 内存会话。
+ * 同一令牌再次请求时返回 401/1003，客户端在首次成功后清除 authStore。
  * mock 走契约正常路径（data = {}）；Redis 故障降级（degraded/degraded_reason）
  * 由真实后端触发，消费端（ProfilePage）已按契约字段做用户可见提示。
  */
-export function mockLogout(): Promise<LogoutData> {
-  return delay(200).then(() => {
-    blocklistMockCurrentToken()
-    mockClearSession()
-    return {}
-  })
+export async function mockLogout(): Promise<LogoutData> {
+  endMockSession()
+  await delay(200)
+  return {}
 }
 
 /**
@@ -353,7 +351,7 @@ export function mockResetPassword(body: PasswordResetInput): Promise<void> {
         ? found.profile.student_no === body.reset_value
         : found.profile.email === body.reset_value)
     if (!found || !credentialMatched) {
-      throw new ApiError(2004, '重置凭证不匹配', null)
+      throw new ApiError(2004, '重置凭证不匹配', null, 422)
     }
     found.password = body.new_password
   })

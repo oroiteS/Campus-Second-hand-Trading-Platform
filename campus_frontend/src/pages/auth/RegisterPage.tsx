@@ -127,7 +127,7 @@ export function RegisterPage() {
       <PageHeader title="注册" description="注册后需登录；用户名与学号注册后不可修改" />
       <form className="auth-form" onSubmit={handleSubmit} noValidate>
         {formError && (
-          <Alert type="error" showIcon role="alert" message={formError} />
+          <Alert type="error" showIcon role="alert" title={formError} />
         )}
 
         <div className="form-field">

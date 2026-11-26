@@ -1121,6 +1121,14 @@ def admin_delete(admin: User, product_id: int, payload: dict) -> dict:
 # ---- b2be2 接口（Interfaces 节钉死签名；显式 scope 参数，不读 g）----
 
 
+def has_on_sale_products(school_id: int | None, *, scope_all: bool = False) -> bool:
+    """判断当前作用域是否有在售商品，用于识别空向量索引。"""
+    stmt = db.select(Product.id).where(Product.status == "on_sale").limit(1)
+    if not scope_all:
+        stmt = stmt.where(Product.school_id == school_id)
+    return db.session.scalar(stmt) is not None
+
+
 def get_on_sale_by_ids(
     school_id: int | None, ids: list[int], *, scope_all: bool = False
 ) -> list[Product]:
@@ -1161,16 +1169,7 @@ def list_on_sale_random(
     pool = list(db.session.execute(stmt).scalars())
     random.shuffle(pool)
     chosen = pool[:limit]
-    if not chosen:
-        return []
-    products = (
-        db.session.query(Product)
-        .options(*SUMMARY_LOADS)
-        .filter(Product.id.in_(chosen))
-        .all()
-    )
-    by_id = {p.id: p for p in products}
-    return [by_id[i] for i in chosen if i in by_id]
+    return get_on_sale_by_ids(school_id, chosen, scope_all=scope_all)
 
 
 def get_active_by_id(product_id: int) -> Product | None:

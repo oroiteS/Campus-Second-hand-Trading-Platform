@@ -312,7 +312,12 @@ function SearchViewInner() {
         </p>
       ) : (
         <>
-          {data?.degraded && <DegradedBanner reason={data.degraded_reason} />}
+          {!error && data?.degraded && (
+            <DegradedBanner
+              reason={data.degraded_reason}
+              fallback="语义搜索暂不可用，已按商品标题进行关键词匹配"
+            />
+          )}
           <StateView
             loading={loading}
             error={error}
@@ -324,7 +329,7 @@ function SearchViewInner() {
               <>
                 <p className="product-list__meta" aria-live="polite">
                   「{q}」共 {data.total} 条结果
-                  {data.degraded ? '（当前为标题匹配降级结果）' : '（按相关度排序）'}
+                  {data.degraded ? '' : '（按相关度排序）'}
                   {fetching ? ' · 更新中…' : ''}
                 </p>
                 <ul

@@ -7,8 +7,10 @@ read 幂等与范围 ``id<=last`` / image 消息组装 ImageRef）+ 消息权威
 """
 
 import json
+from unittest.mock import Mock
 
 import pytest
+from redis.exceptions import ResponseError
 
 from src.common.errors import ApiError
 from src.model import ChatMessage, Conversation, Image, User, db
@@ -250,7 +252,10 @@ class TestListMessagesAPI:
         alice, bob = pair
         _service_send(alice["id"], conv_id, content="a", client_msg_id="c0")
         _service_send(bob["id"], conv_id, content="b", client_msg_id="c1")
+        recent = cs.recent_key(conv_id)
+        fake_redis.expire(recent, 30)
         cs.mark_read(db.session.get(User, alice["id"]), conv_id, {})  # alice 读掉 b
+        assert fake_redis.ttls[recent] == 3600
         cached = client.get(
             f"/api/conversations/{conv_id}/messages", headers=make_auth_header(alice["id"])
         ).get_json()["data"]["items"]
@@ -414,6 +419,7 @@ class TestSendMessageService:
         assert conv.last_message_at is not None
         recent = fake_redis.lrange(cs.recent_key(conv_id), 0, -1)
         assert len(recent) == 1
+        assert fake_redis.ttls[cs.recent_key(conv_id)] == 3600
         entry = json.loads(recent[0])
         assert entry["message_id"] == message["id"] and entry["read_at"] is None
         meta = fake_redis.hgetall(cs.meta_key(conv_id))
@@ -454,6 +460,43 @@ class TestSendMessageService:
         assert row is not None and row.content == "degraded"
         conv = db.session.get(Conversation, conv_id)
         assert conv.last_message_id == row.id
+
+    @pytest.mark.parametrize("rewrite", [False, True], ids=["first-write", "read-rewrite"])
+    def test_recent_expire_error_discards_partial_list(
+        self, pair, conv_id, fake_redis, monkeypatch, rewrite,
+    ):
+        alice, bob = pair
+        recent = cs.recent_key(conv_id)
+        message = None
+        if rewrite:
+            message = _service_send(alice["id"], conv_id)["message"]
+            assert fake_redis.ttls[recent] == cs.CHAT_META_TTL_SECONDS
+        real_expire = fake_redis.expire
+        failed_entries = []
+
+        def reject_recent_expiry(key, seconds):
+            if key == recent:
+                assert key not in fake_redis.ttls
+                failed_entries.extend(json.loads(item) for item in fake_redis.lists[key])
+                raise ResponseError("模拟 EXEC 内 EXPIRE 失败")
+            return real_expire(key, seconds)
+
+        monkeypatch.setattr(fake_redis, "expire", reject_recent_expiry)
+        pipeline = Mock(wraps=fake_redis.pipeline)
+        monkeypatch.setattr(fake_redis, "pipeline", pipeline)
+        if rewrite:
+            result, _ = cs.mark_read(db.session.get(User, bob["id"]), conv_id, {})
+            assert result["last_read_message_id"] == message["id"]
+        else:
+            message = _service_send(alice["id"], conv_id)["message"]
+
+        assert pipeline.call_count == 2  # 原写入与带版本推进的作废事务
+        assert all(call.kwargs == {"transaction": True} for call in pipeline.call_args_list)
+        assert [entry["message_id"] for entry in failed_entries] == [message["id"]]
+        assert not fake_redis.exists(recent) and recent not in fake_redis.ttls
+        items = cs.list_messages(db.session.get(User, bob["id"]), conv_id, 1, 20)["items"]
+        assert [item["id"] for item in items] == [message["id"]]
+        assert (items[0]["read_at"] is not None) == rewrite
 
     @pytest.mark.parametrize(
         "payload,field",
@@ -503,3 +546,142 @@ class TestSendMessageService:
         assert fake_redis.llen(cs.recent_key(conv_id)) == 50
         newest = json.loads(fake_redis.lrange(cs.recent_key(conv_id), 0, 0)[0])
         assert newest["content"] == "m54"  # 最新在头
+
+
+@pytest.mark.parametrize(
+    "send_during_watch, send_after_invalidation",
+    [(True, False), (True, True), (False, False)],
+    ids=["watch-conflict", "send-on-cold-meta", "newer-than-cutoff"],
+)
+def test_read_through_message_50_preserves_later_unread_messages(
+    client, pair, conv_id, make_auth_header, fake_redis, monkeypatch,
+    send_during_watch, send_after_invalidation,
+):
+    alice, bob = pair
+    for number in range(1, 51):
+        message = _service_send(alice["id"], conv_id, content=str(number))["message"]
+    cutoff = message["id"]
+    newest = {}
+    lrange = fake_redis.lrange
+
+    def send_newest():
+        newest.update(_service_send(alice["id"], conv_id, content="51")["message"])
+
+    def send_after_snapshot(key, start, end):
+        result = lrange(key, start, end)
+        if key == cs.recent_key(conv_id) and not newest:
+            send_newest()
+        return result
+
+    if send_during_watch:
+        monkeypatch.setattr(fake_redis, "lrange", send_after_snapshot)
+    else:
+        send_newest()
+    headers = make_auth_header(bob["id"])
+    response = client.post(
+        f"/api/conversations/{conv_id}/read",
+        headers=headers,
+        json={"last_message_id": cutoff},
+    )
+    assert response.status_code == 200
+    assert not fake_redis.exists(cs.recent_key(conv_id), cs.meta_key(conv_id))
+    expected_unread = 1
+    if send_after_invalidation:
+        before_send = int(fake_redis.get(cs.meta_version_key(conv_id)))
+        newest = _service_send(alice["id"], conv_id, content="52")["message"]
+        expected_unread = 2
+        assert not fake_redis.exists(cs.meta_key(conv_id))
+        assert int(fake_redis.get(cs.meta_version_key(conv_id))) == before_send + 1
+    history = client.get(f"/api/conversations/{conv_id}/messages", headers=headers)
+    assert history.status_code == 200
+    items = history.get_json()["data"]["items"]
+    assert len(items) == 20
+    assert items[0]["id"] == newest["id"] and items[0]["read_at"] is None
+    assert [item["content"] for item in items[:expected_unread]] == (
+        ["52", "51"] if send_after_invalidation else ["51"]
+    )
+    assert all(item["read_at"] is None for item in items[:expected_unread])
+    assert all(item["read_at"] is not None for item in items[expected_unread:])
+    sql_unread = ChatMessage.query.filter_by(
+        conversation_id=conv_id, receiver_id=bob["id"], read_at=None,
+    ).count()
+    data = client.get("/api/conversations", headers=headers).get_json()["data"]
+    assert data["items"][0]["unread_count"] == sql_unread == expected_unread
+    meta = fake_redis.hgetall(cs.meta_key(conv_id))
+    assert meta["unread_a"] == "0"
+    assert meta["unread_b"] == str(expected_unread)
+    assert meta["last_message_id"] == str(newest["id"])
+
+
+@pytest.mark.parametrize("during_watch", [False, True], ids=["before-watch", "before-exec"])
+def test_cold_unread_snapshot_does_not_restore_unread_after_mark_read(
+    app, client, pair, conv_id, make_auth_header, fake_redis, monkeypatch, during_watch,
+):
+    alice, bob = pair
+    headers = make_auth_header(bob["id"])
+    for number in range(1, 53):
+        message = _service_send(
+            alice["id"], conv_id, content=str(number), client_msg_id=f"c{number}"
+        )["message"]
+        if number == 50:
+            cutoff = message["id"]
+    latest = message["id"]
+    key_meta = cs.meta_key(conv_id)
+    key_version = cs.meta_version_key(conv_id)
+    read_url = f"/api/conversations/{conv_id}/read"
+    response = client.post(read_url, headers=headers, json={"last_message_id": cutoff})
+    assert response.status_code == 200
+    assert not fake_redis.exists(key_meta)
+    version_before = int(fake_redis.get(key_version))
+
+    def mark_latest_read():
+        # 独立应用上下文让 POST 使用另一 SQLAlchemy 会话，旧 GET 停在回填点。
+        with app.app_context():
+            marked = app.test_client().post(
+                read_url, headers=headers, json={"last_message_id": latest}
+            )
+            assert marked.status_code == 200
+            assert marked.get_json()["data"]["last_read_message_id"] == latest
+            assert ChatMessage.query.filter_by(
+                conversation_id=conv_id, receiver_id=bob["id"], read_at=None,
+            ).count() == 0
+        assert not fake_redis.exists(key_meta)
+        assert int(fake_redis.get(key_version)) == version_before + 1
+        assert fake_redis.ttls[key_version] >= 7200
+
+    rebuild = cs._rebuild_unread_meta
+    get_version = fake_redis.get
+    snapshots = []
+
+    def pause_before_rebuild(cache, conversation, counts, watermark, version, observed_meta):
+        if not snapshots:
+            assert counts == {bob["id"]: 2} and watermark == latest
+            assert version == str(version_before) and not observed_meta
+            snapshots.append(counts)
+            if during_watch:
+                # get() 已取得被监视版本。让 POST 在本次 EXEC 前推进该键。
+                def advance_after_version_check(key):
+                    value = get_version(key)
+                    if key == key_version:
+                        monkeypatch.setattr(fake_redis, "get", get_version)
+                        mark_latest_read()
+                    return value
+
+                monkeypatch.setattr(fake_redis, "get", advance_after_version_check)
+            else:
+                mark_latest_read()
+        rebuild(cache, conversation, counts, watermark, version, observed_meta)
+
+    monkeypatch.setattr(cs, "_rebuild_unread_meta", pause_before_rebuild)
+    old = client.get("/api/conversations", headers=headers)
+    assert old.status_code == 200
+    assert old.get_json()["data"]["items"][0]["unread_count"] == 2
+    assert snapshots == [{bob["id"]: 2}]
+    assert not fake_redis.exists(key_meta)
+    for _ in range(2):
+        current = client.get("/api/conversations", headers=headers)
+        assert current.status_code == 200
+        item = current.get_json()["data"]["items"][0]
+        assert item["last_message"]["message_id"] == latest
+        assert item["unread_count"] == 0
+    assert fake_redis.hgetall(key_meta)["unread_b"] == "0"

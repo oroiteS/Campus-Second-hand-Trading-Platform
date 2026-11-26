@@ -4,19 +4,21 @@
 替换；本模块不返回任何 Flask Response。
 """
 
-import ipaddress
-import socket
 import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 
 import yaml
 from flask import current_app
 from sqlalchemy import text
 
+from src.common import chroma_client
+from src.common.deadline import call_with_deadline
+from src.common.embedding_client import PROBE_TIMEOUT_S, summarize_error
+from src.common.embedding_client import ping_endpoint as _embedding_ping
 from src.model import db
 
 # 统一东八区（契约：时间一律 ISO 8601 含 +08:00 偏移）
@@ -24,13 +26,11 @@ _CST = timezone(timedelta(hours=8))
 
 # 探活超时（秒）：本地容器应毫秒级返回，超时仅用于防止挂死
 _PROBE_TIMEOUT_S = 3.0
-# Embedding 探活超时：云端 5s（对外网络），本地侧车 15s（首次请求可能伴随
-# 权重换页，但侧车启动时已预热，稳态毫秒级；超时只用于防止挂死）
-_EMBEDDING_TIMEOUT_S = 5.0
-_EMBEDDING_LOCAL_TIMEOUT_S = 15.0
+# auto 模式最多执行两次真实探活，每个端点各 3 秒。
+_EMBEDDING_TIMEOUT_S = PROBE_TIMEOUT_S
+_EMBEDDING_LOCAL_TIMEOUT_S = PROBE_TIMEOUT_S
 # EMBEDDING_MODE 合法取值；config.py 已校验并回退，这里做服务层兜底校验。
 _EMBEDDING_MODES = ("local", "cloud", "auto")
-_ERROR_SUMMARY_MAX = 200
 
 
 def _now_iso() -> str:
@@ -39,9 +39,8 @@ def _now_iso() -> str:
 
 
 def _summarize(exc: Exception) -> str:
-    """错误摘要（类型 + 信息，截断），用于 ServiceHealth.error。"""
-    summary = f"{type(exc).__name__}: {exc}"
-    return summary[:_ERROR_SUMMARY_MAX]
+    """错误摘要供日志及 ServiceHealth.error 使用。"""
+    return summarize_error(exc)
 
 
 def _service_probe(ping: Callable[[], None]) -> dict:
@@ -89,96 +88,7 @@ def _ping_redis(host: str, port: int, password: str) -> None:
 
 
 def _ping_chroma(host: str, port: int) -> None:
-    # chromadb-client 1.5.9 的 HttpClient 无 timeout 参数，_PROBE_TIMEOUT_S 对其
-    # 不生效（走 httpx 默认 5s 超时）；且构造内部会同步完成一次 get_user_identity
-    # 真实往返，故构造成功即视为探活成功（耗时由 _service_probe 统一计时上报），
-    # 不再额外调用 heartbeat() 造成第二次往返。超时统一问题待 chromadb-client
-    # 支持 timeout 参数后跟进，不在本次范围。
-    import chromadb
-
-    chromadb.HttpClient(host=host, port=port)
-
-
-def _is_loopback(base_url: str) -> bool:
-    """判断 base_url 是否指向本机回环地址（本地侧车专用判断）。
-
-    覆盖完整回环语义，不靠字符串白名单：
-
-    - IPv4 ``127.0.0.0/8`` 任意地址（含 ``127.0.0.2``），以及 ``inet_aton``
-      能解析的简写（``127.1``）；
-    - IPv6 ``::1`` 与 IPv4-mapped ``::ffff:127.0.0.1``；
-    - 主机名 ``localhost`` / ``localhost.``（大小写不敏感，尾点是合法 DNS 写法）。
-
-    ``0.0.0.0`` 语义上是「未指定地址」而非回环，但对本机监听端口的连通性
-    等价（连 ``0.0.0.0:8010`` 即连本机 8010），侧车配成它时同样必须直连，
-    故**有意列入**。
-    """
-    try:
-        host = urlparse(base_url).hostname or ""
-    except ValueError:
-        return False
-    if not host:
-        return False
-
-    if host.lower().rstrip(".") == "localhost":
-        return True
-
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        # 非标准点分写法（如 127.1）交给 inet_aton 兼容解析
-        try:
-            packed = socket.inet_aton(host)
-        except OSError:
-            return False
-        return packed[0] == 127
-
-    if address.is_unspecified:  # 0.0.0.0 / ::
-        return True
-    if address.version == 6 and address.ipv4_mapped is not None:
-        return address.ipv4_mapped.is_loopback
-    return address.is_loopback
-
-
-def _embedding_ping(base_url: str, api_key: str, model: str, timeout_s: float) -> None:
-    """向 OpenAI 兼容端点真实发一次向量化请求（失败抛异常）。
-
-    复用项目已有 ``openai`` 包，与云端同构；不记录 api_key，异常摘要由
-    调用方经 ``_summarize`` 截断后落日志。
-
-    入口再做一次兜底校验：``OpenAI(base_url="")`` 会回落到官方
-    ``https://api.openai.com/v1``，若此时 api_key 非空，凭据就会被发到境外
-    端点。调用方已提前判空，这里再加一道防线（防御未来新调用点）。
-
-    回环地址（本地侧车）**强制直连、不经系统代理**：macOS 开启全局代理
-    （如 Clash）后 ``httpx`` 会读系统代理设置，连 ``127.0.0.1:8010`` 也绕去
-    代理——侧车已停时代理会返回 502 并耗时数秒，把「本地探活」这个纯本机
-    动作变成对外依赖，也让 ``mode=local`` 模式的耗时不再可控。
-    """
-    if not base_url or not api_key:
-        raise ValueError("embedding base_url/api_key 未配置，拒绝发起请求")
-
-    from openai import DefaultHttpxClient, OpenAI
-
-    direct = _is_loopback(base_url)
-    # DefaultHttpxClient 是 openai SDK 自带的 httpx 子类，能确保它与 SDK
-    # 内部的 httpx 版本一致（SDK 3.x 已切到 httpx2，混用外部 httpx.Client
-    # 有版本错配风险）。
-    http_client = (
-        DefaultHttpxClient(trust_env=False, timeout=timeout_s) if direct else None
-    )
-    try:
-        client = OpenAI(
-            base_url=base_url,
-            api_key=api_key,
-            timeout=timeout_s,
-            max_retries=0,
-            http_client=http_client,
-        )
-        client.embeddings.create(input=["ping"], model=model)
-    finally:
-        if http_client is not None:
-            http_client.close()
+    chroma_client.get_heartbeat(host, port)
 
 
 def _embedding_down(model: str, dim: int) -> dict:
@@ -264,7 +174,7 @@ def _embedding_health(
     """
     normalized = (mode or "").strip().lower()
     if normalized not in _EMBEDDING_MODES:
-        current_app.logger.warning("EMBEDDING_MODE 取值非法（%r），按 local 处理", mode)
+        current_app.logger.warning("EMBEDDING_MODE 取值非法，按 local 处理")
         normalized = "local"
 
     if normalized == "local":
@@ -289,7 +199,7 @@ def _embedding_health(
     if local["status"] == "down":
         # 双失败：契约沿用云端模型名（本地也没真正接管）
         return _embedding_down(cloud_model, dim)
-    current_app.logger.info("embedding 已降级到本地侧车：%s", local_base_url)
+    current_app.logger.info("embedding 已降级到本地侧车")
     return local
 
 
@@ -348,16 +258,55 @@ def build_default_probes() -> HealthProbes:
     )
 
 
+def _probe_result(future: Future[dict], deadline: float) -> dict:
+    try:
+        return future.result(timeout=max(0, deadline - time.monotonic()))
+    except Exception as exc:
+        return {"status": "down", "latency_ms": None, "error": _summarize(exc)}
+
+
 def check_health(probes: HealthProbes | None = None) -> dict:
     """聚合五个依赖的探测结果，返回契约 HealthData 结构。"""
     active = probes if probes is not None else build_default_probes()
-    services = {
-        "mysql": active.mysql(),
-        "mongodb": active.mongodb(),
-        "redis": active.redis(),
-        "chroma": active.chroma(),
+    app = current_app._get_current_object()
+    service_probes = {
+        "mysql": active.mysql,
+        "mongodb": active.mongodb,
+        "redis": active.redis,
+        "chroma": active.chroma,
     }
-    embedding = active.embedding()
+
+    # 两个端点各有三秒，另留少量开销给 SDK 清理和切换端点。
+    mode = (app.config.get("EMBEDDING_MODE") or "").strip().lower()
+    embedding_budget = (2 * PROBE_TIMEOUT_S + 0.5) if mode == "auto" else PROBE_TIMEOUT_S + 0.5
+    started = time.monotonic()
+
+    def run(probe: Callable[[], dict], budget: float) -> dict:
+        def in_app_context(_deadline):
+            with app.app_context():
+                return probe()
+
+        # 按请求开始时间计时，线程池回收无需等待阻塞的数据库调用。
+        return call_with_deadline(in_app_context, max(0, started + budget - time.monotonic()))
+
+    with ThreadPoolExecutor(max_workers=len(service_probes) + 1) as executor:
+        futures = {
+            name: executor.submit(run, probe, _PROBE_TIMEOUT_S)
+            for name, probe in service_probes.items()
+        }
+        embedding_future = executor.submit(run, active.embedding, embedding_budget)
+        services = {
+            name: _probe_result(future, started + _PROBE_TIMEOUT_S)
+            for name, future in futures.items()
+        }
+        try:
+            embedding = embedding_future.result(
+                timeout=max(0, started + embedding_budget - time.monotonic())
+            )
+        except Exception as exc:
+            app.logger.warning("embedding 探活失败: %s", _summarize(exc))
+            model_key = "EMBEDDING_MODEL" if mode in ("auto", "cloud") else "EMBEDDING_LOCAL_MODEL"
+            embedding = _embedding_down(app.config.get(model_key, ""), app.config["EMBEDDING_DIM"])
     down = [name for name, item in services.items() if item["status"] == "down"]
     if embedding["status"] == "down":
         down.append("embedding")

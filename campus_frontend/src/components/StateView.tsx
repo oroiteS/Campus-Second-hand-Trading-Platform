@@ -46,7 +46,7 @@ export function StateView({
 
   if (empty) {
     return (
-      <div className="state-view state-view--empty">
+      <div className="state-view state-view--empty" role="status">
         <Empty description={emptyDescription} />
       </div>
     )

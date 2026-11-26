@@ -11,3 +11,6 @@ export const USE_MOCK: boolean = import.meta.env.VITE_USE_MOCK === 'true'
 
 /** axios baseURL：可选的、带 /api 后缀的完整基址；未设置时为同源 '/api' */
 export const API_BASE: string = import.meta.env.VITE_API_BASE || '/api'
+
+/** 为推荐、搜索与健康检查的服务端降级和响应传输预留时间。 */
+export const DEGRADABLE_READ_TIMEOUT = 15_000

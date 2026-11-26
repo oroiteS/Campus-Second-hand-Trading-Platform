@@ -6,10 +6,12 @@ b3 交易域四模型 + b4 聊天域两模型 + b5 管理域两模型）。
 跨行业务一律在 services。
 """
 
-import os
 from datetime import datetime, timedelta, timezone
 
 from flask_sqlalchemy import SQLAlchemy
+
+# 包入口在执行模型声明前注入前缀，独立装载时默认为空。
+_TABLE_PREFIX = globals().get("_TABLE_PREFIX", "")
 
 # db 实例全项目唯一，只能在 model.py 创建；app.py 仅做 init_app。
 db = SQLAlchemy()
@@ -25,10 +27,8 @@ _PK = db.BigInteger().with_variant(db.Integer, "sqlite")
 def prefix(name: str) -> str:
     """表名前缀助手：业务模型统一写 ``__tablename__ = prefix("users")``。
 
-    唯一例外点：``__tablename__`` 在类定义期求值，早于任何应用上下文，
-    无法读 ``app.config``，故此处直接 ``os.getenv``。其成立的前提是
-    ``src/app.py`` 的 import 顺序保证 ``src.config``（load_dotenv）先于
-    本模块加载；除本函数外，项目任何位置不得直接读环境变量。
+    ``__tablename__`` 在类定义期求值，早于应用上下文；声明和迁移均用
+    同一个启动前缀。
 
     同机制也适用于 **schema 级唯一**的显式命名：外键约束名在 MySQL 8.0+
     要求数据库内唯一（重复报错 1826），不随表名加前缀会让主仓与同库
@@ -36,7 +36,7 @@ def prefix(name: str) -> str:
     ``FK_USERS_AVATAR_IMAGE``）。普通/唯一索引名仅要求表内唯一
     （MySQL 跨表同名索引合法），保持裸名，不参与前缀。
     """
-    return f"{os.getenv('DB_TABLE_PREFIX', '')}{name}"
+    return f"{_TABLE_PREFIX}{name}"
 
 
 # users.avatar_image_id → images.id 成环 FK 的显式约束名：模型与迁移脚本

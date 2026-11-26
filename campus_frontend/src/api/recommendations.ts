@@ -1,5 +1,5 @@
 import type { HomeFeedData } from '../types'
-import { USE_MOCK } from './config'
+import { DEGRADABLE_READ_TIMEOUT, USE_MOCK } from './config'
 import { http } from './http'
 import { mockGetHomeFeed } from './mock/recommendations'
 
@@ -14,6 +14,7 @@ export function getHomeFeed(refresh?: boolean): Promise<HomeFeedData> {
   return http
     .get<HomeFeedData>('/recommendations/home', {
       params: refresh ? { refresh: 'true' } : undefined,
+      timeout: DEGRADABLE_READ_TIMEOUT,
     })
     .then((res) => res.data)
 }

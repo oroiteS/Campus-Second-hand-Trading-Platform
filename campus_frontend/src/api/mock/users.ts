@@ -28,8 +28,49 @@ import { MOCK_SCHOOLS } from './schools'
  * 从 authStore 持久化登录态惰性恢复（对齐真实后端「凭持久化令牌重建会话」的刷新体验）。
  */
 let currentUser: UserProfile | null = null
+const REVOKED_TOKENS_KEY = 'campus_mock_revoked_tokens_v1'
+const INVALID_TOKEN_MESSAGE = '未登录或令牌无效，请重新登录'
+const revokedTokens = new Set<string>()
 const blockedTokens = new Set<string>()
 const tokenOwners = new Map<string, number>()
+
+function syncRevokedTokens(): void {
+  try {
+    const stored = globalThis.window?.localStorage?.getItem(REVOKED_TOKENS_KEY)
+    if (!stored) return
+    const tokens: unknown = JSON.parse(stored)
+    if (!Array.isArray(tokens)) return
+    for (const token of tokens) {
+      if (typeof token === 'string') revokedTokens.add(token)
+    }
+  } catch {
+    // 存储不可用或记录损坏时保留内存中的注销记录。
+  }
+}
+
+function isMockTokenBlocked(token: string): boolean {
+  syncRevokedTokens()
+  return revokedTokens.has(token) || blockedTokens.has(token)
+}
+
+function revokeMockToken(token: string): void {
+  syncRevokedTokens()
+  revokedTokens.add(token)
+  try {
+    globalThis.window?.localStorage?.setItem(REVOKED_TOKENS_KEY, JSON.stringify([...revokedTokens]))
+  } catch {
+    // 存储写入失败时，当前实例仍能识别已注销令牌。
+  }
+}
+
+syncRevokedTokens()
+
+// 页面刷新后，恢复 authStore 已持久化的、格式与用户 ID 均匹配的 mock 令牌。
+const { token: restoredToken, user: restoredUser } = useAuthStore.getState()
+const restoredTokenOwner = restoredToken?.match(/^mock-token-(\d+)-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)?.[1]
+if (restoredToken && restoredUser && restoredTokenOwner === String(restoredUser.id)) {
+  tokenOwners.set(restoredToken, restoredUser.id)
+}
 
 export function registerMockToken(token: string, userId: number): void { tokenOwners.set(token, userId) }
 export function invalidateMockUserTokens(userId: number): void {
@@ -69,8 +110,20 @@ export function mockSetSession(profile: UserProfile): void {
   currentUser = profile
 }
 
-/** 登出时清除内存会话，与 authStore 清令牌保持一致 */
-export function mockClearSession(): void {
+/** 登出校验当前令牌，并在等待响应期间阻止同一会话再次登出。 */
+export function endMockSession(): void {
+  const { token, user } = useAuthStore.getState()
+  if (!token || !user || tokenOwners.get(token) !== user.id) {
+    throw new ApiError(1001, INVALID_TOKEN_MESSAGE, null, 401)
+  }
+  if (isMockTokenBlocked(token)) {
+    throw new ApiError(1003, '登录已注销，请重新登录', null, 401)
+  }
+  const profile = lookupProfileForPublic(user.id) ?? user
+  if (profile.status !== 'active') {
+    throw new ApiError(2006, '账号已被封禁', null, 403)
+  }
+  revokeMockToken(token)
   currentUser = null
 }
 
@@ -95,7 +148,7 @@ export function getMockCurrentUser(): UserProfile | null {
  */
 function sessionMissing(): never {
   handleTokenInvalid()
-  throw new ApiError(1001, '令牌缺失或无效', null, 401)
+  throw new ApiError(1001, INVALID_TOKEN_MESSAGE, null, 401)
 }
 
 /** 深拷贝用户资料（含嵌套可空对象），避免 mock 内部状态被外部改动 */
@@ -129,12 +182,12 @@ export function nowIso(): string {
 function requireSession(): UserProfile {
   const session = getMockCurrentUser() ?? sessionMissing()
   const token = useAuthStore.getState().token
-  if (token && blockedTokens.has(token)) {
+  if (token && isMockTokenBlocked(token)) {
     handleTokenInvalid('登录已注销，请重新登录')
     throw new ApiError(1003, '登录已注销，请重新登录', null, 401)
   }
   const authoritative = lookupProfileForPublic(session.id)
-  if (authoritative?.status === 'banned') {
+  if ((authoritative ?? session).status !== 'active') {
     handleBannedUser()
     throw new ApiError(2006, '账号已被封禁', null, 403)
   }
@@ -154,9 +207,8 @@ export function requireMockCurrentUser(): UserProfile {
 }
 
 /**
- * 商品域准入（契约 403/1004，AC-02 最硬准入线）：会话用户须已通过校园认证
- * （approved；管理员按契约总则恒 approved）。未认证 → 统一引导认证页
- * （与 http 拦截器同源，防循环：游客页/认证页本身不触发）并抛 1004 供页面反馈。
+ * verified 准入允许在用管理员与已通过校园认证的学生。
+ * 未认证学生触发认证引导，并抛出 403/1004 供页面反馈。
  */
 let certificationProbe: { version: number; promise: Promise<void> } | null = null
 function refreshMockCertificationIdentity(): void {
@@ -180,7 +232,7 @@ function refreshMockCertificationIdentity(): void {
 
 export function requireVerifiedSession(): UserProfile {
   const user = requireSession()
-  if (user.auth_status !== 'approved') {
+  if (user.role !== 'admin' && user.auth_status !== 'approved') {
     refreshMockCertificationIdentity()
     throw new ApiError(1004, '请先完成校园认证', null, 403)
   }
@@ -206,15 +258,15 @@ export function mockGetMe(options?: { callerHandlesIdentityErrors?: boolean }): 
   const identityVersion = useAuthStore.getState().identityVersion
   return delay(300).then(() => {
     if (requestedToken !== useAuthStore.getState().token || identityVersion !== useAuthStore.getState().identityVersion) {
-      throw new ApiError(-1, '请求已失效', null)
+      throw new ApiError(-1, '请求已失效', null, 401)
     }
     const session = getMockCurrentUser()
     if (!session) {
       if (!options?.callerHandlesIdentityErrors) handleTokenInvalid()
-      throw new ApiError(1001, '令牌缺失或无效', null, 401)
+      throw new ApiError(1001, INVALID_TOKEN_MESSAGE, null, 401)
     }
     const token = useAuthStore.getState().token
-    if (token && blockedTokens.has(token)) {
+    if (token && isMockTokenBlocked(token)) {
       if (!options?.callerHandlesIdentityErrors) handleTokenInvalid('登录已注销，请重新登录')
       throw new ApiError(1003, '登录已注销，请重新登录', null, 401)
     }
@@ -253,7 +305,7 @@ export function mockUpdateMe(body: ProfileUpdateInput): Promise<UserProfile> {
       if (error) fields.phone = error
     }
     if (Object.keys(fields).length > 0) {
-      throw new ApiError(9001, '参数校验失败', { fields })
+      throw new ApiError(9001, '参数校验失败', { fields }, 422)
     }
     if ('nickname' in body && body.nickname !== undefined) {
       user.nickname = body.nickname
@@ -277,11 +329,11 @@ export function mockChangePassword(oldPassword: string, newPassword: string): Pr
     const user = requireSession()
     const passwordError = validatePassword(newPassword)
     if (passwordError) {
-      throw new ApiError(9001, '参数校验失败', { fields: { new_password: passwordError } })
+      throw new ApiError(9001, '参数校验失败', { fields: { new_password: passwordError } }, 422)
     }
     const account = requireMockAccount(user.id)
     if (account.password !== oldPassword) {
-      throw new ApiError(2003, '原密码错误', null)
+      throw new ApiError(2003, '原密码错误', null, 400)
     }
     account.password = newPassword
   })
@@ -324,7 +376,7 @@ export function mockUploadAvatar(file: File): Promise<UserProfile> {
     const user = requireSession()
     const fileError = validateUploadFile(file, '头像')
     if (fileError) {
-      throw new ApiError(9001, '参数校验失败', { fields: { file: fileError } })
+      throw new ApiError(9001, '参数校验失败', { fields: { file: fileError } }, 422)
     }
     const id = nextImageId()
     const fallback = (): string => avatarPlaceholder(id)
@@ -519,14 +571,14 @@ export function mockGetPublicProfile(id: number): Promise<UserPublicProfile> {
     const viewer = requireVerifiedSession()
     const profile = lookupProfileForPublic(id)
     if (!profile) {
-      throw new ApiError(9002, '用户不存在', null)
+      throw new ApiError(9002, '用户不存在', null, 404)
     }
     // 可见性：本人查看允许；管理员跨校可见；学生须与目标同校（非本校 → 404/9002 防探测）
     const sameSchool =
       viewer.role === 'admin' ||
       (viewer.school != null && profile.school != null && viewer.school.id === profile.school.id)
     if (!sameSchool) {
-      throw new ApiError(9002, '用户不存在', null)
+      throw new ApiError(9002, '用户不存在', null, 404)
     }
     return {
       id: profile.id,
@@ -546,22 +598,17 @@ export function mockListUserReviews(id: number, page = 1, pageSize = 20): Promis
     const viewer = requireVerifiedSession()
     const profile = lookupProfileForPublic(id)
     if (!profile) {
-      throw new ApiError(9002, '用户不存在', null)
+      throw new ApiError(9002, '用户不存在', null, 404)
     }
     const sameSchool =
       viewer.role === 'admin' ||
       (viewer.school != null && profile.school != null && viewer.school.id === profile.school.id)
     if (!sameSchool) {
-      throw new ApiError(9002, '用户不存在', null)
+      throw new ApiError(9002, '用户不存在', null, 404)
     }
-    const selected = paginateReviews(reviewsOfUser(id), page, pageSize)
+    const selected = paginate(reviewsOfUser(id), page, pageSize)
     return { ...selected, items: selected.items.map((item) => ({
       rating: item.rating, content: item.content ?? null, created_at: item.created_at, reviewer: '买家' as const,
     })) }
   })
-}
-
-/** 评价列表分页切片：复用 mock/paginate.ts 单文件唯一实现（遗留 #5 口径） */
-function paginateReviews(items: ReviewItem[], page: number, pageSize: number): Paginated<ReviewItem> {
-  return paginate(items, page, pageSize)
 }

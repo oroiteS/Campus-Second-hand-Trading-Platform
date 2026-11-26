@@ -24,7 +24,8 @@ import json
 import logging
 
 from flask import current_app
-from sqlalchemy import func, or_
+from redis.exceptions import WatchError
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
@@ -96,6 +97,8 @@ RECENT_MAX_ITEMS = 50
 # ——过期后 unread 读 miss → 回源 COUNT 重建，把缓存偏差的存在时长上界
 # 压到 TTL 量级（自愈不依赖「DEL 恰好成功」单一前提）。
 CHAT_META_TTL_SECONDS = 3600
+CHAT_META_VERSION_TTL_SECONDS = 2 * CHAT_META_TTL_SECONDS
+_UNREAD_FIELDS = {"unread_a", "unread_b"}
 
 # 列表预载（peer 两侧头像 + last_message；peer 序列化走 User.to_summary_dict）
 SUMMARY_LOADS = (
@@ -138,6 +141,10 @@ def meta_key(conversation_id: int) -> str:
     return scoped_key("chat:conv", conversation_id, "meta")
 
 
+def meta_version_key(conversation_id: int) -> str:
+    return scoped_key("chat:conv", conversation_id, "meta_ver")
+
+
 def _unread_field(conversation: Conversation, viewer_id: int) -> str:
     """视角 → meta 未读字段名（unread_a = user_a 作为接收方的未读数）。"""
     return "unread_a" if viewer_id == conversation.user_a_id else "unread_b"
@@ -170,34 +177,48 @@ def unread_count(conversation: Conversation, viewer_id: int) -> int:
     """
     field = _unread_field(conversation, viewer_id)
     key = meta_key(conversation.id)
-    cache_ok = True
-    meta: dict = {}
+    client = None
     try:
-        meta = _chat_redis().hgetall(key)
+        client = _chat_redis()
+        meta = client.hgetall(key)
+        if _UNREAD_FIELDS.issubset(meta) and _meta_watermark_consistent(
+            conversation.last_message_id, meta
+        ):
+            return max(int(meta[field]), 0)
+        version = client.get(meta_version_key(conversation.id))
     except Exception as exc:  # noqa: BLE001 - 降级回源（决策点 11）
-        cache_ok = False
+        client = None
         current_app.logger.warning(
             "未读数缓存读取失败（回源 MySQL）conversation_id=%s: %s", conversation.id, exc
         )
-    raw = meta.get(field)
-    if raw is not None and _meta_watermark_consistent(conversation, meta):
-        return max(int(raw), 0)
-    count = int(
-        db.session.query(func.count(ChatMessage.id))
-        .filter(
-            ChatMessage.conversation_id == conversation.id,
-            ChatMessage.receiver_id == viewer_id,
-            ChatMessage.read_at.is_(None),
+    counts, last_message_id = _query_unread_snapshot(conversation.id)
+    if client is not None:
+        _rebuild_unread_meta(client, conversation, counts, last_message_id, version, meta)
+    return counts.get(viewer_id, 0)
+
+
+def _query_unread_snapshot(conversation_id: int) -> tuple[dict[int, int], int | None]:
+    """在读取 Redis 版本后获取同一 SQL 快照中的计数和水位。"""
+    statement = (
+        select(Conversation.last_message_id, ChatMessage.receiver_id, func.count(ChatMessage.id))
+        .outerjoin(
+            ChatMessage,
+            and_(
+                ChatMessage.conversation_id == Conversation.id,
+                ChatMessage.read_at.is_(None),
+            ),
         )
-        .scalar()
-        or 0
+        .where(Conversation.id == conversation_id)
+        .group_by(Conversation.last_message_id, ChatMessage.receiver_id)
     )
-    if cache_ok:
-        _rebuild_unread_meta(conversation, field, count)
-    return count
+    # 列表请求已有 MySQL RR 快照。新连接让回填读取从版本采样之后开始。
+    with db.engine.connect() as connection:
+        rows = connection.execute(statement).all()
+    counts = {receiver_id: count for _, receiver_id, count in rows if receiver_id is not None}
+    return counts, rows[0][0] if rows else None
 
 
-def _meta_watermark_consistent(conversation: Conversation, meta: dict) -> bool:
+def _meta_watermark_consistent(row_id: int | None, meta: dict) -> bool:
     """meta 键与会话权威行的 last_message_id 便宜比对（R2 F5 防御）。
 
     last_message_id 是会话行与 meta 随每条消息同步推进的单调水位：不一致
@@ -205,7 +226,6 @@ def _meta_watermark_consistent(conversation: Conversation, meta: dict) -> bool:
     其 unread 字段不可信。新代码自身的写失败已 DEL 自愈 + TTL 兜底，本
     比对不针对新写入。行字段为已加载列属性（零额外查询）。
     """
-    row_id = conversation.last_message_id
     meta_raw = meta.get("last_message_id")
     if row_id is None:
         # 空会话：行无消息，meta 带任何水印均为脏（双 None 才视为一致）
@@ -216,47 +236,63 @@ def _meta_watermark_consistent(conversation: Conversation, meta: dict) -> bool:
         return False  # 缺失 / 脏值一律不一致 → 走回源重建
 
 
-def _rebuild_unread_meta(conversation: Conversation, field: str, count: int) -> None:
-    """meta 回填重建（F2 自愈读侧 + R2 F5 脏键归一）：HSET + TTL 续期。
-
-    F2：重建未读单字段（miss 后回填）；R2 F5：顺带把 last_message_id
-    水位对齐权威行（脏键重建后即刻恢复一致性，不残留「每次读都回源」的
-    半治愈态）；行无消息（None）时清除可能残留的脏水印。last_message_at
-    无读侧消费者不同步。失败仅日志：本次读数已正确（COUNT 权威），下次
-    miss / 脏键再触发，天然重试。
-    """
+def _rebuild_unread_meta(
+    client,
+    conversation: Conversation,
+    counts: dict[int, int],
+    last_message_id: int | None,
+    version: str | None,
+    observed_meta: dict,
+) -> None:
+    """从同一次 SQL 查询回填双方计数及会话水位。"""
     key = meta_key(conversation.id)
+    key_version = meta_version_key(conversation.id)
+    mapping = {
+        "unread_a": counts.get(conversation.user_a_id, 0),
+        "unread_b": counts.get(conversation.user_b_id, 0),
+    }
+    if last_message_id is not None:
+        mapping["last_message_id"] = last_message_id
     try:
-        client = _chat_redis()
-        mapping: dict[str, int] = {field: count}
-        if conversation.last_message_id is not None:
-            mapping["last_message_id"] = conversation.last_message_id
-        client.hset(key, mapping=mapping)
-        if conversation.last_message_id is None:
-            client.hdel(key, "last_message_id")
-        client.expire(key, CHAT_META_TTL_SECONDS)
+        with client.pipeline(transaction=True) as pipe:
+            pipe.watch(key, key_version)
+            if pipe.get(key_version) != version:
+                return
+            if pipe.exists(key):
+                # 冷查只在键缺失时回填。存量脏键仍可修复，但须是读取时看到的脏键。
+                if not observed_meta or pipe.hgetall(key) != observed_meta:
+                    return
+                if _UNREAD_FIELDS.issubset(observed_meta) and _meta_watermark_consistent(
+                    last_message_id, observed_meta
+                ):
+                    return
+            pipe.multi()
+            pipe.hset(key, mapping=mapping)
+            if last_message_id is None:
+                pipe.hdel(key, "last_message_id", "last_message_at")
+            pipe.expire(key, CHAT_META_TTL_SECONDS)
+            pipe.execute()
+    except WatchError:
+        return
     except Exception as exc:  # noqa: BLE001 - 不影响本次读数（已回源）
         logger.warning("meta 未读重建失败（下次 miss 重试）key=%s: %s", key, exc)
 
 
-def _invalidate_meta(conversation_id: int) -> None:
-    """meta 键 DEL 作废（b4 联调 F2 自愈写侧）：写失败不残留半写缓存。
+def _advance_meta_version(pipe, key: str) -> None:
+    pipe.incr(key)
+    pipe.expire(key, CHAT_META_VERSION_TTL_SECONDS)
 
-    降级窗口内 meta 半写（如 hincrby 漏记一条未读增量）会在恢复后随
-    「缓存优先」被永久读出错误值（联调实测 30 vs 权威 31），且键无 TTL
-    无自愈路径。与其带病服务，写失败即 DEL 作废：下次 unread 读取
-    miss → 回源 MySQL COUNT → 回填重建（unread_count 重建路径）。DEL
-    自身失败（Redis 整体不可用）仅日志——该残留场景由 meta TTL 过期
-    兜底（CHAT_META_TTL_SECONDS）。
-    """
+
+def _invalidate_meta(conversation_id: int, *other_keys: str) -> None:
+    """原子推进版本并作废半写缓存，后续读取回源 MySQL。"""
+    keys = (meta_key(conversation_id), *other_keys)
     try:
-        _chat_redis().delete(meta_key(conversation_id))
-    except Exception as exc:  # noqa: BLE001 - 作废失败仅日志（TTL 兜底）
-        logger.warning(
-            "meta 作废失败（等待 TTL 过期兜底）conversation_id=%s: %s",
-            conversation_id,
-            exc,
-        )
+        with _chat_redis().pipeline(transaction=True) as pipe:
+            _advance_meta_version(pipe, meta_version_key(conversation_id))
+            pipe.delete(*keys)
+            pipe.execute()
+    except Exception as exc:  # noqa: BLE001 - 缓存作废失败仅日志
+        logger.warning("聊天缓存作废失败 keys=%s: %s", keys, exc)
 
 
 # ---- 成员校验（REST / WS 共用）----
@@ -772,44 +808,51 @@ def mark_read(user: User, conversation_id: int, payload: dict) -> tuple[dict, Co
 def _clear_unread_cache(
     conversation: Conversation, viewer_id: int, effective: int, read_at
 ) -> None:
-    """Redis meta 未读清零 + recent 内受影响消息 read_at 同步。
-
-    recent 同步是「缓存直读路径与 MySQL 输出一致」的关键：mark_read 改写
-    后缓存条目携带真实 read_at（发送时恒 null）。任何失败仅日志（降级窗口
-    内允许陈旧、下一次 mark_read / 新消息 LPUSH 恢复自愈，审查重点 6）。
-    """
+    """同步已读状态。与发送或其他已读事务冲突时，作废缓存并回源。"""
     key_recent = recent_key(conversation.id)
     key_meta = meta_key(conversation.id)
+    key_version = meta_version_key(conversation.id)
     try:
         client = _chat_redis()
-        entries = client.lrange(key_recent, 0, -1)
-        changed = False
-        parsed = []
-        for raw in entries:
-            item = json.loads(raw)
-            if (
-                item.get("sender_id") != viewer_id
-                and item.get("message_id", 0) <= effective
-                and item.get("read_at") is None
-            ):
-                item["read_at"] = iso8(read_at)
-                changed = True
-            parsed.append(item)
-        if changed:
-            # 整表重写（≤50 条）：delete + rpush 逐条保持新→旧顺序
-            client.delete(key_recent)
-            for item in parsed:
-                client.rpush(key_recent, json.dumps(item, ensure_ascii=False))
-        client.hset(key_meta, key=_unread_field(conversation, viewer_id), value=0)
-        client.expire(key_meta, CHAT_META_TTL_SECONDS)  # F2：成功写顺续期（见常量注）
-    except Exception as exc:  # noqa: BLE001 - 缓存降级（MySQL 已权威置值）
+        with client.pipeline(transaction=True) as pipe:
+            pipe.watch(key_recent, key_meta)
+            entries = [json.loads(raw) for raw in pipe.lrange(key_recent, 0, -1)]
+            meta = pipe.hgetall(key_meta)
+            newer_message = int(meta.get("last_message_id", 0)) > effective or any(
+                item["message_id"] > effective for item in entries
+            )
+            pipe.multi()
+            _advance_meta_version(pipe, key_version)
+            if newer_message:
+                # 截止点之后已有消息，保留由 SQL 计算的剩余未读数。
+                pipe.delete(key_recent, key_meta)
+            else:
+                changed = False
+                for item in entries:
+                    if item.get("sender_id") != viewer_id and item.get("read_at") is None:
+                        item["read_at"] = iso8(read_at)
+                        changed = True
+                if changed:
+                    pipe.delete(key_recent)
+                    pipe.rpush(
+                        key_recent, *(json.dumps(item, ensure_ascii=False) for item in entries)
+                    )
+                    pipe.expire(key_recent, CHAT_META_TTL_SECONDS)
+                if _UNREAD_FIELDS.issubset(meta) and _meta_watermark_consistent(
+                    conversation.last_message_id, meta
+                ):
+                    pipe.hset(key_meta, key=_unread_field(conversation, viewer_id), value=0)
+                    pipe.expire(key_meta, CHAT_META_TTL_SECONDS)
+                elif meta:
+                    pipe.delete(key_meta)
+            pipe.execute()
+    except WatchError:
+        _invalidate_meta(conversation.id, key_recent)
+    except Exception as exc:  # noqa: BLE001 - MySQL 已持久化已读状态
         current_app.logger.warning(
-            "已读缓存清零失败（仅日志，MySQL 权威）conversation_id=%s: %s",
-            conversation.id,
-            exc,
+            "已读缓存同步失败 conversation_id=%s: %s", conversation.id, exc
         )
-        # F2 写失败自愈：作废半写 meta，恢复后经 unread 读 miss 回源重建
-        _invalidate_meta(conversation.id)
+        _invalidate_meta(conversation.id, key_recent)
 
 
 # ---- 发送（WS 专用，FR-CHT-04 权威序）----
@@ -895,12 +938,15 @@ def send_message(user_id: int, conversation_id: int, payload: dict) -> dict:
     )
     db.session.add(message)
     db.session.flush()  # 取 message.id 供会话冗余列更新
+    previous_message_id = conversation.last_message_id
     conversation.last_message_id = message.id
     conversation.last_message_at = now
     db.session.commit()
     # ---- commit 成功后才碰 Redis（权威序：失败仅日志，不回滚不重发）----
-    _cache_message(conversation, message, image_id if content_type == "image" else None,
-                   receiver_id)
+    _cache_message(
+        conversation, message, image_id if content_type == "image" else None,
+        receiver_id, previous_message_id=previous_message_id,
+    )
     image_ref = image.ref_dict() if image is not None else None
     return {
         "message": message.to_dict(image_ref=image_ref),
@@ -910,7 +956,12 @@ def send_message(user_id: int, conversation_id: int, payload: dict) -> dict:
 
 
 def _cache_message(
-    conversation: Conversation, message: ChatMessage, image_id: int | None, receiver_id: int
+    conversation: Conversation,
+    message: ChatMessage,
+    image_id: int | None,
+    receiver_id: int,
+    *,
+    previous_message_id: int | None,
 ) -> None:
     """Redis recent（LPUSH + LTRIM 0 49）与 meta（对端未读 +1、last_message 覆写）。
 
@@ -931,18 +982,40 @@ def _cache_message(
     unread_field = "unread_a" if receiver_id == conversation.user_a_id else "unread_b"
     key_recent = recent_key(conversation.id)
     key_meta = meta_key(conversation.id)
+    key_version = meta_version_key(conversation.id)
+    recent_pending = True
     try:
         client = _chat_redis()
-        client.lpush(key_recent, json.dumps(entry, ensure_ascii=False))
-        client.ltrim(key_recent, 0, RECENT_MAX_ITEMS - 1)
-        client.hincrby(key_meta, unread_field, 1)
-        client.hset(key_meta, key="last_message_id", value=message.id)
-        client.hset(key_meta, key="last_message_at", value=iso8(message.created_at))
-        client.expire(key_meta, CHAT_META_TTL_SECONDS)  # F2：成功写顺续期（见常量注）
+        with client.pipeline(transaction=True) as pipe:
+            pipe.lpush(key_recent, json.dumps(entry, ensure_ascii=False))
+            pipe.ltrim(key_recent, 0, RECENT_MAX_ITEMS - 1)
+            pipe.expire(key_recent, CHAT_META_TTL_SECONDS)
+            pipe.execute()
+        recent_pending = False
+        with client.pipeline(transaction=True) as pipe:
+            pipe.watch(key_meta)
+            meta = pipe.hgetall(key_meta)
+            watermark = meta.get("last_message_id")
+            pipe.multi()
+            _advance_meta_version(pipe, key_version)
+            # 冷键交给 SQL 重建。若读取已按本条消息重建，避免再计一次。
+            if meta and watermark != str(message.id):
+                previous_watermark = (
+                    None if previous_message_id is None else str(previous_message_id)
+                )
+                if watermark != previous_watermark or not _UNREAD_FIELDS.issubset(meta):
+                    pipe.delete(key_meta)
+                else:
+                    pipe.hincrby(key_meta, unread_field, 1)
+                    pipe.hset(key_meta, key="last_message_id", value=message.id)
+                    pipe.hset(key_meta, key="last_message_at", value=iso8(message.created_at))
+                    pipe.expire(key_meta, CHAT_META_TTL_SECONDS)
+            pipe.execute()
+    except WatchError:
+        _invalidate_meta(conversation.id)
     except Exception as exc:  # noqa: BLE001 - 缓存降级（消息已持久化，决策点 11）
         current_app.logger.warning(
             "消息缓存写入失败（仅日志，MySQL 权威）message_id=%s: %s", message.id, exc
         )
-        # F2 写失败自愈：作废半写 meta（如 hincrby 漏记的未读增量），
-        # 恢复后经 unread 读 miss → 回源 COUNT → 回填重建
-        _invalidate_meta(conversation.id)
+        # Redis 的 EXEC 不回滚已执行的命令，recent 半写时也必须作废。
+        _invalidate_meta(conversation.id, *((key_recent,) if recent_pending else ()))

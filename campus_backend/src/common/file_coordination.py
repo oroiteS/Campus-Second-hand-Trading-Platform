@@ -23,7 +23,7 @@
    持至 DB commit/rollback 与最后文件操作结束（由调用方组织）。
 3. **路径安全**：统一规范路径；拒绝 ``..`` 组件、软/硬链接别名（逐级
    ``lstat`` 检查）；``ensure_private_dir`` / ``exclusive_write`` 提供独占
-   临时写与不可覆盖最终创建（``O_CREAT | O_EXCL``），绝不截断覆盖。
+   临时写与不可覆盖最终创建（``os.link``），绝不截断覆盖。
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ import fcntl
 import os
 import secrets
 import stat as stat_module
+import tempfile
 import threading
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -118,18 +119,23 @@ def ensure_private_dir(dir_path: str | Path) -> Path:
 
 
 def exclusive_write(target: str | Path, data: bytes) -> None:
-    """以 ``O_CREAT | O_EXCL`` **不可覆盖**创建最终文件并写入全部字节。
-
-    目标已存在（并发同哈希写入）→ ``FileExistsError`` 由调用方决定复用
-    （读回核验同哈希）或报错；绝不 ``write_bytes`` 截断覆盖既有文件。
-    """
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    """写完整文件后原子发布。目标已存在时由调用方处理 FileExistsError。"""
+    target = Path(target)
+    fd, temporary = tempfile.mkstemp(prefix=".write-", dir=target.parent)
     try:
         with os.fdopen(fd, "wb", closefd=False) as fh:
             fh.write(data)
             fh.flush()
-    finally:
+            os.fsync(fh.fileno())
         os.close(fd)
+        fd = None
+        os.link(temporary, target)
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
 
 
 def read_exclusive_source(source: str | Path, max_bytes: int) -> bytes:

@@ -6,9 +6,8 @@
 ``routes/chat_ws.py`` 的 ``register_socketio_handlers``（router 接线）。
 
 服务形态（决策点 9）：单进程 ``threading`` 模式，不引入 message queue
-（演示与课程定位 YAGNI；跨进程扩展备案答辩讲清）。``cors_allowed_origins``
-与 ``app.py`` 既有 CORS ``origins:"*"`` 同口径（S-R1-1 CORS 收紧备案 b6
-一并处理，本批不单独收紧）。
+（演示与课程定位 YAGNI；跨进程扩展备案答辩讲清）。``app.py`` 将
+``CORS_ORIGINS`` 同时传给 REST 和 Socket.IO。
 
 ------------------------------------------------------------------------------
 E1 出站门控生产复用声明（R9/be-4 衔接①；对账方案 ④A1/A2）
@@ -110,7 +109,7 @@ from flask_socketio import SocketIO
 
 logger = logging.getLogger(__name__)
 
-socketio = SocketIO(async_mode="threading", cors_allowed_origins="*")
+socketio = SocketIO(async_mode="threading")
 
 # ---------------------------------------------------------------------------
 # 钉死阈值（E1 G5，逐字沿用；生产不得调整——调整即偏离清单，重跑 E1）
@@ -759,6 +758,12 @@ def is_quarantined(sid: str) -> bool:
 
 
 def disconnect_user_sockets(user_id: int) -> int:
+    """返回断连成功数。"""
+    succeeded, _ = disconnect_user_sockets_with_status(user_id)
+    return succeeded
+
+
+def disconnect_user_sockets_with_status(user_id: int) -> tuple[int, bool]:
     """§链.3：**调用方必须在 DB 变更 commit 之后调用**（R5/B1 顺序约定）。
 
     遍历注册表（O(n)，课程量级 <100 连接/进程）→ 先置 quarantine（入站
@@ -768,7 +773,7 @@ def disconnect_user_sockets(user_id: int) -> int:
     quarantine（单向不撤销）并告警——该 SID 永不可再获得下行（出站重验
     ``REJECTED_QUARANTINED``），不会被世代转换洗白。
 
-    返回断连成功数（结构化日志用，不入库——「只增不改」与 R2/B6 口径）。
+    返回断连成功数与清理失败标志。
     """
     targets = [
         rec.sid for rec in list(SID_USER_REGISTRY.values())
@@ -788,7 +793,7 @@ def disconnect_user_sockets(user_id: int) -> int:
         logger.info(
             "disconnect sweep user=%s targets=%d succeeded=%d",
             user_id, len(targets), succeeded)
-    return succeeded
+    return succeeded, succeeded != len(targets)
 
 
 def close_gate(user_ids: Iterable[int]) -> float:

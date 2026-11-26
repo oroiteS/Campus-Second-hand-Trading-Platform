@@ -58,8 +58,8 @@ def cleanup_orphan_product_images(older_than_hours: int = ORPHAN_DEFAULT_HOURS) 
     - 有 product_images 引用或未超龄 → 保留。
 
     聊天图（purpose=image_message）**不参与**本清理：无商品关联语义，
-    消息即消费方（消息发送后即被 chat_messages.content 引用）；残留
-    上传未发送的聊天图由 b6 种子/清账时统一复核（任务卡交付物 5）。
+    消息即消费方（消息发送后即被 chat_messages.content 引用）；未发送
+    的聊天图仍可由上传者预览，同样不纳入商品图清理。
     """
     cutoff = datetime.now(_CST) - timedelta(hours=older_than_hours)
     referenced_ids = {row[0] for row in db.session.query(ProductImage.image_id).distinct()}
