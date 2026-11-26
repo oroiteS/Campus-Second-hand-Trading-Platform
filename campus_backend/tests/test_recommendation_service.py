@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.services.degradation import EMBEDDING_UNAVAILABLE_REASON
 from tests.conftest import _pseudo_vector
 
 HOME_URL = "/api/recommendations/home"
@@ -269,6 +270,47 @@ class TestProfileFeed:
 
 
 class TestDegraded:
+    def test_warm_cache_reports_embedding_outage_until_recovery(
+        self, app, client, world, fake_mongo, fake_embedding, fake_redis, make_auth_header,
+    ):
+        _seed_profile(fake_mongo, app, world.viewer["id"])
+        headers = make_auth_header(world.viewer["id"])
+        key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        warm = client.get(HOME_URL, headers=headers).get_json()["data"]
+        cached = fake_redis.store[key]
+
+        fake_embedding.fail = True
+        for _ in range(2):
+            data = client.get(HOME_URL, headers=headers).get_json()["data"]
+            assert data["degraded"] is True
+            assert data["degraded_reason"] == EMBEDDING_UNAVAILABLE_REASON
+            assert len(data["items"]) == 40
+            assert fake_redis.store[key] == cached
+
+        fake_embedding.fail = False
+        assert client.get(HOME_URL, headers=headers).get_json()["data"] == warm
+        assert "degraded" not in warm
+
+    @pytest.mark.parametrize("refresh", ["false", "true"])
+    def test_cold_start_reports_embedding_outage_and_caches_only_recovery(
+        self, client, world, fake_embedding, fake_redis, make_auth_header, refresh,
+    ):
+        headers = make_auth_header(world.viewer["id"])
+        key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        fake_embedding.fail = True
+
+        response = client.get(HOME_URL, headers=headers, query_string={"refresh": refresh})
+        data = response.get_json()["data"]
+        assert data["degraded"] is True
+        assert data["degraded_reason"] == EMBEDDING_UNAVAILABLE_REASON
+        assert len(data["items"]) == 40
+        assert key not in fake_redis.store
+
+        fake_embedding.fail = False
+        recovered = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert "degraded" not in recovered
+        assert key in fake_redis.store
+
     def test_mongo_down_random_with_degraded(
         self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
         make_auth_header,
@@ -322,7 +364,6 @@ class TestDegradedReason:
         make_auth_header,
     ):
         from src.common import embedding_client
-        from src.services.degradation import EMBEDDING_UNAVAILABLE_REASON
 
         _seed_profile(fake_mongo, app, world.viewer["id"])
         monkeypatch.setattr(

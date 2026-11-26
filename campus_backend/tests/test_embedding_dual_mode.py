@@ -9,11 +9,20 @@
 - ``auto``：旧行为——云端优先、本地兜底。
 """
 
+from unittest.mock import Mock
+
 import pytest
 
+from src.common import embedding_client
 from src.config import Config
 from src.services import system_service
 from src.services.system_service import HealthProbes, _embedding_health
+
+_BUSINESS_FUNCTIONS = {
+    "active_model": embedding_client.active_model,
+    "embed_texts": embedding_client.embed_texts,
+    "is_available": embedding_client.is_available,
+}
 
 
 class _DualModeConfig(Config):
@@ -37,6 +46,141 @@ def dual_app():
     from src.app import create_app
 
     return create_app(_DualModeConfig)
+
+
+@pytest.fixture()
+def business_embedding(monkeypatch, fake_embedding):
+    """使用真实的业务分派逻辑，仅替换网络边界。"""
+    for name, function in _BUSINESS_FUNCTIONS.items():
+        monkeypatch.setattr(embedding_client, name, function)
+    batch = Mock()
+    tcp = Mock()
+    monkeypatch.setattr(embedding_client, "_embed_batch", batch)
+    monkeypatch.setattr(embedding_client, "_probe_tcp", tcp)
+    return batch, tcp
+
+
+class TestBusinessEndpoints:
+    @pytest.mark.parametrize("failure", [ConnectionRefusedError, RuntimeError])
+    def test_auto_falls_back_on_cloud_connection_or_request_failure(
+        self, dual_app, business_embedding, caplog, failure,
+    ):
+        batch, _ = business_embedding
+        local_model = dual_app.config["EMBEDDING_LOCAL_MODEL"]
+
+        def embed(endpoint, texts, **kwargs):
+            if endpoint.mode == "cloud":
+                raise failure("云端失败")
+            return [[0.5] for _ in texts]
+
+        batch.side_effect = embed
+        with dual_app.app_context():
+            assert embedding_client.active_model() == local_model
+            assert [call.args[0].mode for call in batch.call_args_list] == ["cloud", "local"]
+            assert embedding_client.is_available() == (True, "ok")
+            batch.reset_mock()
+            assert embedding_client.embed_texts(["键盘"]) == [[0.5]]
+            assert embedding_client.active_model() == local_model
+        assert batch.call_count == 1
+        assert batch.call_args.args[0].model == local_model
+        assert batch.call_args.args[1] == ["键盘"]
+        assert "回退本地侧车" in caplog.text
+
+    def test_auto_retries_whole_batch_on_local_and_records_effective_model(
+        self, dual_app, business_embedding, monkeypatch,
+    ):
+        batch, _ = business_embedding
+        monkeypatch.setattr(embedding_client, "BATCH_SIZE", 1)
+
+        def embed(endpoint, texts, **kwargs):
+            if endpoint.mode == "local":
+                return [[0.5]]
+            if texts == ["第二批"]:
+                raise RuntimeError("云端请求失败")
+            return [[1.0]]
+
+        batch.side_effect = embed
+        with dual_app.app_context():
+            assert embedding_client.is_available() == (True, "ok")
+            assert embedding_client.active_model() == dual_app.config["EMBEDDING_MODEL"]
+            assert embedding_client.embed_texts(["第一批", "第二批"]) == [[0.5], [0.5]]
+            assert embedding_client.active_model() == dual_app.config["EMBEDDING_LOCAL_MODEL"]
+
+    def test_auto_both_down(self, dual_app, business_embedding):
+        batch, _ = business_embedding
+        batch.side_effect = ConnectionError("端点不可用")
+        with dual_app.app_context():
+            available, reason = embedding_client.is_available()
+            assert not available and reason
+            assert [call.args[0].mode for call in batch.call_args_list] == ["cloud", "local"]
+            with pytest.raises(ConnectionError, match="端点不可用"):
+                embedding_client.embed_texts(["键盘"])
+        assert batch.call_args.args[0].mode == "local"
+
+    def test_auto_incomplete_cloud_configuration_uses_local(self, dual_app, business_embedding):
+        batch, _ = business_embedding
+        dual_app.config["EMBEDDING_API_KEY"] = " "
+        batch.return_value = [[0.5]]
+        with dual_app.app_context():
+            assert embedding_client.is_available() == (True, "ok")
+            assert embedding_client.embed_texts(["键盘"]) == [[0.5]]
+            assert embedding_client.active_model() == dual_app.config["EMBEDDING_LOCAL_MODEL"]
+        assert [call.args[0].mode for call in batch.call_args_list] == ["local", "local"]
+
+    @pytest.mark.parametrize("mode", ["local", "cloud", "auto"])
+    def test_only_selected_endpoint_is_called_when_fallback_is_disabled(
+        self, dual_app, business_embedding, mode,
+    ):
+        batch, tcp = business_embedding
+        dual_app.config.update(EMBEDDING_MODE=mode, EMBEDDING_LOCAL_ENABLED=False)
+        batch.side_effect = ConnectionRefusedError
+        tcp.side_effect = ConnectionRefusedError
+        expected = "local" if mode == "local" else "cloud"
+        with dual_app.app_context():
+            available, _ = embedding_client.is_available()
+            assert available is False
+            with pytest.raises(ConnectionRefusedError):
+                embedding_client.embed_texts(["键盘"])
+        assert all(call.args[0].mode == expected for call in tcp.call_args_list)
+        assert all(call.args[0].mode == expected for call in batch.call_args_list)
+        assert tcp.call_count == int(mode != "auto")
+        assert batch.call_count == embedding_client.RETRIES + 1 + int(mode == "auto")
+
+    def test_auto_fallback_model_is_used_for_mongo_vector_write(
+        self, dual_app, business_embedding, fake_mongo, fake_chroma,
+    ):
+        from types import SimpleNamespace
+
+        from src.services import behavior_service, vector_service
+
+        batch, _ = business_embedding
+        vector = [0.5] * dual_app.config["EMBEDDING_DIM"]
+        product = SimpleNamespace(
+            id=306, title="键盘", description="", condition="good", category=None,
+            category_id=1, price=199.0, school_id=1, campus_id=1, seller_id=2, status="on_sale",
+        )
+
+        def embed(endpoint, texts, **kwargs):
+            if endpoint.mode == "cloud":
+                raise ConnectionRefusedError
+            return [vector]
+
+        batch.side_effect = embed
+        with dual_app.app_context():
+            vector_service.attempt_sync(product)
+
+        # 云端恢复后，基于本地存量向量生成的画像仍应标注本地模型。
+        batch.return_value = [vector]
+        batch.side_effect = None
+        with dual_app.app_context():
+            assert embedding_client.is_available() == (True, "ok")
+            assert embedding_client.active_model() == dual_app.config["EMBEDDING_MODEL"]
+            behavior_service.record_view(3, product)
+
+        doc = fake_mongo["product_vectors"].find_one({"product_id": product.id})
+        profile = fake_mongo["user_profiles"].find_one({"user_id": 3})
+        assert doc["model"] == profile["model"] == dual_app.config["EMBEDDING_LOCAL_MODEL"]
+        assert doc["vector"] == fake_chroma.vectors[str(product.id)] == vector
 
 
 @pytest.fixture()

@@ -476,6 +476,7 @@ try:
                 assert application is app
                 assert kwargs == {"host": app.config["HOST"], "port": 5020,
                                   "debug": app.config["DEBUG"],
+                                  "use_reloader": False,
                                   "allow_unsafe_werkzeug": True}
                 report["run_calls"] += 1
             sio.run = observe_run

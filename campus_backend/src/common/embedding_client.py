@@ -2,15 +2,14 @@
 
 全项目仅本模块（与 system_service 的探活）import openai。与 b0 health
 探活的关系（取舍注明）：探活是「单条真实请求」语义（慢超时、计入延迟、
-如实上报 mode/latency）；本模块是「批量 + 降级」语义（业务调用前快速
-判定、双判定兜底），两者短期并存，不迁移不重构。
+如实上报 mode/latency）；本模块负责批量向量化、端点选择和业务降级。
 
 端点按 ``EMBEDDING_MODE`` 分派（语义与 config.py 一致）：
 
 - ``local``（默认）：本地侧车（``EMBEDDING_LOCAL_BASE_URL`` / ``_MODEL``，
   api_key 用占位值——侧车不校验）；
 - ``cloud``：云端（``EMBEDDING_BASE_URL`` / ``_API_KEY`` / ``_MODEL``）；
-- ``auto``：云端配置齐全则云端优先，否则本地侧车。
+- ``auto``：云端优先，配置缺失、不可达或请求失败时尝试启用的本地侧车。
 """
 
 from __future__ import annotations
@@ -18,9 +17,10 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
+from typing import NamedTuple
 from urllib.parse import urlparse
 
-from flask import current_app
+from flask import current_app, g
 
 # 批量上限（条/次）：超出自动分批（发布单条、rebuild_all 批量共用本入口）
 BATCH_SIZE = 32
@@ -31,6 +31,13 @@ RETRIES = 1
 _PROBE_TIMEOUT_S = 1.0
 
 logger = logging.getLogger(__name__)
+
+
+class _Endpoint(NamedTuple):
+    mode: str
+    base_url: str
+    api_key: str
+    model: str
 
 
 def _is_loopback(base_url: str) -> bool:
@@ -60,113 +67,148 @@ def _is_loopback(base_url: str) -> bool:
     return address.is_loopback
 
 
-def _resolve_endpoint() -> tuple[str, str, str]:
-    """按 EMBEDDING_MODE 返回 (base_url, api_key, model)；需应用上下文。"""
+def _endpoint_mode() -> str:
+    mode = (current_app.config.get("EMBEDDING_MODE") or "local").strip().lower()
+    return mode if mode in {"cloud", "auto"} else "local"
+
+
+def _candidate_endpoints(mode: str) -> list[_Endpoint]:
+    """按与健康探测相同的模式和配置条件筛选端点。"""
     config = current_app.config
-    mode = config.get("EMBEDDING_MODE", "local")
-    if mode == "cloud":
-        return (
-            config["EMBEDDING_BASE_URL"],
-            config["EMBEDDING_API_KEY"],
-            config["EMBEDDING_MODEL"],
+    candidates = []
+    if mode in {"cloud", "auto"}:
+        cloud = _Endpoint(
+            "cloud",
+            (config.get("EMBEDDING_BASE_URL") or "").strip(),
+            (config.get("EMBEDDING_API_KEY") or "").strip(),
+            (config.get("EMBEDDING_MODEL") or "").strip(),
         )
-    if mode == "auto" and all(
-        (config.get(key) or "").strip()
-        for key in ("EMBEDDING_BASE_URL", "EMBEDDING_API_KEY", "EMBEDDING_MODEL")
-    ):
-        return (
-            config["EMBEDDING_BASE_URL"],
-            config["EMBEDDING_API_KEY"],
-            config["EMBEDDING_MODEL"],
+        if cloud.base_url and cloud.api_key and cloud.model:
+            candidates.append(cloud)
+    if mode == "local" or (mode == "auto" and config.get("EMBEDDING_LOCAL_ENABLED")):
+        local = _Endpoint(
+            "local",
+            (config.get("EMBEDDING_LOCAL_BASE_URL") or "").strip(),
+            "local",  # 本地侧车不校验 api_key，但 OpenAI 客户端要求非空
+            (config.get("EMBEDDING_LOCAL_MODEL") or "").strip(),
         )
-    return (
-        config.get("EMBEDDING_LOCAL_BASE_URL", ""),
-        "local",  # 本地侧车不校验 api_key，但 OpenAI 客户端要求非空
-        config.get("EMBEDDING_LOCAL_MODEL", ""),
-    )
+        if local.base_url and local.model:
+            candidates.append(local)
+    return candidates
 
 
-def _embed_batch(base_url: str, api_key: str, model: str, texts: list[str]) -> list[list[float]]:
-    """单批向量化（一次真实请求；超时/重试参数见模块常量）。"""
+def _embed_batch(
+    endpoint: _Endpoint, texts: list[str], *, timeout: float = TIMEOUT_S
+) -> list[list[float]]:
+    """一次真实向量化请求，重试由调用方控制。"""
     from openai import DefaultHttpxClient, OpenAI
 
-    direct = _is_loopback(base_url)
-    http_client = (
-        DefaultHttpxClient(trust_env=False, timeout=TIMEOUT_S) if direct else None
-    )
+    direct = _is_loopback(endpoint.base_url)
+    http_client = DefaultHttpxClient(trust_env=False, timeout=timeout) if direct else None
     try:
-        client = OpenAI(
-            base_url=base_url,
-            api_key=api_key,
-            timeout=TIMEOUT_S,
+        with OpenAI(
+            base_url=endpoint.base_url,
+            api_key=endpoint.api_key,
+            timeout=timeout,
             max_retries=0,  # SDK 内建重试关闭，重试语义由本模块自行控制
             http_client=http_client,
-        )
-        response = client.embeddings.create(input=texts, model=model)
-        return [item.embedding for item in response.data]
+        ) as client:
+            response = client.embeddings.create(input=texts, model=endpoint.model)
+            return [item.embedding for item in response.data]
     finally:
         if http_client is not None:
             http_client.close()
 
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
-    """批量向量化：按 ``BATCH_SIZE`` 自动分批，单批超时 10s 失败重试 1 次。
-
-    任一批最终失败即整体抛异常（调用方按各自语义降级/进重试队列）；
-    返回顺序与输入一致。空输入返回空列表（不发请求）。
-    """
-    if not texts:
-        return []
-    base_url, api_key, model = _resolve_endpoint()
-    if not base_url.strip() or not model.strip():
-        raise ValueError("embedding 端点配置不完整（base_url/model 为空）")
-
+def _embed_at(endpoint: _Endpoint, texts: list[str]) -> list[list[float]]:
     vectors: list[list[float]] = []
     for start in range(0, len(texts), BATCH_SIZE):
         batch = texts[start : start + BATCH_SIZE]
-        last_exc: Exception | None = None
         for attempt in range(RETRIES + 1):
             try:
-                vectors.extend(_embed_batch(base_url, api_key, model, batch))
-                last_exc = None
+                vectors.extend(_embed_batch(endpoint, batch))
                 break
             except Exception as exc:  # noqa: BLE001 - 网络类异常统一重试
-                last_exc = exc
-                if attempt < RETRIES:
-                    logger.warning(
-                        "embedding 请求失败（第 %s 次重试前）: %s", attempt + 1, exc
-                    )
-        if last_exc is not None:
-            raise last_exc
+                if attempt == RETRIES:
+                    raise
+                logger.warning(
+                    "embedding %s 请求失败（第 %s 次重试前）: %s",
+                    endpoint.mode, attempt + 1, type(exc).__name__,
+                )
+    return vectors
+
+
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    """按 ``BATCH_SIZE`` 分批，切换端点时重算整批输入，避免混用模型。"""
+    if not texts:
+        return []
+    candidates = _candidate_endpoints(_endpoint_mode())
+    g.pop("_embedding_endpoint", None)
+    probed = g.pop("_embedding_probe", None)
+    if probed in candidates:
+        # 沿用本次业务的探测结果，避免对刚判定不可用的云端再次等待超时。
+        candidates = candidates[candidates.index(probed) :]
+    if not candidates:
+        raise ValueError("embedding 端点配置不完整或未启用")
+    endpoint, *fallback = candidates
+    try:
+        vectors = _embed_at(endpoint, texts)
+    except Exception as exc:  # noqa: BLE001 - auto 请求失败时回退
+        if not fallback:
+            raise
+        logger.warning("embedding 云端请求失败，回退本地侧车: %s", type(exc).__name__)
+        endpoint = fallback[0]
+        vectors = _embed_at(endpoint, texts)
+    g._embedding_endpoint = endpoint
     return vectors
 
 
 def active_model() -> str:
-    """当前生效的模型名（按 EMBEDDING_MODE 解析；Mongo 文档记录用）。"""
-    return _resolve_endpoint()[2]
+    """返回当前上下文成功执行向量化或探测的模型名。"""
+    mode = _endpoint_mode()
+    if mode == "auto":
+        endpoint = g.get("_embedding_endpoint")
+        if endpoint not in _candidate_endpoints(mode):
+            is_available()
+            endpoint = g.get("_embedding_endpoint")
+        if endpoint is not None:
+            return endpoint.model
+    key = "EMBEDDING_LOCAL_MODEL" if mode == "local" else "EMBEDDING_MODEL"
+    return (current_app.config.get(key) or "").strip()
+
+
+def _probe_tcp(endpoint: _Endpoint) -> None:
+    parsed = urlparse(endpoint.base_url)
+    host, port = parsed.hostname, parsed.port
+    if not host:
+        raise ValueError("embedding 端点缺少主机名")
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    with socket.create_connection((host, port), timeout=_PROBE_TIMEOUT_S):
+        pass
 
 
 def is_available() -> tuple[bool, str]:
-    """快速探测 embedding 端点可用性，``(ok, reason)`` 供降级判定。
-
-    探测语义：配置完整性检查 + 端点 TCP 可达（``_PROBE_TIMEOUT_S``），
-    不发真实向量化请求（与探活的「单条真实请求」语义区分，见模块
-    docstring）。探测通过但真实调用仍可能失败——搜索/推荐的降级判定
-    是 ``is_available`` + 异常**双判定**，异常路径同样落降级。
-    """
-    try:
-        base_url, _api_key, model = _resolve_endpoint()
-    except Exception as exc:  # noqa: BLE001 - 探测吞掉一切异常并如实上报
-        return False, f"embedding 配置读取失败: {exc}"
-    if not base_url.strip() or not model.strip():
-        return False, "embedding 端点配置不完整（base_url/model 为空）"
-    parsed = urlparse(base_url)
-    host, port = parsed.hostname, parsed.port
-    if port is None:
-        port = 443 if parsed.scheme == "https" else 80
-    try:
-        with socket.create_connection((host, port), timeout=_PROBE_TIMEOUT_S):
-            pass
-    except OSError as exc:
-        return False, f"embedding 端点不可达（{host}:{port}）: {exc}"
-    return True, "ok"
+    """固定模式快速探测 TCP。auto 用真实请求选择端点，与健康探测口径一致。"""
+    mode = _endpoint_mode()
+    candidates = _candidate_endpoints(mode)
+    g.pop("_embedding_endpoint", None)
+    g.pop("_embedding_probe", None)
+    reason = "embedding 端点配置不完整或未启用"
+    for endpoint in candidates:
+        try:
+            if mode == "auto":
+                timeout = 5.0 if endpoint.mode == "cloud" else 15.0
+                _embed_batch(endpoint, ["ping"], timeout=timeout)
+            else:
+                _probe_tcp(endpoint)
+        except Exception as exc:  # noqa: BLE001 - 探测失败时尝试下一端点
+            reason = f"embedding {endpoint.mode} 探测失败: {type(exc).__name__}"
+            if endpoint.mode == "cloud" and len(candidates) > 1:
+                logger.warning("%s，回退本地侧车", reason)
+        else:
+            g._embedding_endpoint = endpoint
+            if mode == "auto":
+                g._embedding_probe = endpoint
+            return True, "ok"
+    return False, reason

@@ -82,9 +82,29 @@ class TestSyncProduct:
     ):
         vector_service.sync_product(product)
         calls_after_first = list(fake_embedding.calls)
-        # 同一商品重复同步：文本与 metadata 未变 → 不调 embedding、不重写
+        # 文本、metadata 和模型均未变：复用存量向量补写 Chroma。
         vector_service.sync_product(product)
         assert fake_embedding.calls == calls_after_first
+
+    @pytest.mark.parametrize("invalid", [None, [], "invalid", "non_numeric"])
+    def test_invalid_stored_vector_is_recomputed(
+        self, app, product, fake_mongo, fake_chroma, fake_embedding, invalid,
+    ):
+        vector_service.attempt_sync(product)
+        doc = _mongo(fake_mongo).docs[0]
+        expected = doc["vector"]
+        if invalid is None:
+            del doc["vector"]
+        elif invalid == "non_numeric":
+            doc["vector"] = ["invalid"] * app.config["EMBEDDING_DIM"]
+        else:
+            doc["vector"] = invalid
+
+        vector_service.attempt_sync(product)
+
+        assert len(fake_embedding.calls) == 2
+        assert _mongo(fake_mongo).docs[0]["vector"] == expected
+        assert fake_chroma.vectors[str(product.id)] == expected
 
     def test_text_change_recomputes_and_rewrites(
         self, app, product, fake_mongo, fake_chroma, fake_embedding

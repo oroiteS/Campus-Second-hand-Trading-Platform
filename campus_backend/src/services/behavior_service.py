@@ -101,20 +101,17 @@ def _collections():
     return database["user_behaviors"], database["user_profiles"]
 
 
-def _product_vector(product) -> list[float] | None:
-    """取商品向量：Mongo 权威副本优先，缺失时探测后现场补算（不可得返回 None）。
+def _product_vector(product) -> tuple[list[float], str] | None:
+    """取商品向量和生成模型：Mongo 优先，缺失时探测后现场补算。
 
-    补算前先 ``is_available()`` 快速探测（约 1s 超时）：不可用即跳过
-    补算（流水照记、画像跳过，不报错），避免请求线程内现场 embed（最长
-    约 20s）阻塞详情响应；探测可用但真实调用失败同样跳过（双判定，与
-    search/recommend 降级口径一致）。
+    探测或补算失败时返回 None，保留行为流水并跳过画像更新。
     """
     collection = mongo_client.get_db()["product_vectors"]
     doc = collection.find_one({"product_id": int(product.id)})
     if doc is not None:
         stored = list(doc["vector"])
         if len(stored) == current_app.config["EMBEDDING_DIM"]:
-            return stored
+            return stored, doc.get("model") or embedding_client.active_model()
         # 存量商品向量维度不符（切模型未重建）：不得参与混合，改走现场补算
         logger.error(
             "商品存量向量维度不符，画像改用现场补算 product_id=%s got=%s expect=%s",
@@ -143,7 +140,7 @@ def _product_vector(product) -> list[float] | None:
     if len(vector) != dim:
         logger.error("商品向量补算维度不符，画像更新跳过 product_id=%s", product.id)
         return None
-    return vector
+    return vector, embedding_client.active_model()
 
 
 def _l2_normalize(vector: list[float]) -> list[float]:
@@ -160,11 +157,11 @@ def _update_profile(user_id: int, product, weight: float, action: str) -> None:
     旧画像与新商品向量必须同维且同模型：否则整条丢弃（``new = product_vec``、
     计数归 1）并记 error 日志——混维写库会让 Chroma 查询永久报维度错误。
     """
-    product_vector = _product_vector(product)
-    if product_vector is None:
+    result = _product_vector(product)
+    if result is None:
         return
+    product_vector, model = result
     dim = current_app.config["EMBEDDING_DIM"]
-    model = embedding_client.active_model()
     profiles = _collections()[1]
     profile = profiles.find_one({"user_id": user_id})
     if profile is None:

@@ -124,7 +124,7 @@ def _degraded_random(user, reason: str, exclude_ids: list[int]) -> dict:
     }
 
 
-def _compute(user) -> dict:
+def _compute(user, embedding_status: tuple[bool, str] | None = None) -> dict:
     """缓存未命中路径的完整计算（含降级矩阵与缓存回写）。"""
     # ---- 降级探测：mongo → embedding/chroma（任一不可用 → 全随机 + degraded）----
     own_ids = _own_on_sale_ids(user)  # 自家 on_sale ⊂ 本校 on_sale，随机路径一并排除
@@ -135,16 +135,16 @@ def _compute(user) -> dict:
             "推荐降级 user_id=%s：画像存储异常 %s: %s", user.id, type(exc).__name__, exc
         )
         return _degraded_random(user, PROFILE_STORE_UNAVAILABLE_REASON, own_ids)
+    available, probe_reason = embedding_status or embedding_client.is_available()
+    if not available:
+        logger.warning(
+            "推荐降级 user_id=%s：embedding 探测不可用（%s）", user.id, probe_reason
+        )
+        return _degraded_random(user, EMBEDDING_UNAVAILABLE_REASON, own_ids)
     if user_vector is None:
         # 冷启动：全随机 40（正常路径，无 degraded 标记）
         items = _serialize(_random_feed(user, own_ids))
     else:
-        available, probe_reason = embedding_client.is_available()
-        if not available:
-            logger.warning(
-                "推荐降级 user_id=%s：embedding 探测不可用（%s）", user.id, probe_reason
-            )
-            return _degraded_random(user, EMBEDDING_UNAVAILABLE_REASON, own_ids)
         try:
             recalled = _recall_by_profile(user, user_vector)
         except Exception as exc:  # noqa: BLE001 - Chroma/embedding 真实调用异常
@@ -175,5 +175,8 @@ def home_feed(user, refresh: bool = False) -> dict:
     if not refresh:
         cached = _read_cache(user)
         if cached is not None:
-            return {"items": cached}
+            embedding_status = embedding_client.is_available()
+            if embedding_status[0]:
+                return {"items": cached}
+            return _compute(user, embedding_status)
     return _compute(user)

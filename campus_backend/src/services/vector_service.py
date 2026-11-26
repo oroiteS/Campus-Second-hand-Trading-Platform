@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -94,51 +95,50 @@ def _enqueue_retry(product_id: int) -> None:
 def attempt_sync(product: Product) -> None:
     """严格同步：失败上抛（worker 重放与 rebuild_all 用，便于计数/保龄）。
 
-    流程：模板文本 → text_hash / metadata / model 与 Mongo 存量比对（三者
-    均未变才跳过，不调 embedding）→ embed_texts → Mongo upsert → Chroma
-    upsert。``model`` 纳入判定：同维换模型时旧向量不可复用（S-3）。
+    复用 Mongo 中文本、metadata、模型均匹配的有效向量，其余情况先算向量
+    并写 Mongo。两条路径都 upsert Chroma，补齐 Mongo 成功后的索引缺失。
     """
     text = build_text(product, _category_name(product))
     digest = text_hash(text)
     metadata = _product_metadata(product)
     product_id = int(product.id)
-    model = embedding_client.active_model()
+    dim = current_app.config["EMBEDDING_DIM"]
 
     collection = mongo_client.get_db()["product_vectors"]
-    existing = collection.find_one({"product_id": product_id})
+    existing = collection.find_one({"product_id": product_id}) or {}
+    vector = existing.get("vector")
     if (
-        existing is not None
-        and existing.get("text_hash") == digest
-        and existing.get("metadata") == metadata
-        and existing.get("model") == model
+        existing.get("text_hash") != digest
+        or existing.get("metadata") != metadata
+        or not isinstance(vector, list)
+        or len(vector) != dim
+        or not all(type(value) in (int, float) and math.isfinite(value) for value in vector)
+        or existing.get("model") != embedding_client.active_model()
     ):
-        return  # 文本、metadata 与模型均未变化：跳过（不调 embedding）
+        vector = embedding_client.embed_texts([text])[0]
+        if len(vector) != dim:
+            # 拒写 + error 日志；不进重试队列（重试无法修复维度错误）
+            raise VectorDimMismatch(
+                f"向量维度不符（got {len(vector)}, expect {dim}），拒写 product_id={product_id}"
+            )
 
-    vector = embedding_client.embed_texts([text])[0]
-    dim = current_app.config["EMBEDDING_DIM"]
-    if len(vector) != dim:
-        # 拒写 + error 日志；不进重试队列（重试无法修复维度错误）
-        raise VectorDimMismatch(
-            f"向量维度不符（got {len(vector)}, expect {dim}），拒写 product_id={product_id}"
+        # 先 Mongo（权威副本）后 Chroma（派生索引）
+        collection.update_one(
+            {"product_id": product_id},
+            {
+                "$set": {
+                    "vector": vector,
+                    "dim": len(vector),
+                    "model": embedding_client.active_model(),
+                    "text_hash": digest,
+                    "school_id": int(product.school_id),
+                    "status": product.status,
+                    "metadata": metadata,
+                    "updated_at": now_cst(),
+                }
+            },
+            upsert=True,
         )
-
-    # 先 Mongo（权威副本）后 Chroma（派生索引）
-    collection.update_one(
-        {"product_id": product_id},
-        {
-            "$set": {
-                "vector": vector,
-                "dim": len(vector),
-                "model": model,
-                "text_hash": digest,
-                "school_id": int(product.school_id),
-                "status": product.status,
-                "metadata": metadata,
-                "updated_at": now_cst(),
-            }
-        },
-        upsert=True,
-    )
     chroma_client.get_collection().upsert(
         ids=[str(product_id)],
         embeddings=[vector],
