@@ -172,14 +172,20 @@ class SeedRows:
 
     def __init__(self):
         self.counts = {}
+        self.created_files: set[Path] = set()
 
     def tally(self, model, *, created: bool, count: int = 1) -> None:
         name = model.__tablename__.removeprefix(current_app.config["DB_TABLE_PREFIX"])
         counts = self.counts.setdefault(name, {"created": 0, "skipped": 0})
         counts["created" if created else "skipped"] += count
 
-    def ensure(self, model, key: dict, *, new_fields=None, **fields):
-        row = db.session.execute(db.select(model).filter_by(**key)).scalar_one_or_none()
+    def ensure(self, model, key: dict, *, new_fields=None, allow_duplicates=False, **fields):
+        query = db.select(model).filter_by(**key)
+        if allow_duplicates:
+            # 优先复用最早的匹配行，避免后续同名商品改变既有种子关联。
+            row = db.session.scalars(query.order_by(model.id).limit(1)).first()
+        else:
+            row = db.session.execute(query).scalar_one_or_none()
         created = row is None
         if created:
             if new_fields is not None:
@@ -190,10 +196,15 @@ class SeedRows:
         self.tally(model, created=created)
         return row, created
 
+    def save_png(self, path: str, data: bytes) -> None:
+        created_path = uploads.save_exclusive(path, data)
+        if created_path is not None:
+            self.created_files.add(created_path)
+
     def image(self, owner: User, purpose: str, data: bytes) -> Image:
         digest = hashlib.sha256(data).hexdigest()
         path = f"{purpose}/seed/{digest}.png"
-        uploads.save_exclusive(path, data)
+        self.save_png(path, data)
         image, _ = self.ensure(
             Image,
             {"owner_id": owner.id, "purpose": purpose, "path": path},
@@ -257,6 +268,7 @@ def _seed_product(
 ) -> tuple[Product, bytes]:
     listing, _ = rows.ensure(
         Product, {"seller_id": seller.id, "title": title},
+        allow_duplicates=True,
         school_id=seller.school_id, campus_id=seller.campus_id, category_id=category.id,
         description=description, condition=condition, price=price, original_price=price * 2,
         status=status, created_at=created_at or cst_now(), sold_at=sold_at,
@@ -301,7 +313,7 @@ def _seed_order(
         storage_key = f"order_cover/seed/{order_no}/{digest}.png"
         existing_cover = db.session.get(OrderCover, order.id)
         if existing_cover is None or existing_cover.storage_key == storage_key:
-            uploads.save_exclusive(storage_key, cover)
+            rows.save_png(storage_key, cover)
         rows.ensure(
             OrderCover, {"order_id": order.id}, storage_key=storage_key,
             mime=PNG_MIME, size_bytes=len(cover), sha256=digest, created_at=created_at,
@@ -416,6 +428,7 @@ def _seed_chats(rows: SeedRows, groups: list[list[User]], now: datetime) -> None
                 ChatMessage,
                 {"conversation_id": conversation.id, "sender_id": sender.id,
                  "content_type": kind, "content": content},
+                allow_duplicates=True,
                 receiver_id=receiver.id, created_at=sent_at,
                 read_at=sent_at + timedelta(minutes=1) if position < 8 else None,
             )
@@ -449,6 +462,11 @@ def seed(*, skip_vectors: bool = False) -> dict:
         db.session.commit()
     except Exception:
         db.session.rollback()
+        for path in rows.created_files:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                current_app.logger.exception("播种回滚后无法清理新建文件 %s", path)
         raise
 
     vector_started = time.perf_counter()

@@ -4,11 +4,18 @@ import hashlib
 import struct
 import zlib
 from collections import Counter
+from io import BytesIO
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from werkzeug.datastructures import FileStorage
 
 from scripts import seed_data
-from src.common import security, uploads
+from src import app as app_module
+from src.common import chroma_client, file_coordination, security, uploads
+from src.common.chroma_client import delete_collection as real_delete_collection
 from src.model import (
     PRODUCT_CONDITIONS,
     AuthApplication,
@@ -28,6 +35,7 @@ from src.model import (
     cst_now,
     db,
 )
+from src.services import conversation_service, product_service, upload_service
 
 
 def _all(model):
@@ -163,10 +171,86 @@ def test_seed_data_and_replay(
     )
     assert response.status_code == 200 and response.mimetype == "image/png"
 
+    message = next(item for item in messages if item.content_type == "text")
+    repeated = conversation_service.send_message(message.sender_id, message.conversation_id, {
+        "client_msg_id": "user-repeated-message",
+        "content_type": "text",
+        "content": message.content,
+    })["message"]
+    listing = next(item for item in products if item.status == "on_sale")
+    seller = db.session.get(User, listing.seller_id)
+    upload = FileStorage(
+        BytesIO(seed_data._placeholder("user-product", 0)),
+        filename="UserCover.png",
+        content_type="image/png",
+    )
+    cover = upload_service.save_user_image(seller, upload, "product")
+    duplicate = product_service.create(seller, {
+        "title": listing.title,
+        "description": "用户单独发布的同名商品",
+        "price": "42.00",
+        "condition": listing.condition,
+        "category_id": listing.category_id,
+        "image_ids": [cover.id],
+    })
+    product_ids = {item.id for item in products} | {duplicate.id}
+    message_ids = {item.id for item in messages} | {repeated["id"]}
+
     second = seed_data.seed(skip_vectors=True)
     assert second["vectors"] is None
     assert second["tables"] == {
         table: {"created": 0, "skipped": value["created"]}
         for table, value in first["tables"].items()
     }
-    assert len(fake_chroma.vectors) == 300
+    assert {item.id for item in _all(Product)} == product_ids
+    assert {item.id for item in _all(ChatMessage)} == message_ids
+    assert duplicate.description == "用户单独发布的同名商品"
+    assert [item.image_id for item in duplicate.product_images] == [cover.id]
+    assert db.session.get(ChatMessage, repeated["id"]).content == message.content
+    assert db.session.get(Conversation, message.conversation_id).last_message_id == repeated["id"]
+
+
+def test_seed_rollback_removes_only_files_created_this_run(app, db_create_all, monkeypatch):
+    upload_dir = Path(app.config["UPLOAD_DIR"])
+    png = seed_data._placeholder("xinghai04", 0, student_card=True)
+    shared_path = upload_dir / "student_card/seed" / f"{hashlib.sha256(png).hexdigest()}.png"
+    shared_path.parent.mkdir(parents=True)
+    shared_path.write_bytes(png)
+    seed_chats = seed_data._seed_chats
+
+    def fail_after_chats(*args):
+        seed_chats(*args)
+        assert len(list(upload_dir.rglob("*.png"))) > 1
+        assert {p.relative_to(upload_dir).parts[0] for p in upload_dir.rglob("*.png")} == {
+            "student_card", "product", "order_cover", "image_message",
+        }
+        raise RuntimeError("模拟播种中途失败")
+
+    monkeypatch.setattr(seed_data, "_seed_chats", fail_after_chats)
+    with pytest.raises(RuntimeError, match="播种中途失败"):
+        seed_data.seed(skip_vectors=True)
+
+    assert all(not _all(model) for model in (User, Product, Image, OrderCover, ChatMessage))
+    assert list(upload_dir.rglob("*.png")) == [shared_path]
+    assert shared_path.read_bytes() == png
+
+
+def test_seed_cli_propagates_chroma_delete_failure(app, db_create_all, monkeypatch, capsys):
+    def fail_delete(name):
+        raise ConnectionError("Chroma connection lost while deleting collection")
+
+    client = SimpleNamespace(delete_collection=fail_delete)
+    monkeypatch.setattr(chroma_client, "_ensure_client", lambda: (client, ("host", 8000, "")))
+    monkeypatch.setattr(chroma_client, "delete_collection", real_delete_collection)
+    monkeypatch.setattr(seed_data.vector_service, "attempt_sync",
+                        lambda product: pytest.fail("集合删除失败后仍在同步"))
+    monkeypatch.setattr(seed_data, "get_config_class",
+                        lambda: SimpleNamespace(UPLOAD_DIR=app.config["UPLOAD_DIR"]))
+    monkeypatch.setattr(file_coordination, "acquire_single_instance_lock", lambda path: object())
+    monkeypatch.setattr(app_module, "create_maintenance_app", lambda lease, config: app)
+
+    with pytest.raises(ConnectionError, match="connection lost"):
+        seed_data.main([])
+
+    assert "synced" not in capsys.readouterr().out
+    assert len(_all(Product)) == 300  # 向量阶段失败时关系事务已提交。

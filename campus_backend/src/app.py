@@ -14,7 +14,7 @@ from src.common.auth import inject_scope, register_jwt_hooks
 from src.common.errors import ApiError, ErrorCode, map_http_status
 from src.common.xlsx_guard import initialize_import_runtime
 from src.config import get_config_class, validate_config
-from src.model import db
+from src.model import db, prefix
 
 # v2.3 §链.8：五个已有订单写入口的 endpoint 名（蓝图.视图函数）——按已
 # 匹配的 method + endpoint 判别，**不凭 URL 子串或共享 code 推断**。
@@ -33,7 +33,7 @@ _BUSY_MESSAGE = "系统繁忙，请稍后重试"  # 契约 0.6.0 逐字（创建
 
 def _configured_app(config_object: object) -> Flask:
     app = Flask(__name__)
-    source = config_object or get_config_class()
+    source = get_config_class() if config_object is None else config_object
     app.config.from_object(source)
     validate_config(source, app.config)
     initialize_import_runtime(app.config)
@@ -52,7 +52,7 @@ def create_app(config_object: object = None) -> Flask:
     # 扩展初始化（db 实例来自 model.py，此处仅 init_app；
     # Alembic 版本表同样带 DB_TABLE_PREFIX 前缀，随 worktree 隔离）
     db.init_app(app)
-    Migrate().init_app(app, db, version_table=f"{app.config['DB_TABLE_PREFIX']}alembic_version")
+    Migrate().init_app(app, db, version_table=prefix("alembic_version"))
     origins = app.config["CORS_ORIGINS"]
     # Flask-CORS 会将带方括号的字符串（例如 IPv6 origin）视为正则。
     rest_origins = [

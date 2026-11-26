@@ -1,7 +1,6 @@
 """集中定义全部配置项——全项目唯一读取环境变量的地方。
 
-运行期从 ``app.config`` 取值。ORM 在声明表名时通过本模块获取前缀，
-此时尚未创建应用上下文。
+运行期从 ``app.config`` 取值。包入口在声明 ORM 表名前注入这里的前缀。
 
 变量清单对齐项目规范「配置管理」；worktree 隔离参数（表前缀 / 独立
 Mongo 库 / Redis 库基址 / Chroma 集合后缀）同样经环境变量注入。
@@ -28,11 +27,6 @@ load_dotenv(BASE_DIR / ".env", override=False)
 def _env_str(key: str, default: str = "") -> str:
     value = os.getenv(key)
     return default if value is None else value
-
-
-def get_table_prefix() -> str:
-    """在应用上下文建立前向 ORM 和迁移提供表名前缀。"""
-    return _env_str("DB_TABLE_PREFIX")
 
 
 def _strip_inline_comment(raw: str) -> str:
@@ -195,7 +189,7 @@ class Config:
     SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True, "pool_recycle": 3600}
 
     # ---- worktree 表前缀（业务表与 Alembic 版本表共用）----
-    DB_TABLE_PREFIX = get_table_prefix()
+    DB_TABLE_PREFIX = _env_str("DB_TABLE_PREFIX")
 
     # ---- MongoDB ----
     # 默认值只指向本机（无认证、无 authSource 歧义）；库名由 MONGO_DB 决定。
@@ -296,14 +290,19 @@ class TestingConfig(Config):
 
 
 def validate_config(config_object: object, config: dict) -> None:
-    if isinstance(config_object, type) and issubclass(config_object, ProdConfig):
-        origins = config["CORS_ORIGINS"]
-        if not isinstance(origins, (list, tuple)) or not origins or not all(
-            isinstance(origin, str) and _is_http_origin(origin) for origin in origins
-        ):
-            raise ValueError("生产环境 CORS_ORIGINS 必须配置显式 HTTP(S) origin 白名单")
-        if len(config["SECRET_KEY"].encode("utf-8")) < 32:
-            raise ValueError("生产环境 SECRET_KEY 至少需要 32 字节（UTF-8）")
+    config_class = config_object if isinstance(config_object, type) else type(config_object)
+    if not issubclass(config_class, ProdConfig):
+        return
+    origins = config["CORS_ORIGINS"]
+    if not isinstance(origins, (list, tuple)) or not origins or not all(
+        isinstance(origin, str) and _is_http_origin(origin) for origin in origins
+    ):
+        raise ValueError("生产环境 CORS_ORIGINS 必须配置显式 HTTP(S) origin 白名单")
+    secret = config["SECRET_KEY"]
+    if secret == "replace-this-example-with-a-random-secret":
+        raise ValueError("生产环境 SECRET_KEY 不能使用 .env.example 中的示例值")
+    if not isinstance(secret, str) or len(secret.encode("utf-8")) < 32:
+        raise ValueError("生产环境 SECRET_KEY 至少需要 32 字节（UTF-8）")
 
 
 def get_config_class() -> type[Config]:

@@ -15,6 +15,7 @@ v2.3 C（文件协调）：落盘接统一路径锁注册表——哈希同名�
 
 import hashlib
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from flask import current_app
@@ -87,12 +88,11 @@ def _file_error(reason: str) -> ApiError:
     return ApiError(ErrorCode.VALIDATION_ERROR, data={"fields": {"file": reason}})
 
 
-def save_exclusive(rel_path: str, data: bytes) -> None:
+def save_exclusive(rel_path: str, data: bytes) -> Path | None:
     """规范路径独占落盘（注册表锁内；同哈希复用前核验字节一致）。
 
     绝不截断覆盖：目标已存在 → 读回比对 sha256，一致复用、不一致拒绝
-    （磁盘内容被外部改写属异常，不停写面）。临时文件失败清理由本函数
-    承担（仅清理本次确认独占创建的临时文件）。
+    （磁盘内容被外部改写属异常）。返回本次独占创建的规范路径，复用时返回 None。
     """
     upload_dir = current_app.config["UPLOAD_DIR"]
     abs_path = file_coordination.canonical_upload_path(upload_dir, rel_path)
@@ -101,12 +101,13 @@ def save_exclusive(rel_path: str, data: bytes) -> None:
         abs_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             file_coordination.exclusive_write(abs_path, data)
-            return
+            return abs_path
         except FileExistsError:
             pass  # 同哈希并发已写：读回核验后复用
         existing = abs_path.read_bytes()
         if hashlib.sha256(existing).hexdigest() != hashlib.sha256(data).hexdigest():
             raise _file_error("文件内容校验失败，请重试")
+    return None
 
 
 def validate_and_save(file_storage: "FileStorage | None", purpose: str) -> Image:

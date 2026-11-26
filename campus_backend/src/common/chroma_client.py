@@ -64,15 +64,15 @@ def get_collection() -> Any:
 def delete_collection() -> None:
     """删除商品向量集合（rebuild_all 重建与收尾清理用）。
 
-    不依赖「此前是否已建过连接」——先确保 client 就绪再删，避免全新进程
-    调 rebuild 时静默 no-op（集合没删 → 旧 id 残留占召回位）。集合不存在 /
-    删除失败一律收敛为 warning，不阻断重建。
+    首次调用也会建立连接。只有集合不存在时可以继续重建。
     """
     global _collection
+    from chromadb.errors import NotFoundError
+
+    client, signature = _ensure_client()
     try:
-        client, signature = _ensure_client()
         client.delete_collection(name=_collection_name(signature[2]))
-    except Exception as exc:  # noqa: BLE001 - 删除失败不阻断重建
-        logger.warning("Chroma 集合删除失败（按不存在处理，继续重建）: %s", exc)
+    except NotFoundError:
+        logger.info("Chroma 集合尚不存在: %s", _collection_name(signature[2]))
     finally:
         _collection = None

@@ -5,7 +5,8 @@ import runpy
 import pytest
 
 from src import config
-from src.app import create_app
+from src.app import create_app, create_maintenance_app
+from src.common import file_coordination
 from src.common.socketio import socketio
 from tests.conftest import TestConfig as FixtureConfig
 
@@ -69,6 +70,45 @@ def test_production_rejects_short_utf8_secret(secret):
 
     with pytest.raises(ValueError, match="SECRET_KEY"):
         create_app(Production)
+
+
+@pytest.mark.parametrize("factory", [create_app, create_maintenance_app])
+@pytest.mark.parametrize("as_instance", [False, True], ids=["class", "instance"])
+@pytest.mark.parametrize("invalid", [None, "CORS_ORIGINS", "SECRET_KEY", "example"])
+def test_production_validation_for_both_factories(monkeypatch, tmp_path, factory,
+                                                  as_instance, invalid):
+    origins = ["https://campus.example.com"]
+    secret = FixtureConfig.SECRET_KEY
+    if invalid == "CORS_ORIGINS":
+        origins = []
+    if invalid == "SECRET_KEY":
+        secret = "密" * 10
+    if invalid == "example":
+        example = (config.BASE_DIR / ".env.example").read_text(encoding="utf-8")
+        secret = next(line.removeprefix("SECRET_KEY=") for line in example.splitlines()
+                      if line.startswith("SECRET_KEY="))
+
+    class Production(config.ProdConfig, FixtureConfig):
+        CORS_ORIGINS = origins
+        SECRET_KEY = secret
+        UPLOAD_DIR = str(tmp_path)
+
+    source = Production() if as_instance else Production
+    args = ()
+    if factory is create_maintenance_app:
+        # 独占锁的行为在 test_p2_audit_script.py 独立覆盖。
+        monkeypatch.setattr(file_coordination, "validate_single_instance_lease",
+                            lambda lease, path: path)
+        args = (object(),)
+
+    if invalid is None:
+        app = factory(*args, source)
+        assert app.config["SECRET_KEY"] == secret
+        assert app.config["CORS_ORIGINS"] == origins
+    else:
+        match = "SECRET_KEY.*示例值" if invalid == "example" else invalid
+        with pytest.raises(ValueError, match=match):
+            factory(*args, source)
 
 
 def test_rest_and_websocket_use_the_same_origin_list(monkeypatch):

@@ -209,7 +209,7 @@ def remove_product(product_id: int) -> None:
 def rebuild_all() -> dict:
     """以 MySQL 为准全量重建（b6 种子脚本与 Chroma 损坏重建降级预案）。
 
-    清空 Chroma 集合与 Mongo ``product_vectors`` 后逐件严格同步；单件
+    清空 Chroma 集合与 Mongo ``product_vectors`` 后逐件严格同步。清空失败直接上抛；单件
     失败计数并进重试队列，不中断整体。返回 ``{"total", "synced", "failed"}``。
     """
     products = list(
@@ -218,8 +218,8 @@ def rebuild_all() -> dict:
         ).scalars()
     )
     total = len(products)
-    mongo_client.get_db()["product_vectors"].delete_many({})
     chroma_client.delete_collection()
+    mongo_client.get_db()["product_vectors"].delete_many({})
     synced = failed = 0
     for product in products:
         try:
