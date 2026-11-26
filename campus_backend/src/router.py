@@ -43,7 +43,7 @@ def register_routes(app: Flask) -> None:
     app.register_blueprint(orders.bp, url_prefix="/api/orders")
     # b4 聊天域（conversations 4 接口）
     app.register_blueprint(conversations.bp, url_prefix="/api/conversations")
-    # b5 管理域（admin_bp：15 operation / 13 route rule，全部 admin_required）
+    # b5 管理域（admin_bp：18 operation / 16 route rule，全部 admin_required）
     app.register_blueprint(admin.bp, url_prefix="/api/admin")
     # Swagger UI 蓝图自带 url_prefix=/api/docs（静态资源路由挂在其下）
     app.register_blueprint(create_swagger_ui_blueprint())

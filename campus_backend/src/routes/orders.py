@@ -24,6 +24,13 @@ from src.services import order_service, review_service
 
 bp = Blueprint("orders", __name__)
 
+
+@bp.after_request
+def _private_response(response):
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
 # 非有限 JSON 常量哨兵（NaN/Infinity/-Infinity）：保真解析不落 float，
 # expected_price 位置按类型错处理，其余字段按各自类型校验拒绝
 _NON_FINITE = object()
@@ -138,9 +145,7 @@ def pay_status(order_id: int):
 
     轮询副作用接口：no-store 保证前端 1s × 10 次轮询每次都拿到最新推进态。
     """
-    body, status = responses.success(order_service.pay_status(g.current_user, order_id))
-    body.headers["Cache-Control"] = "no-store"
-    return body, status
+    return responses.success(order_service.pay_status(g.current_user, order_id))
 
 
 @bp.post("/<int:order_id>/complete")

@@ -192,6 +192,8 @@ class TestAvatarPolicy:
     ):
         seller, other = pair
         image = _image(seller["id"], "avatar")
+        _user(seller["id"]).avatar_image_id = image.id
+        db.session.commit()
         res = client.get(
             f"/api/images/{image.id}", headers=make_auth_header(other["id"])
         )

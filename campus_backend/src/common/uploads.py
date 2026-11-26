@@ -145,7 +145,7 @@ def validate_and_save(file_storage: "FileStorage | None", purpose: str) -> Image
     # 半边）；模型列默认 unknown 仅服务存量旧图（迁移 server_default 同），
     # 不得作为新上传值——在此定义点显式写，三个调用方（商品图/聊天图上
     # 传、avatar、student_card）统一生效；绑定资格不检查本字段（绑定事
-    # 务 unused/unknown → consumed），avatar/student_card 读取路径亦不读。
+    # 务 unused/unknown → consumed）。
     return Image(
         path=rel_path,
         mime=expected_mime,

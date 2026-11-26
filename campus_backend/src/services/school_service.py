@@ -79,32 +79,6 @@ def _school_manage_item(school: School) -> dict:
     }
 
 
-def _unique_school_conflict(exc: Exception) -> ApiError:
-    """学校名唯一冲突识别（判别同导入 §3.6 双方言规则，不复用用户域映射）。
-
-    - MySQL：仅接受 driver 错误号 1062 且末尾 ``for key '<表>.<约束>'`` 提取
-      后与 ``name`` 或精确运行时完整表名 ``<DB_TABLE_PREFIX>schools.name``
-      比较；
-    - SQLite：精确比较实际表名+列名。
-    未识别冲突维持 9003 兜底（学校名唯一是唯一约束面）。
-    """
-    orig = getattr(exc, "orig", None)
-    text = str(orig) if orig is not None else str(exc)
-    full_table = f"{prefix('schools')}.name"
-    lowered = text.lower()
-    if "1062" in lowered or "duplicate entry" in lowered:
-        # 末尾 for key '<...>' 提取：仅精确键名命中才判重名
-        match = re.search(r"for key '([^']+)'", text)
-        if match and (match.group(1).endswith(".name") or match.group(1) == full_table):
-            return ApiError(ErrorCode.CONFLICT)
-    if "unique constraint failed" in lowered:
-        # SQLite：精确比较实际表名+列名
-        for token in lowered.split(":")[-1].split(","):
-            if token.strip() == full_table.lower():
-                return ApiError(ErrorCode.CONFLICT)
-    return ApiError(ErrorCode.CONFLICT)
-
-
 def _school_name_taken(name: str, school_id: int) -> bool:
     return db.session.query(School.id).filter(
         School.name == name, School.id != school_id
@@ -264,46 +238,35 @@ def admin_create_school(operator: User, payload: dict) -> dict:
         status=base["status"] or "enabled",
     )
     db.session.add(school)
-    db.session.flush()
-    for campus in campuses:
-        db.session.add(Campus(school_id=school.id, name=campus["name"], status=campus["status"]))
-    admin_log_service.record_admin_log(
-        operator, "school", school.id, f"学校 {school.name}", "school_create"
-    )
     try:
+        db.session.flush()
+        for campus in campuses:
+            db.session.add(
+                Campus(school_id=school.id, name=campus["name"], status=campus["status"])
+            )
+        admin_log_service.record_admin_log(
+            operator, "school", school.id, f"学校 {school.name}", "school_create"
+        )
         db.session.commit()
     except IntegrityError as exc:
         db.session.rollback()
-        raise _unique_school_conflict(exc) from None
+        if _is_school_name_conflict(exc):
+            raise ApiError(ErrorCode.CONFLICT) from None
+        raise
     return _school_manage_item(school)
 
 
 def _apply_campus_set(
-    school: School, campuses: list[dict], fields: dict, *, delete_missing: bool = True
-) -> tuple[int, set[int]]:
-    """校区集合替换：带 id 更新/保留、不带新建、缺失既有 id 删除。
-
-    删除前核引用（users/auth_applications/products 任一引用 → 9003）；
-    ``true→false`` 关多校区场景传 ``delete_missing=False``——被删校区的
-    三表迁移先行、迁移完成后由关闭分支统一删除（避免迁移前误判被引用）。
-    返回 (被删除校区数, 改名校区 id 集合)——后者供改名联动展示名重算
-    （recalc_targets）。id 归属校验（须属该校）在此处完成。
-    """
-    existing = {campus.id: campus for campus in school.campuses}
+    school_id: int, existing: dict[int, Campus], campuses: list[dict]
+) -> set[int]:
+    """替换已锁定且校验归属的校区集合，返回需要联动重算的改名校区。"""
     submitted_ids = {item["id"] for item in campuses if "id" in item}
-    for raw_id in submitted_ids:
-        if raw_id not in existing:
-            fields["campuses"] = "校区 id 须属于该校"
-            raise _fields_error(fields)
-    removed = 0
     renamed_ids: set[int] = set()
-    if delete_missing:
-        for campus_id, campus in existing.items():
-            if campus_id not in submitted_ids:
-                if _campus_referenced(campus_id):
-                    raise ApiError(ErrorCode.CONFLICT)  # 删除被引用校区 → 9003
-                db.session.delete(campus)
-                removed += 1
+    for campus_id in existing.keys() - submitted_ids:
+        if _campus_referenced(campus_id):
+            raise ApiError(ErrorCode.CONFLICT)
+    for campus_id in existing.keys() - submitted_ids:
+        db.session.delete(existing[campus_id])
     for item in campuses:
         if "id" in item:
             campus = existing[item["id"]]
@@ -313,9 +276,9 @@ def _apply_campus_set(
             campus.status = item["status"]
         else:
             db.session.add(
-                Campus(school_id=school.id, name=item["name"], status=item["status"])
+                Campus(school_id=school_id, name=item["name"], status=item["status"])
             )
-    return removed, renamed_ids
+    return renamed_ids
 
 
 def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
@@ -330,9 +293,18 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
       有其他合法更改不因此拒绝；
     - 学校/校区改名按认证态联动重算受影响用户。
     """
-    school = db.session.get(School, school_id)
+    # 同校写入统一先锁学校，再按主键锁校区并刷新已有 ORM 对象。
+    school = db.session.get(School, school_id, with_for_update=True, populate_existing=True)
     if school is None:
         raise ApiError(ErrorCode.NOT_FOUND)
+    campuses = db.session.scalars(
+        db.select(Campus)
+        .where(Campus.school_id == school_id)
+        .order_by(Campus.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    existing = {campus.id: campus for campus in campuses}
     fields: dict[str, str] = {}
     base = _validate_school_base(payload, fields)
     campuses_in = payload.get("campuses")
@@ -367,9 +339,8 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
                 {"merge_campus_id": "请选择本次提交的保留校区"}
             )
         if (
-            not isinstance(merge_campus_id, int)
-            or db.session.get(Campus, merge_campus_id) is None
-            or db.session.get(Campus, merge_campus_id).school_id != school.id
+            type(merge_campus_id) is not int
+            or merge_campus_id not in existing
         ):
             fields["merge_campus_id"] = "保留校区须属于该校"
         campus_items = _validate_campus_items(campuses_in, allow_ids=True, fields=fields)
@@ -377,19 +348,26 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
             item.get("id") for item in campus_items
         }:
             fields["merge_campus_id"] = "请选择本次提交的保留校区"
-    elif campuses_in is not None:
-        campus_items = _validate_campus_items(campuses_in, allow_ids=True, fields=fields)
+    else:
+        if merge_campus_id is not None:
+            fields["merge_campus_id"] = "仅关闭多校区时接受 merge_campus_id"
+        if campuses_in is not None:
+            campus_items = _validate_campus_items(campuses_in, allow_ids=True, fields=fields)
+            if len(campus_items) > 1:
+                fields["campuses"] = "单校区学校最多保留一个校区"
     if fields:
         raise _fields_error(fields)
 
     # 校区归属属于字段校验，必须先于名称冲突；避免先修改学校触发 autoflush。
-    if campuses_submitted:
-        existing_ids = {campus.id for campus in school.campuses}
-        if any(item.get("id") not in existing_ids for item in campus_items if "id" in item):
-            raise _fields_error({"campuses": "校区 id 须属于该校"})
+    submitted_ids = {item["id"] for item in campus_items if "id" in item}
+    if submitted_ids - existing.keys():
+        raise _fields_error({"campuses": "校区 id 须属于该校"})
 
     if name_changed and _school_name_taken(base["name"], school.id):
         raise ApiError(ErrorCode.CONFLICT)
+
+    if campuses_submitted and not old_multi and existing.keys() - submitted_ids:
+        raise ApiError(ErrorCode.CONFLICT)  # 原单校区保留既有校区 ID
 
     # ---- 重复停用判定：仅重复停用且无其他变化 → 9003 ----
     other_changes = name_changed or old_multi != new_multi or campuses_submitted
@@ -401,7 +379,7 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
         raise ApiError(ErrorCode.CONFLICT)  # 仅重复停用
 
     # ---- 落库（同一事务：学校/校区/迁移/重算/日志）----
-    keep_campus_id = merge_campus_id if new_multi is False and old_multi is True else None
+    keep_campus_id = merge_campus_id if closing else None
     school.name = base["name"]
     if name_changed:
         # 唯一键是并发竞争的最终裁判；在其他变更之前 flush，覆盖 autoflush。
@@ -417,19 +395,16 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
         school.status = base["status"]
     renamed_campus_ids: set[int] = set()
     if campuses_submitted and not closing:
-        _, renamed_campus_ids = _apply_campus_set(school, campus_items, fields)
-    elif closing:
-        # 关多校区：保留校区随集合更新/保留，其余校区**先迁移后删除**
-        _, renamed_campus_ids = _apply_campus_set(
-            school, campus_items, fields, delete_missing=False
-        )
+        renamed_campus_ids = _apply_campus_set(school_id, existing, campus_items)
 
     if closing:
+        kept = existing[keep_campus_id]
+        retained_item = next(item for item in campus_items if item.get("id") == keep_campus_id)
+        kept.name = retained_item["name"]
+        kept.status = retained_item["status"]
         # 三表迁移：users / auth_applications / products 指向被删校区的
         # campus_id 全部并至保留校区；原 NULL 保持；FK 无悬挂
-        other_ids = [
-            campus.id for campus in school.campuses if campus.id != keep_campus_id
-        ]
+        other_ids = existing.keys() - {keep_campus_id}
         if other_ids:
             for model_name, model in (
                 ("users", User),
@@ -444,9 +419,7 @@ def admin_update_school(operator: User, school_id: int, payload: dict) -> dict:
                 migrated_counts[model_name] = result.rowcount
             # 删除其余校区（迁移后无引用）
             for campus_id in other_ids:
-                campus = db.session.get(Campus, campus_id)
-                if campus is not None:
-                    db.session.delete(campus)
+                db.session.delete(existing[campus_id])
 
     # 重算（关多校区 / 重开 false→true / 学校改名均触发；改名失败注入测试
     # 断言整体回滚）

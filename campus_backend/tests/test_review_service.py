@@ -43,15 +43,19 @@ def _user(user_id: int):
 
 class TestReviewCreate:
     def test_review_success_credit_score_and_item_shape(
-        self, db_create_all, school_fixtures, user_factory, category_fixtures,
-        product_factory,
+        self, client, db_create_all, school_fixtures, user_factory, category_fixtures,
+        product_factory, make_auth_header,
     ):
         seller, buyer, product, order = _completed_order(
             db_create_all, school_fixtures, user_factory, category_fixtures, product_factory
         )
-        item = review_service.create(
-            _user(buyer["id"]), order.id, {"rating": 4, "content": "不错"}
+        response = client.post(
+            f"/api/orders/{order.id}/review", headers=make_auth_header(buyer["id"]),
+            json={"rating": 4, "content": "不错"},
         )
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "private, no-store"
+        item = response.get_json()["data"]
         # v2.3 OrderReview 精确七键（无 product_id；reviewer 恒「买家」）
         assert set(item) == {
             "id", "order_id", "rating", "content", "reviewer",

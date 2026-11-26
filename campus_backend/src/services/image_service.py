@@ -10,24 +10,20 @@ student_card/image_message 五类逐类；多引用取授权并集；preview_sta
 
 import hashlib
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from flask import current_app
 
 from src.common import file_coordination
 from src.common.errors import ApiError, ErrorCode
-from src.model import Image, db
-
-if TYPE_CHECKING:
-    from src.model import User
+from src.model import Image, User, db
 
 
 def get_with_access_check(image_id: int, current_user: "User") -> Image:
     """按 id 取图并做访问控制（v2.3 A.5：按用途 + **真实关联**独立授权）。
 
     - ``student_card``：仅上传者本人与管理员（现状保持，不扩大）；
-    - ``avatar``：本人可读（含未认证）；他人按主页/业务资源作用域（owner
-      同校学生可读；管理员按用户管理能力跨校）；
+    - ``avatar``：本人可读（含未认证）；其他学生须已认证、同校且头像仍被
+      引用；管理员可跨校管理，未绑定的新图仅上传者预览；
     - ``product``：owner 本人 unused 独立预览（须本人 approved）；或存在
       至少一个按请求者学校及状态/角色独立可见的关联商品（多关联取授权
       并集，逐个执行完整校验）；管理员保留原商品管理能力；不得仅因旧订
@@ -53,17 +49,21 @@ def get_with_access_check(image_id: int, current_user: "User") -> Image:
         return image
 
     if image.purpose == "avatar":
-        if is_owner or is_admin:
+        if is_owner:
             return image
-        from src.model import User
-
-        owner = db.session.get(User, image.owner_id)
-        if (
-            owner is not None
-            and current_user.role == "student"
-            and owner.school_id == current_user.school_id
-        ):
-            return image  # 主页/业务资源同校作用域
+        if is_admin and image.preview_state != "unused":
+            return image
+        reference = db.select(User.id).where(User.avatar_image_id == image.id)
+        if not is_admin:
+            if (
+                current_user.role != "student"
+                or current_user.auth_status != "approved"
+                or current_user.school_id is None
+            ):
+                raise ApiError(ErrorCode.NOT_FOUND)
+            reference = reference.where(User.school_id == current_user.school_id)
+        if db.session.scalar(reference.limit(1)) is not None:
+            return image
         raise ApiError(ErrorCode.NOT_FOUND)
 
     if image.purpose == "product":

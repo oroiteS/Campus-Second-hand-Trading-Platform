@@ -12,6 +12,39 @@ from tests.test_products import _verified
 
 ORDERS_URL = "/api/orders"
 
+
+@pytest.mark.parametrize(
+    ("method", "suffix"),
+    [
+        ("GET", ""), ("POST", ""), ("GET", "/999999"),
+        ("POST", "/999999/pay-intent"), ("GET", "/999999/pay-status"),
+        ("POST", "/999999/complete"), ("POST", "/999999/cancel"),
+        ("POST", "/999999/review"),
+    ],
+)
+def test_order_errors_are_not_cached(
+    client, user_factory, approved_user, make_auth_header, method, suffix,
+):
+    path = ORDERS_URL + suffix
+    payload = {"product_id": 999999, "expected_price": 1, "rating": 5}
+    anonymous = client.open(path, method=method, json=payload)
+    assert (anonymous.status_code, anonymous.get_json()["code"]) == (401, 1001)
+    assert anonymous.headers["Cache-Control"] == "private, no-store"
+
+    unverified = client.open(
+        path, method=method, json=payload, headers=make_auth_header(user_factory()["id"]),
+    )
+    assert (unverified.status_code, unverified.get_json()["code"]) == (403, 1004)
+    assert unverified.headers["Cache-Control"] == "private, no-store"
+
+    if suffix or method == "POST":
+        missing = client.open(
+            path, method=method, json=payload, headers=make_auth_header(approved_user["id"]),
+        )
+        assert (missing.status_code, missing.get_json()["code"]) == (404, 9002)
+        assert missing.headers["Cache-Control"] == "private, no-store"
+
+
 def _buy_payload(product, **extra):
     """v2.3 下单必带 expected_price（取商品当前价；变价负例显式传 expected）。"""
     payload = {"product_id": product.id, "expected_price": float(product.price)}
@@ -62,6 +95,7 @@ class TestCreateOrder:
             json=_buy_payload(product, deal_place="北门", buyer_remark="周末"),
         )
         assert res.status_code == 200
+        assert res.headers["Cache-Control"] == "private, no-store"
         data = res.get_json()["data"]
         assert data["status"] == "pending_payment"
         assert data["amount"] == 199.0
@@ -217,6 +251,7 @@ class TestCreateOrder:
             json=_buy_payload(product),
         )
         assert (res.status_code, res.get_json()["code"]) == (409, 9003)
+        assert res.headers["Cache-Control"] == "private, no-store"
         assert res.get_json()["message"] == "管理员无交易能力，不能下单"
 
     def test_create_unverified_403_1004_and_anonymous_401(
@@ -342,6 +377,7 @@ class TestPayFlow:
             headers=make_auth_header(buyer["id"]),
         )
         assert res.status_code == 200
+        assert res.headers["Cache-Control"] == "private, no-store"
         data = res.get_json()["data"]
         assert data["qr_content"] == QR_CONTENT  # AC-11 固定文案逐字
         assert data["channel"] == "wechat" and data["amount"] == 88.0
@@ -436,7 +472,7 @@ class TestPayFlow:
         assert data["status"] == "paid"
         assert data["transaction_no"].startswith("PAY")
         assert data["paid_at"] is not None
-        assert first.headers["Cache-Control"] == "no-store"
+        assert first.headers["Cache-Control"] == "private, no-store"
         db.session.expire_all()
         assert db.session.get(Order, order["id"]).status == "paid"
         assert db.session.get(Payment, db.session.query(Payment).one().id).status == "paid"
@@ -529,6 +565,7 @@ class TestCompleteAndCancel:
         product, order, buyer, _, headers = self._prepare(client, bundle, status="paid")
         res = client.post(f"{ORDERS_URL}/{order['id']}/complete", headers=headers)
         assert res.status_code == 200
+        assert res.headers["Cache-Control"] == "private, no-store"
         data = res.get_json()["data"]
         assert data["status"] == "completed"
         # v2.3：订单响应不再输出实时商品状态（sold 由库态断言）
@@ -569,6 +606,7 @@ class TestCompleteAndCancel:
         product, order, _, _, headers = self._prepare(client, bundle, status="pending_payment")
         res = client.post(f"{ORDERS_URL}/{order['id']}/cancel", headers=headers)
         assert res.status_code == 200
+        assert res.headers["Cache-Control"] == "private, no-store"
         data = res.get_json()["data"]
         assert data["status"] == "cancelled"
         assert data["viewer_role"] == "buyer"
@@ -626,9 +664,12 @@ class TestOrderListAndDetail:
         headers = make_auth_header(buyer["id"])
         for p in (p1, p2):
             client.post(ORDERS_URL, headers=headers, json=_buy_payload(p))
-        bought = client.get(
+        response = client.get(
             ORDERS_URL, headers=headers, query_string={"role": "bought"}
-        ).get_json()["data"]
+        )
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "private, no-store"
+        bought = response.get_json()["data"]
         assert bought["total"] == 2
         # created_at 倒序：后下的单在前（同秒内以 id 兜底）
         assert [i["amount"] for i in bought["items"]] == [20.0, 10.0]
@@ -668,6 +709,7 @@ class TestOrderListAndDetail:
             ORDERS_URL, headers=make_auth_header(buyer["id"]), query_string={"role": "all"}
         )
         assert (res.status_code, res.get_json()["code"]) == (422, 9001)
+        assert res.headers["Cache-Control"] == "private, no-store"
         res = client.get(
             ORDERS_URL, headers=make_auth_header(buyer["id"]), query_string={"status": "done"}
         )
@@ -699,6 +741,7 @@ class TestOrderListAndDetail:
                 f"{ORDERS_URL}/{order['id']}", headers=make_auth_header(viewer)
             )
             assert res.status_code == expected
+            assert res.headers["Cache-Control"] == "private, no-store"
             if expected != 200:
                 assert res.get_json()["code"] == 9002
         detail = client.get(

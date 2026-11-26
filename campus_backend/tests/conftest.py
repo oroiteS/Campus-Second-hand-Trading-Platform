@@ -153,26 +153,27 @@ class FakeRedis:
         if self.fail:
             raise ConnectionError("模拟 Redis 故障")
 
-    def get(self, key: str) -> str | None:
+    def get(self, name: str) -> str | None:
         self._maybe_fail()
-        return self.store.get(key)
+        return self.store.get(name)
 
     def set(
-        self, key: str, value: str, nx: bool = False, ex: int | None = None
+        self, name: str, value: str, ex: int | None = None, *, nx: bool = False
     ) -> bool | None:
         self._maybe_fail()
-        if nx and key in self.store:
+        if nx and name in self.store:
             return None
-        self.store[key] = str(value)
+        self.store[name] = str(value)
         return True
 
-    def setex(self, key: str, seconds: int, value: str) -> None:
+    def setex(self, name: str, time: int, value: str) -> bool:
         self._maybe_fail()
-        self.store[key] = str(value)
+        self.store[name] = str(value)
         # SETEX = SET + EXPIRE：记录 TTL（b5be revoke_all 黑名单 TTL 断言用）
-        self.ttls[key] = int(seconds)
+        self.ttls[name] = int(time)
+        return True
 
-    def delete(self, *keys: str) -> int:
+    def delete(self, *names: str) -> int:
         """DEL 任意类型键（string/list/hash/zset 四键空间，与 redis-py 同构）。
 
         b4be 修正：既有实现只清 store——recent LIST 重写（delete + rpush）
@@ -181,7 +182,7 @@ class FakeRedis:
         """
         self._maybe_fail()
         removed = 0
-        for key in keys:
+        for key in names:
             existed = (
                 self.store.pop(key, None) is not None
                 or self.lists.pop(key, None) is not None
@@ -192,20 +193,23 @@ class FakeRedis:
                 removed += 1
         return removed
 
-    def exists(self, key: str) -> int:
+    def exists(self, *names: str) -> int:
         self._maybe_fail()
-        return 1 if key in self.store else 0
+        return sum(
+            name in self.store or name in self.lists or name in self.hashes or name in self.zsets
+            for name in names
+        )
 
-    def incr(self, key: str) -> int:
+    def incr(self, name: str, amount: int = 1) -> int:
         self._maybe_fail()
-        value = int(self.store.get(key, "0")) + 1
-        self.store[key] = str(value)
+        value = int(self.store.get(name, "0")) + amount
+        self.store[name] = str(value)
         return value
 
-    def expire(self, key: str, seconds: int) -> bool:
+    def expire(self, name: str, time: int) -> bool:
         self._maybe_fail()
-        self.ttls[key] = seconds
-        return key in self.store
+        self.ttls[name] = time
+        return name in self.store
 
     # ---- 哈希操作（b3be 评价统计缓存；b4be 扩单字段与 hincrby）----
 
@@ -233,50 +237,51 @@ class FakeRedis:
             bucket[str(field)] = str(val)
         return added
 
-    def hgetall(self, key: str) -> dict:
+    def hgetall(self, name: str) -> dict:
         self._maybe_fail()
-        return dict(self.hashes.get(key, {}))
+        return dict(self.hashes.get(name, {}))
 
-    def hincrby(self, key: str, field: str, amount: int = 1) -> int:
+    def hincrby(self, name: str, key: str, amount: int = 1) -> int:
         """HASH 字段整型自增（返回自增后的值，int；存储字符串）。"""
         self._maybe_fail()
-        bucket = self.hashes.setdefault(key, {})
-        current = int(bucket.get(str(field), "0"))
-        bucket[str(field)] = str(current + amount)
+        bucket = self.hashes.setdefault(name, {})
+        current = int(bucket.get(str(key), "0"))
+        bucket[str(key)] = str(current + amount)
         return current + amount
 
-    def hdel(self, key: str, *fields: str) -> int:
+    def hdel(self, name: str, *keys: str) -> int:
         """HASH 删字段（redis-py 同构，返回实际删除字段数；b4 R2 F5 增量）。"""
         self._maybe_fail()
-        bucket = self.hashes.get(key)
+        bucket = self.hashes.get(name)
         removed = 0
-        for field in fields:
+        for field in keys:
             if bucket is not None and str(field) in bucket:
                 del bucket[str(field)]
                 removed += 1
         return removed
 
-    def keys(self, pattern: str) -> list[str]:
+    def keys(self, pattern: str = "*") -> list[str]:
         self._maybe_fail()
         return [k for k in self.store if fnmatch.fnmatchcase(k, pattern)]
 
     # ---- 列表操作（b2be2 向量重试队列 queue:vector:retry）----
 
-    def rpush(self, key: str, value: str) -> int:
+    def rpush(self, name: str, *values: str) -> int:
         self._maybe_fail()
-        self.lists.setdefault(key, []).append(str(value))
-        return len(self.lists[key])
+        items = self.lists.setdefault(name, [])
+        items.extend(map(str, values))
+        return len(items)
 
-    def lpop(self, key: str) -> str | None:
+    def lpop(self, name: str) -> str | None:
         self._maybe_fail()
-        items = self.lists.get(key)
+        items = self.lists.get(name)
         if not items:
             return None
         return items.pop(0)
 
-    def llen(self, key: str) -> int:
+    def llen(self, name: str) -> int:
         self._maybe_fail()
-        return len(self.lists.get(key, []))
+        return len(self.lists.get(name, []))
 
     # ---- 列表操作（b4be 聊天 recent LIST：LPUSH + LTRIM 0 49 + LRANGE）----
 
@@ -290,34 +295,34 @@ class FakeRedis:
             return []
         return items[start : min(end, n - 1) + 1]
 
-    def lpush(self, key: str, value: str) -> int:
+    def lpush(self, name: str, *values: str) -> int:
         """左插（新元素在头）；返回列表长度。"""
         self._maybe_fail()
-        items = self.lists.setdefault(key, [])
-        items.insert(0, str(value))
+        items = self.lists.setdefault(name, [])
+        items[:0] = map(str, reversed(values))
         return len(items)
 
-    def ltrim(self, key: str, start: int, end: int) -> bool:
+    def ltrim(self, name: str, start: int, end: int) -> bool:
         """闭区间截留（负索引支持）；空键 / 越界清空，恒返回 True。"""
         self._maybe_fail()
-        items = self.lists.get(key, [])
+        items = self.lists.get(name, [])
         if items:
-            self.lists[key] = self._list_window(items, start, end)
+            self.lists[name] = self._list_window(items, start, end)
         return True
 
-    def lrange(self, key: str, start: int, end: int) -> list[str]:
+    def lrange(self, name: str, start: int, end: int) -> list[str]:
         """闭区间读取（负索引支持），返回字符串列表。"""
         self._maybe_fail()
-        return self._list_window(self.lists.get(key, []), start, end)
+        return self._list_window(self.lists.get(name, []), start, end)
 
     # ---- 有序集合操作（b5be jti 登记簿：ZADD/ZREM/ZREMRANGEBYSCORE/
     #      ZRANGEBYSCORE/ZRANGE；score 一律 float，与 redis-py withscores
     #      语义同构；'-inf'/'+inf' 边界支持）----
 
-    def zadd(self, key: str, mapping: dict[str, float]) -> int:
+    def zadd(self, name: str, mapping: dict[str, float]) -> int:
         """新增成员数（已存在成员仅更新 score，不重复计数，redis-py 语义）。"""
         self._maybe_fail()
-        bucket = self.zsets.setdefault(key, {})
+        bucket = self.zsets.setdefault(name, {})
         added = 0
         for member, score in mapping.items():
             if member not in bucket:
@@ -325,36 +330,36 @@ class FakeRedis:
             bucket[member] = float(score)
         return added
 
-    def zrem(self, key: str, *members: str) -> int:
-        return self._zdrop(key, list(members))
+    def zrem(self, name: str, *values: str) -> int:
+        return self._zdrop(name, list(values))
 
     def zremrangebyscore(
-        self, key: str, min_score: str | float, max_score: str | float
+        self, name: str, min: str | float, max: str | float
     ) -> int:
         """按 score 区间移除（'-inf' 含端点语义由闭区间表达）。"""
         removed = self._zrangebyscore(
-            key, min_score, max_score, withscores=False
+            name, min, max, withscores=False
         )
-        return self._zdrop(key, removed)
+        return self._zdrop(name, removed)
 
     def zrangebyscore(
         self,
-        key: str,
-        min_score: str | float,
-        max_score: str | float,
+        name: str,
+        min: str | float,
+        max: str | float,
         *,
         withscores: bool = False,
     ):
-        return self._zrangebyscore(key, min_score, max_score, withscores=withscores)
+        return self._zrangebyscore(name, min, max, withscores=withscores)
 
-    def zrange(self, key: str, start: int, stop: int, *, withscores: bool = False):
+    def zrange(self, name: str, start: int, end: int, *, withscores: bool = False):
         """按 score 升序闭区间切片（负索引自尾数，redis-py zrange 同构）。"""
         self._maybe_fail()
-        bucket = self.zsets.get(key, {})
+        bucket = self.zsets.get(name, {})
         ordered = sorted(bucket.items(), key=lambda pair: (pair[1], pair[0]))
         n = len(ordered)
         lo = start if start >= 0 else max(n + start, 0)
-        hi = stop if stop >= 0 else n + stop  # 闭区间含 stop
+        hi = end if end >= 0 else n + end  # 闭区间含 end
         window = ordered[lo : hi + 1] if lo <= hi else []
         if withscores:
             return list(window)

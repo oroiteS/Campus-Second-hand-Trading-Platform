@@ -16,13 +16,53 @@
 
 import socket
 import time
+from inspect import signature
 
 import pytest
+from redis import Redis
 from redis.backoff import NoBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from src.common import redis_client as redis_client_module
 from src.common.redis_client import get_redis as real_get_redis  # 原函数绑定
+from tests.conftest import FakeRedis
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "kwargs"),
+    [
+        ("get", (), {"name": "k"}),
+        ("set", ("k", "v", 30), {"nx": True}),
+        ("set", (), {"name": "k", "value": "v", "ex": 30, "nx": True}),
+        ("setex", (), {"name": "k", "time": 30, "value": "v"}),
+        ("delete", ("k", "other"), {}),
+        ("exists", ("k", "other"), {}),
+        ("incr", (), {"name": "k", "amount": 2}),
+        ("expire", (), {"name": "k", "time": 30}),
+        ("hset", (), {"name": "k", "key": "f", "value": "v", "mapping": {"g": "w"}}),
+        ("hgetall", (), {"name": "k"}),
+        ("hincrby", (), {"name": "k", "key": "f", "amount": 2}),
+        ("hdel", ("k", "f", "g"), {}),
+        ("keys", (), {"pattern": "k*"}),
+        ("rpush", ("k", "v", "w"), {}),
+        ("lpop", (), {"name": "k"}),
+        ("llen", (), {"name": "k"}),
+        ("lpush", ("k", "v", "w"), {}),
+        ("ltrim", (), {"name": "k", "start": 0, "end": 1}),
+        ("lrange", (), {"name": "k", "start": 0, "end": 1}),
+        ("zadd", (), {"name": "k", "mapping": {"v": 3}}),
+        ("zrem", ("k", "v", "w"), {}),
+        ("zremrangebyscore", (), {"name": "k", "min": "-inf", "max": 3}),
+        ("zrangebyscore", (), {"name": "k", "min": 0, "max": "+inf", "withscores": True}),
+        ("zrange", (), {"name": "k", "start": 0, "end": -1, "withscores": True}),
+    ],
+)
+def test_fake_redis_binds_supported_arguments_both_ways(method, args, kwargs):
+    real = signature(getattr(Redis, method))
+    fake = signature(getattr(FakeRedis, method))
+    for source, target in ((real, fake), (fake, real)):
+        bound = source.bind(None, *args, **kwargs)
+        assert target.bind(*bound.args, **bound.kwargs).arguments == bound.arguments
 
 
 @pytest.fixture()

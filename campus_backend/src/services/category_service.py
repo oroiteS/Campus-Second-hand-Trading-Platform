@@ -5,9 +5,11 @@
 """
 
 import json
+import re
 
 from flask import current_app
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 
 from src.common import redis_client
 from src.common.auth import scoped_key
@@ -145,11 +147,7 @@ def admin_create_category(operator: User, payload: dict) -> dict:
         status=normalized["status"] or "enabled",
     )
     db.session.add(category)
-    db.session.flush()
-    admin_log_service.record_admin_log(
-        operator, "category", category.id, f"分类 {category.name}", "category_create"
-    )
-    db.session.commit()
+    _commit_category_change(operator, category, "category_create")
     invalidate_list_cache()
     return _category_manage_item(category, *_category_counts(category.id))
 
@@ -191,9 +189,29 @@ def admin_update_category(operator: User, category_id: int, payload: dict) -> di
         category.sort_order = normalized["sort_order"]
     if normalized["status"] is not None:
         category.status = normalized["status"]
-    admin_log_service.record_admin_log(
-        operator, "category", category.id, f"分类 {category.name}", "category_update"
-    )
-    db.session.commit()
+    _commit_category_change(operator, category, "category_update")
     invalidate_list_cache()
     return _category_manage_item(category, *_category_counts(category.id))
+
+
+def _commit_category_change(operator: User, category: Category, action: str) -> None:
+    try:
+        db.session.flush()
+        admin_log_service.record_admin_log(
+            operator, "category", category.id, f"分类 {category.name}", action
+        )
+        db.session.commit()
+    except IntegrityError as exc:
+        db.session.rollback()
+        if _is_category_name_conflict(exc):
+            raise ApiError(ErrorCode.CONFLICT) from None
+        raise
+
+
+def _is_category_name_conflict(exc: IntegrityError) -> bool:
+    table = Category.__tablename__
+    args = exc.orig.args
+    if len(args) >= 2 and args[0] == 1062:
+        match = re.search(r"for key '([^']+)'\s*$", str(args[1]))
+        return bool(match and match.group(1) in {"uk_name", f"{table}.uk_name"})
+    return str(exc.orig).lower() == f"unique constraint failed: {table}.name".lower()

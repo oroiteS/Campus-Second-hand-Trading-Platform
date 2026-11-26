@@ -107,11 +107,14 @@ def change_password(user: User, old_password: object, new_password: object) -> N
 def update_avatar(user: User, file_storage: "FileStorage | None") -> User:
     """头像上传：四件套校验 + images 落库 + user 头像指针，同一事务提交。
 
-    旧头像文件保留不删（images 表仅增不改，YAGNI）。
+    旧头像文件保留，头像绑定后标记为已使用。
     """
     image = uploads.validate_and_save(file_storage, "avatar")
     image.owner_id = user.id
     db.session.add(image)
+    if user.avatar is not None and user.avatar.preview_state == "unused":
+        user.avatar.preview_state = "consumed"  # 旧版本已绑定的头像
+    image.preview_state = "consumed"
     user.avatar = image  # 关系赋值，插入顺序由 ORM 保证
     db.session.commit()
     return user
@@ -370,14 +373,11 @@ def admin_revoke_certification(admin: User, user_id: int) -> dict:
     """
     from src.common import socketio as ws_common
 
-    target = db.session.get(User, user_id)
+    # ① 卖家行 FOR UPDATE，覆盖 identity map 中可能存在的旧认证状态。
+    target = db.session.get(User, user_id, with_for_update=True, populate_existing=True)
     if target is None or target.role != "student":  # 含管理员自请求 → 404
         raise ApiError(ErrorCode.NOT_FOUND)
-    # ① 卖家行 FOR UPDATE（当前读复核仍 approved）
-    target = db.session.execute(
-        db.select(User).where(User.id == user_id).with_for_update()
-    ).scalar_one()
-    if target is None or target.auth_status != "approved":
+    if target.auth_status != "approved":
         raise ApiError(ErrorCode.CONFLICT)
     ws_common.close_gate([target.id])  # 先锁用户行 → 关门 bump（持锁）
     try:

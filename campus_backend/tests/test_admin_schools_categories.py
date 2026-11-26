@@ -1,11 +1,16 @@
 """学校/分类维护测试：CRUD 校验链、关多校区三表迁移、认证态重算、
 改名联动、重复停用规则、注入回滚、C 端零回归。"""
 
+from types import SimpleNamespace
+
 import pytest
+from sqlalchemy import create_engine, event
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from src.common.errors import ApiError
-from src.model import AuthApplication, Campus, Product, School, User, db
-from src.services import category_service, school_service
+from src.model import AdminLog, AuthApplication, Campus, Category, Product, School, User, db
+from src.services import admin_log_service, category_service, school_service
 
 
 @pytest.fixture()
@@ -16,6 +21,121 @@ def admin(db_create_all, user_factory):
 class AdminStub:
     def __init__(self, user_id: int) -> None:
         self.id = user_id
+
+
+@pytest.mark.parametrize(
+    ("resource", "method", "phase", "orig_args", "expected"),
+    [
+        ("schools", "POST", "flush", (1062, "for key 'name'"), (409, 9003)),
+        ("schools", "POST", "commit", (1062, "for key 'other.name'"), (500, 9005)),
+        ("categories", "POST", "flush", (1062, "for key 'uk_name'"), (409, 9003)),
+        ("categories", "PUT", "flush", (1062, "for key 'uk_name'"), (409, 9003)),
+        ("categories", "POST", "commit", (1452, "foreign key constraint fails"), (500, 9005)),
+        ("categories", "PUT", "commit", (1062, "for key 'other.uk_name'"), (500, 9005)),
+    ],
+)
+def test_name_conflict_after_precheck(
+    client, admin, make_auth_header, monkeypatch, resource, method, phase, orig_args, expected,
+):
+    model = School if resource == "schools" else Category
+    path = f"/api/admin/{resource}"
+    payload = {"name": "提交竞态"}
+    if model is School:
+        payload["multi_campus"] = False
+    if method == "PUT":
+        existing = Category(name="原分类")
+        db.session.add(existing)
+        db.session.commit()
+        category_id = existing.id
+        path += f"/{category_id}"
+
+    session = db.session()
+
+    def fail(*args, **kwargs):
+        if phase == "commit":
+            session.flush()  # 业务行和失败前写入的审计日志均须回滚
+        raise IntegrityError("statement", {}, Exception(*orig_args))
+
+    if phase == "flush":
+        # 只在 ORM 已开始处理写入时注入，保留鉴权和重名预检所需的 autoflush。
+        event.listen(session, "before_flush", fail, once=True)
+    else:
+        monkeypatch.setattr(session, "commit", fail)
+
+    response = client.open(path, method=method, json=payload, headers=make_auth_header(admin["id"]))
+    assert (response.status_code, response.get_json()["code"]) == expected
+    assert session.query(model).filter_by(name=payload["name"]).count() == 0
+    assert session.query(AdminLog).count() == 0
+    if method == "PUT":
+        assert session.get(Category, category_id).name == "原分类"
+
+
+@pytest.mark.parametrize("winner_closes", [True, False], ids=["closed", "campus-removed"])
+def test_school_update_refreshes_locked_state_and_campuses(tmp_path, monkeypatch, winner_closes):
+    engine = create_engine(f"sqlite:///{tmp_path / 'school_race.sqlite3'}")
+    try:
+        db.metadata.create_all(engine)
+        with Session(engine) as winner, Session(engine) as loser:
+            school = School(name="竞态大学", multi_campus=True)
+            keep = Campus(school=school, name="东校区")
+            removed = Campus(school=school, name="西校区")
+            winner.add_all([school, keep, removed])
+            winner.flush()
+            school_id, keep_id, removed_id = school.id, keep.id, removed.id
+            winner.commit()
+
+            stale_school = loser.get(School, school_id)
+            assert stale_school.multi_campus
+            assert {campus.id for campus in stale_school.campuses} == {keep_id, removed_id}
+            operator = AdminStub(1)
+            payload = {
+                "name": "竞态大学",
+                "multi_campus": not winner_closes,
+                "campuses": [{"id": keep_id, "name": "东校区"}],
+            }
+            if winner_closes:
+                payload["merge_campus_id"] = keep_id
+                payload["campuses"].append({"name": "无需保留的新校区"})
+            with monkeypatch.context() as patch:
+                stub = SimpleNamespace(session=winner, select=db.select)
+                patch.setattr(school_service, "db", stub)
+                patch.setattr(admin_log_service, "db", stub)
+                result = school_service.admin_update_school(operator, school_id, payload)
+            assert [campus["id"] for campus in result["campuses"]] == [keep_id]
+
+            locked_models = []
+
+            @event.listens_for(loser, "do_orm_execute")
+            def record_locks(state):
+                if state.is_select and state.statement._for_update_arg is not None:
+                    assert state.execution_options.get("populate_existing")
+                    locked_models.append(state.bind_mapper.class_)
+
+            assert stale_school.multi_campus
+            assert {campus.id for campus in stale_school.campuses} == {keep_id, removed_id}
+            loser_retain = keep_id if winner_closes else removed_id
+            with monkeypatch.context() as patch:
+                stub = SimpleNamespace(session=loser, select=db.select)
+                patch.setattr(school_service, "db", stub)
+                patch.setattr(admin_log_service, "db", stub)
+                with pytest.raises(ApiError) as exc:
+                    school_service.admin_update_school(
+                        AdminStub(2), school_id,
+                        {
+                            "name": "竞态大学",
+                            "multi_campus": False,
+                            "campuses": [{"id": loser_retain, "name": "败方提交校区名"}],
+                            "merge_campus_id": loser_retain,
+                        },
+                    )
+            assert exc.value.http_status == 422
+            assert "merge_campus_id" in exc.value.data["fields"]
+            assert locked_models == [School, Campus]
+            assert stale_school.multi_campus is not winner_closes
+            assert loser.query(Campus.id).filter_by(school_id=school_id).scalar() == keep_id
+            assert loser.query(AdminLog).count() == 1
+    finally:
+        engine.dispose()
 
 
 def _approve(session, user_id: int) -> None:

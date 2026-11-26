@@ -395,7 +395,7 @@ class TestRevokeCertification:
         assert log.operator_id == admin["id"]
 
     def test_concurrent_revoke_loser_9003(
-        self, app, tmp_path, school_fixtures, user_factory, monkeypatch
+        self, app, tmp_path, school_fixtures
     ):
         """双事务交错（revoke × revoke）：败者锁后复核非 approved → 9003。"""
         from sqlalchemy import create_engine
@@ -451,10 +451,19 @@ class TestRevokeCertification:
                         user_service.db = original
                         admin_log_service.db = original_log
 
-                _run(session_a)  # 先赢
+                stale_seller = session_b.get(User, seller.id)
+                assert stale_seller.auth_status == "approved"
+                _run(session_a)  # B 仍持有 A 提交前的旧对象
+                assert stale_seller.auth_status == "approved"
                 with pytest.raises(Exception) as exc:
                     _run(session_b)  # 败者当前读 non-approved → 9003
                 assert exc.value.error.code == 9003
+                assert stale_seller.auth_status == "unverified"
+                from src.model import AdminLog
+
+                assert session_b.query(AdminLog).filter_by(
+                    target_id=seller.id, action="revoke_cert"
+                ).count() == 1
         finally:
             session_a.close()
             session_b.close()
