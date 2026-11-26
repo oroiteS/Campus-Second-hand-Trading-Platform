@@ -513,6 +513,7 @@ def test_entry_guard_precedes_real_threads(tmp_path, entry, scenario, reason):
         "PYTHON_DOTENV_DISABLED": "1",
         "OPENPYXL_DEFUSEDXML": "True",
         "FLASK_ENV": "production",
+        "CORS_ORIGINS": "https://campus.example.test",
         "DB_TABLE_PREFIX": "b5be2-",
         "REDIS_DB_BASE": "8",
         "PORT": "5020",
