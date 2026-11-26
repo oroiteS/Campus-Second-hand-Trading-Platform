@@ -37,6 +37,7 @@ from itertools import count
 from types import SimpleNamespace
 
 import pytest
+from chromadb.api.types import ReadLevel
 from redis.exceptions import ResponseError
 
 from src.app import create_app
@@ -985,6 +986,11 @@ class FakeChromaCollection:
     def get(self, ids=None):
         wanted = [str(i) for i in ids] if ids else list(self.vectors)
         return {"ids": [i for i in wanted if i in self.vectors]}
+
+    def count(self, read_level: ReadLevel = ReadLevel.INDEX_AND_WAL) -> int:
+        """镜像 chromadb-client 1.5.9 ``Collection.count`` 真实签名。"""
+        _ = read_level
+        return len(self.vectors)
 
     def delete(self, ids=None):
         for item_id in [str(i) for i in (ids or [])]:

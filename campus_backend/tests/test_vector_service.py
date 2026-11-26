@@ -385,3 +385,19 @@ class TestFakeChromaStubSemantics:
         fake_chroma.update(ids=["1"], metadatas=[{"b": None, "c": 3}])
         assert fake_chroma.metadatas["1"] == {"a": 1, "c": 3}
 
+    def test_count_matches_real_signature(self, fake_chroma):
+        import inspect
+
+        import chromadb
+
+        real_sig = inspect.signature(chromadb.api.models.Collection.Collection.count)
+        fake_sig = inspect.signature(type(fake_chroma).count)
+        assert list(fake_sig.parameters) == list(real_sig.parameters)
+        assert (
+            fake_sig.parameters["read_level"].default
+            == real_sig.parameters["read_level"].default
+        )
+        assert fake_chroma.count() == 0
+        fake_chroma.upsert(ids=["1"], embeddings=[[1.0, 0.0]])
+        assert fake_chroma.count() == 1
+

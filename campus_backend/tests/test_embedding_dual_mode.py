@@ -54,10 +54,8 @@ def business_embedding(monkeypatch, fake_embedding):
     for name, function in _BUSINESS_FUNCTIONS.items():
         monkeypatch.setattr(embedding_client, name, function)
     batch = Mock()
-    tcp = Mock()
     monkeypatch.setattr(embedding_client, "_embed_batch", batch)
-    monkeypatch.setattr(embedding_client, "_probe_tcp", tcp)
-    return batch, tcp
+    return batch
 
 
 class TestBusinessEndpoints:
@@ -65,7 +63,7 @@ class TestBusinessEndpoints:
     def test_auto_falls_back_on_cloud_connection_or_request_failure(
         self, dual_app, business_embedding, caplog, failure,
     ):
-        batch, _ = business_embedding
+        batch = business_embedding
         local_model = dual_app.config["EMBEDDING_LOCAL_MODEL"]
 
         def embed(endpoint, texts, **kwargs):
@@ -89,7 +87,7 @@ class TestBusinessEndpoints:
     def test_auto_retries_whole_batch_on_local_and_records_effective_model(
         self, dual_app, business_embedding, monkeypatch,
     ):
-        batch, _ = business_embedding
+        batch = business_embedding
         monkeypatch.setattr(embedding_client, "BATCH_SIZE", 1)
 
         def embed(endpoint, texts, **kwargs):
@@ -107,7 +105,7 @@ class TestBusinessEndpoints:
             assert embedding_client.active_model() == dual_app.config["EMBEDDING_LOCAL_MODEL"]
 
     def test_auto_both_down(self, dual_app, business_embedding):
-        batch, _ = business_embedding
+        batch = business_embedding
         batch.side_effect = ConnectionError("端点不可用")
         with dual_app.app_context():
             available, reason = embedding_client.is_available()
@@ -118,7 +116,7 @@ class TestBusinessEndpoints:
         assert batch.call_args.args[0].mode == "local"
 
     def test_auto_incomplete_cloud_configuration_uses_local(self, dual_app, business_embedding):
-        batch, _ = business_embedding
+        batch = business_embedding
         dual_app.config["EMBEDDING_API_KEY"] = " "
         batch.return_value = [[0.5]]
         with dual_app.app_context():
@@ -131,20 +129,43 @@ class TestBusinessEndpoints:
     def test_only_selected_endpoint_is_called_when_fallback_is_disabled(
         self, dual_app, business_embedding, mode,
     ):
-        batch, tcp = business_embedding
+        batch = business_embedding
         dual_app.config.update(EMBEDDING_MODE=mode, EMBEDDING_LOCAL_ENABLED=False)
         batch.side_effect = ConnectionRefusedError
-        tcp.side_effect = ConnectionRefusedError
         expected = "local" if mode == "local" else "cloud"
+        expected_timeout = 15.0 if expected == "local" else 5.0
         with dual_app.app_context():
             available, _ = embedding_client.is_available()
             assert available is False
+            assert batch.call_args_list[0].kwargs["timeout"] == expected_timeout
             with pytest.raises(ConnectionRefusedError):
                 embedding_client.embed_texts(["键盘"])
-        assert all(call.args[0].mode == expected for call in tcp.call_args_list)
         assert all(call.args[0].mode == expected for call in batch.call_args_list)
-        assert tcp.call_count == int(mode != "auto")
-        assert batch.call_count == embedding_client.RETRIES + 1 + int(mode == "auto")
+        assert batch.call_count == 1 + embedding_client.RETRIES + 1
+
+    @pytest.mark.parametrize(
+        ("mode", "expected_timeout"),
+        [("local", 15.0), ("cloud", 5.0)],
+    )
+    def test_fixed_mode_is_available_uses_real_inference_and_fails_on_503(
+        self, dual_app, business_embedding, mode, expected_timeout,
+    ):
+        """固定模式下 TCP 可达但真实推理返回 503 时，is_available 必须判不可用且严格隔离模式。"""
+        from flask import g
+
+        batch = business_embedding
+        dual_app.config.update(EMBEDDING_MODE=mode, EMBEDDING_LOCAL_ENABLED=True)
+        batch.side_effect = RuntimeError("Error code: 503 - Service Unavailable")
+        with dual_app.app_context():
+            available, reason = embedding_client.is_available()
+            assert available is False
+            assert mode in reason
+            assert g.get("_embedding_endpoint") is None
+            assert g.get("_embedding_probe") is None
+        assert len(batch.call_args_list) == 1
+        assert batch.call_args.args[0].mode == mode
+        assert batch.call_args.args[1] == ["ping"]
+        assert batch.call_args.kwargs["timeout"] == expected_timeout
 
     def test_auto_fallback_model_is_used_for_mongo_vector_write(
         self, dual_app, business_embedding, fake_mongo, fake_chroma,
@@ -153,7 +174,7 @@ class TestBusinessEndpoints:
 
         from src.services import behavior_service, vector_service
 
-        batch, _ = business_embedding
+        batch = business_embedding
         vector = [0.5] * dual_app.config["EMBEDDING_DIM"]
         product = SimpleNamespace(
             id=306, title="键盘", description="", condition="good", category=None,

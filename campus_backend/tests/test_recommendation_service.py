@@ -8,8 +8,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.services.degradation import EMBEDDING_UNAVAILABLE_REASON
+from src.common import embedding_client
+from src.services.degradation import (
+    EMBEDDING_UNAVAILABLE_REASON,
+    PROFILE_STORE_UNAVAILABLE_REASON,
+    RECALL_DEGRADED_REASON,
+)
 from tests.conftest import _pseudo_vector
+
+_REAL_IS_AVAILABLE = embedding_client.is_available
 
 HOME_URL = "/api/recommendations/home"
 
@@ -212,15 +219,26 @@ class TestProfileFeed:
 
     def test_cache_hit_skips_recompute(
         self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
-        make_auth_header,
+        make_auth_header, monkeypatch,
     ):
+        from src.services import product_service
+
         _seed_profile(fake_mongo, app, world.viewer["id"])
         first = client.get(HOME_URL, headers=make_auth_header(world.viewer["id"]))
         key = f"product:home:{world.school_id}:{world.viewer['id']}"
         assert key in fake_redis.store
 
-        # 二次调用命中缓存：Chroma 故障也不影响（不触发计算路径）
-        fake_chroma.fail["fail"] = True
+        # 二次调用且三依赖均健康时命中缓存：不再触发召回 query 或随机重算
+        monkeypatch.setattr(
+            fake_chroma,
+            "query",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("缓存命中不应重算召回")),
+        )
+        monkeypatch.setattr(
+            product_service,
+            "list_on_sale_random",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("缓存命中不应重算随机池")),
+        )
         second = client.get(HOME_URL, headers=make_auth_header(world.viewer["id"]))
         assert second.get_json()["data"]["items"] == first.get_json()["data"]["items"]
         assert "degraded" not in second.get_json()["data"]
@@ -310,6 +328,167 @@ class TestDegraded:
         recovered = client.get(HOME_URL, headers=headers).get_json()["data"]
         assert "degraded" not in recovered
         assert key in fake_redis.store
+
+    def test_warm_cache_reports_mongo_outage_until_recovery(
+        self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
+        make_auth_header,
+    ):
+        _seed_profile(fake_mongo, app, world.viewer["id"])
+        headers = make_auth_header(world.viewer["id"])
+        key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        warm = client.get(HOME_URL, headers=headers).get_json()["data"]
+        cached = fake_redis.store[key]
+        own_ids = {p.id for p in world.own}
+
+        fake_mongo.fail = True
+        data = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert data["degraded"] is True
+        assert data["degraded_reason"] == PROFILE_STORE_UNAVAILABLE_REASON
+        assert len(data["items"]) == 40
+        assert own_ids.isdisjoint({i["id"] for i in data["items"]})
+        assert fake_redis.store[key] == cached
+
+        fake_mongo.fail = False
+        assert client.get(HOME_URL, headers=headers).get_json()["data"] == warm
+
+    def test_warm_cache_reports_chroma_outage_until_recovery(
+        self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
+        make_auth_header, monkeypatch,
+    ):
+        _seed_profile(fake_mongo, app, world.viewer["id"])
+        headers = make_auth_header(world.viewer["id"])
+        key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        warm = client.get(HOME_URL, headers=headers).get_json()["data"]
+        cached = fake_redis.store[key]
+        own_ids = {p.id for p in world.own}
+
+        fake_chroma.fail["fail"] = True
+        data = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert data["degraded"] is True
+        assert data["degraded_reason"] == RECALL_DEGRADED_REASON
+        assert len(data["items"]) == 40
+        assert own_ids.isdisjoint({i["id"] for i in data["items"]})
+        assert fake_redis.store[key] == cached
+
+        # 即使 get_collection() 返回已缓存句柄，count() 抛错也必须触发降级
+        fake_chroma.fail["fail"] = False
+        with monkeypatch.context() as ctx:
+            ctx.setattr(
+                fake_chroma,
+                "count",
+                lambda *args, **kwargs: (_ for _ in ()).throw(ConnectionError("count 失败")),
+            )
+            count_fail_data = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert count_fail_data["degraded"] is True
+        assert count_fail_data["degraded_reason"] == RECALL_DEGRADED_REASON
+        assert fake_redis.store[key] == cached
+
+        assert client.get(HOME_URL, headers=headers).get_json()["data"] == warm
+
+    def test_warm_cache_degraded_priority_mongo_over_embedding_over_chroma(
+        self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
+        make_auth_header,
+    ):
+        _seed_profile(fake_mongo, app, world.viewer["id"])
+        headers = make_auth_header(world.viewer["id"])
+        key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        client.get(HOME_URL, headers=headers)
+        cached = fake_redis.store[key]
+
+        fake_mongo.fail = True
+        fake_embedding.fail = True
+        fake_chroma.fail["fail"] = True
+        assert client.get(HOME_URL, headers=headers).get_json()["data"]["degraded_reason"] == (
+            PROFILE_STORE_UNAVAILABLE_REASON
+        )
+
+        fake_mongo.fail = False
+        assert client.get(HOME_URL, headers=headers).get_json()["data"]["degraded_reason"] == (
+            EMBEDDING_UNAVAILABLE_REASON
+        )
+
+        fake_embedding.fail = False
+        assert client.get(HOME_URL, headers=headers).get_json()["data"]["degraded_reason"] == (
+            RECALL_DEGRADED_REASON
+        )
+        assert fake_redis.store[key] == cached
+
+    @pytest.mark.parametrize("refresh", ["false", "true"])
+    def test_cold_start_reports_chroma_outage_and_caches_only_recovery(
+        self, client, world, fake_chroma, fake_redis, make_auth_header, refresh,
+    ):
+        headers = make_auth_header(world.viewer["id"])
+        key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        own_ids = {p.id for p in world.own}
+        fake_chroma.fail["fail"] = True
+
+        data = client.get(
+            HOME_URL, headers=headers, query_string={"refresh": refresh}
+        ).get_json()["data"]
+        assert data["degraded"] is True
+        assert data["degraded_reason"] == RECALL_DEGRADED_REASON
+        assert len(data["items"]) == 40
+        assert own_ids.isdisjoint({i["id"] for i in data["items"]})
+        assert key not in fake_redis.store
+
+        fake_chroma.fail["fail"] = False
+        recovered = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert "degraded" not in recovered
+        assert key in fake_redis.store
+
+    @pytest.mark.parametrize("mode", ["local", "cloud"])
+    def test_fixed_mode_http_503_degrades_warm_refresh_and_cold_start(
+        self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
+        make_auth_header, monkeypatch, mode,
+    ):
+        from unittest.mock import Mock
+
+        app.config.update(
+            EMBEDDING_MODE=mode,
+            EMBEDDING_BASE_URL="https://cloud.invalid/v1",
+            EMBEDDING_API_KEY="cloud-key",
+            EMBEDDING_MODEL="cloud-model",
+            EMBEDDING_LOCAL_BASE_URL="http://127.0.0.1:8010/v1",
+            EMBEDDING_LOCAL_MODEL="qwen3_embedding_0_6b",
+            EMBEDDING_LOCAL_ENABLED=True,
+        )
+        batch = Mock(return_value=[[0.1] * app.config["EMBEDDING_DIM"]])
+        monkeypatch.setattr(embedding_client, "is_available", _REAL_IS_AVAILABLE)
+        monkeypatch.setattr(embedding_client, "_embed_batch", batch)
+
+        _seed_profile(fake_mongo, app, world.viewer["id"])
+        headers = make_auth_header(world.viewer["id"])
+        key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        warm = client.get(HOME_URL, headers=headers).get_json()["data"]
+        cached = fake_redis.store[key]
+
+        # 模拟 TCP 可连但真实推理 POST /v1/embeddings 返回 HTTP 503
+        batch.reset_mock()
+        batch.side_effect = RuntimeError("Error code: 503 - Service Unavailable")
+
+        for query in ({}, {"refresh": "true"}):
+            data = client.get(HOME_URL, headers=headers, query_string=query).get_json()["data"]
+            assert data["degraded"] is True
+            assert data["degraded_reason"] == EMBEDDING_UNAVAILABLE_REASON
+            assert len(data["items"]) == 40
+        assert fake_redis.store[key] == cached
+
+        # 冷启动路径（无画像 + 无缓存）同样降级且不写降级缓存
+        fake_mongo["user_profiles"].delete_many({"user_id": world.viewer["id"]})
+        fake_redis.delete(key)
+        cold = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert cold["degraded"] is True
+        assert cold["degraded_reason"] == EMBEDDING_UNAVAILABLE_REASON
+        assert len(cold["items"]) == 40
+        assert key not in fake_redis.store
+        assert all(call.args[0].mode == mode for call in batch.call_args_list)
+
+        # 故障恢复后重新写入缓存并返回正常推荐
+        batch.side_effect = None
+        batch.return_value = [[0.1] * app.config["EMBEDDING_DIM"]]
+        _seed_profile(fake_mongo, app, world.viewer["id"])
+        fake_redis.store[key] = cached
+        assert client.get(HOME_URL, headers=headers).get_json()["data"] == warm
 
     def test_mongo_down_random_with_degraded(
         self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,

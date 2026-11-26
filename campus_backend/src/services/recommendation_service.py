@@ -114,9 +114,10 @@ def _recall_by_profile(user, user_vector: list[float]) -> list:
     return filtered[:PROFILE_TARGET]
 
 
-def _degraded_random(user, reason: str, exclude_ids: list[int]) -> dict:
+def _degraded_random(user, reason: str, exclude_ids: list[int] | None = None) -> dict:
     logger.info("推荐降级 user_id=%s: %s", user.id, reason)
-    items = _serialize(_random_feed(user, exclude_ids))
+    own_ids = _own_on_sale_ids(user) if exclude_ids is None else exclude_ids
+    items = _serialize(_random_feed(user, own_ids))
     return {
         "items": items,
         "degraded": True,
@@ -124,24 +125,49 @@ def _degraded_random(user, reason: str, exclude_ids: list[int]) -> dict:
     }
 
 
-def _compute(user, embedding_status: tuple[bool, str] | None = None) -> dict:
-    """缓存未命中路径的完整计算（含降级矩阵与缓存回写）。"""
-    # ---- 降级探测：mongo → embedding/chroma（任一不可用 → 全随机 + degraded）----
-    own_ids = _own_on_sale_ids(user)  # 自家 on_sale ⊂ 本校 on_sale，随机路径一并排除
+def _probe_chroma(user, own_ids: list[int] | None = None) -> dict | None:
+    """轻量校验 Chroma 可用性；异常时返回降级随机响应。"""
+    try:
+        chroma_client.get_collection().count()
+    except Exception as exc:  # noqa: BLE001 - Chroma 不可用
+        logger.warning(
+            "推荐降级 user_id=%s：向量库异常 %s: %s", user.id, type(exc).__name__, exc
+        )
+        return _degraded_random(user, RECALL_DEGRADED_REASON, own_ids)
+    return None
+
+
+def _probe_profile_and_embedding(
+    user, own_ids: list[int] | None = None
+) -> tuple[list[float] | None, dict | None]:
+    """按 Mongo → Embedding 顺序探测依赖；任一失败直接返回降级响应。"""
     try:
         user_vector = _profile_vector(user.id)
     except Exception as exc:  # noqa: BLE001 - Mongo 不可用
         logger.warning(
             "推荐降级 user_id=%s：画像存储异常 %s: %s", user.id, type(exc).__name__, exc
         )
-        return _degraded_random(user, PROFILE_STORE_UNAVAILABLE_REASON, own_ids)
-    available, probe_reason = embedding_status or embedding_client.is_available()
+        return None, _degraded_random(user, PROFILE_STORE_UNAVAILABLE_REASON, own_ids)
+    available, probe_reason = embedding_client.is_available()
     if not available:
         logger.warning(
             "推荐降级 user_id=%s：embedding 探测不可用（%s）", user.id, probe_reason
         )
-        return _degraded_random(user, EMBEDDING_UNAVAILABLE_REASON, own_ids)
+        return None, _degraded_random(user, EMBEDDING_UNAVAILABLE_REASON, own_ids)
+    return user_vector, None
+
+
+def _compute(user) -> dict:
+    """缓存未命中路径的完整计算（含降级矩阵与缓存回写）。"""
+    # ---- 降级探测：mongo → embedding → chroma（任一不可用 → 全随机 + degraded）----
+    own_ids = _own_on_sale_ids(user)  # 自家 on_sale ⊂ 本校 on_sale，随机路径一并排除
+    user_vector, degraded = _probe_profile_and_embedding(user, own_ids)
+    if degraded is not None:
+        return degraded
     if user_vector is None:
+        degraded = _probe_chroma(user, own_ids)
+        if degraded is not None:
+            return degraded
         # 冷启动：全随机 40（正常路径，无 degraded 标记）
         items = _serialize(_random_feed(user, own_ids))
     else:
@@ -175,8 +201,11 @@ def home_feed(user, refresh: bool = False) -> dict:
     if not refresh:
         cached = _read_cache(user)
         if cached is not None:
-            embedding_status = embedding_client.is_available()
-            if embedding_status[0]:
-                return {"items": cached}
-            return _compute(user, embedding_status)
+            _, degraded = _probe_profile_and_embedding(user)
+            if degraded is not None:
+                return degraded
+            degraded = _probe_chroma(user)
+            if degraded is not None:
+                return degraded
+            return {"items": cached}
     return _compute(user)

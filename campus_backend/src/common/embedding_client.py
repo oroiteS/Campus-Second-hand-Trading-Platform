@@ -27,8 +27,6 @@ BATCH_SIZE = 32
 # 单批请求超时（秒）与失败重试次数（共尝试 1 + RETRIES 次）
 TIMEOUT_S = 10.0
 RETRIES = 1
-# is_available 快速探测的 TCP 连接超时（秒）
-_PROBE_TIMEOUT_S = 1.0
 
 logger = logging.getLogger(__name__)
 
@@ -177,31 +175,17 @@ def active_model() -> str:
     return (current_app.config.get(key) or "").strip()
 
 
-def _probe_tcp(endpoint: _Endpoint) -> None:
-    parsed = urlparse(endpoint.base_url)
-    host, port = parsed.hostname, parsed.port
-    if not host:
-        raise ValueError("embedding 端点缺少主机名")
-    if port is None:
-        port = 443 if parsed.scheme == "https" else 80
-    with socket.create_connection((host, port), timeout=_PROBE_TIMEOUT_S):
-        pass
-
-
 def is_available() -> tuple[bool, str]:
-    """固定模式快速探测 TCP。auto 用真实请求选择端点，与健康探测口径一致。"""
+    """对候选端点执行真实轻量推理探活（与健康探测超时及模式隔离口径一致）。"""
     mode = _endpoint_mode()
     candidates = _candidate_endpoints(mode)
     g.pop("_embedding_endpoint", None)
     g.pop("_embedding_probe", None)
     reason = "embedding 端点配置不完整或未启用"
     for endpoint in candidates:
+        timeout = 5.0 if endpoint.mode == "cloud" else 15.0
         try:
-            if mode == "auto":
-                timeout = 5.0 if endpoint.mode == "cloud" else 15.0
-                _embed_batch(endpoint, ["ping"], timeout=timeout)
-            else:
-                _probe_tcp(endpoint)
+            _embed_batch(endpoint, ["ping"], timeout=timeout)
         except Exception as exc:  # noqa: BLE001 - 探测失败时尝试下一端点
             reason = f"embedding {endpoint.mode} 探测失败: {type(exc).__name__}"
             if endpoint.mode == "cloud" and len(candidates) > 1:
