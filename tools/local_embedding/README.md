@@ -176,11 +176,11 @@ campus_backend (Py3.12, 无 torch)
          └─ 只探本侧车 EMBEDDING_LOCAL_BASE_URL（默认 http://127.0.0.1:8010/v1）
               → 可用则 mode=local；否则 mode=null / status=down
             （不读云端配置、不发云端请求、无 5s 云端等待）
-       EMBEDDING_MODE=auto（旧行为）
-         ├─ 1) 云端 EMBEDDING_BASE_URL（5s 超时）→ 可用则 mode=cloud
-         └─ 2) 云端失败且 EMBEDDING_LOCAL_ENABLED → 本侧车 → mode=local
+       EMBEDDING_MODE=auto（云端优先 + 本地兜底）
+         ├─ 1) 云端 EMBEDDING_BASE_URL（单端点 3s 硬截止）→ 可用则 mode=cloud
+         └─ 2) 云端失败且 EMBEDDING_LOCAL_ENABLED → 本侧车（单端点 3s 硬截止）→ mode=local
        EMBEDDING_MODE=cloud
-         └─ 只探云端；失败即 mode=null（不回落本侧车）
+         └─ 只探云端（单端点 3s 硬截止）；失败即 mode=null（不回落本侧车）
 ```
 
 后端 `.env`（`campus_backend/.env.example` 有模板）：
@@ -196,28 +196,29 @@ EMBEDDING_LOCAL_ENABLED=true                             # 仅 auto 模式用于
 `/api/health` 仍返回 **HTTP 200**，仅 `data.status = degraded`、
 `data.embedding.mode = null`。
 
-### 探活耗时（P3-1）
+### 探活耗时与三级预算（P3-1 / b6 对齐）
 
-耗时取决于 `EMBEDDING_MODE`：
+三个层级的硬超时预算口径如下（与 `embedding_client.py`、`system_service.py`、`campus_frontend/src/api/config.ts` 一致）：
+- **单端点探活/推理硬截止**：云端 `3s`、本地 `3s`（均受单调时钟墙钟截止约束，含慢滴截断）；
+- **`/api/health` 并发整体预算**：四库探针并发 `3s`，Embedding 预算在 `local`/`cloud` 为 **`3.5s`**、在 `auto` 为 **`6.5s`**（留 0.5s 供 SDK 清理与切换）；
+- **前端读接口客户端超时**：`/api/health`、`/api/recommendations/home`、`/api/products/search` 统一配置为 **`15s`**（交互式推荐/搜索服务端另设 `10s` 请求级共享预算，确保慢响应总能在前端截止前返回降级 200）。
 
-| 模式 / 场景 | 大致耗时 | 说明 |
+| 模式 / 场景 | 典型耗时 | 最坏耗时（硬截止） |
 | --- | --- | --- |
-| **`local`（默认）+ 本侧车正常** | **数 ms – 数十 ms** | 只探本侧车，**没有 5s 云端等待** |
-| `local` + 本侧车未启动 | 立即失败 | 连接拒绝，仍 HTTP 200 + `degraded` |
-| `local` + 本侧车挂死 | ≤15s | 本地探活超时 |
+| **`local`（默认）+ 本侧车正常** | **数 ms – 数十 ms** | 只探本侧车，**无云端等待** |
+| `local` + 本侧车未启动 | 立即失败（连接拒绝） | ≤ `3.5s`（HTTP 200 + `degraded`） |
+| `local` + 本侧车挂死/慢滴 | — | **`≤ 3.5s`**（单端 `3s` + 0.5s 收口） |
 | `auto` + 云端正常 | 数十 ms – 1s | 只打云端，不碰本地 |
-| `auto` + 云端不可达 | **≈5s + 本地耗时** | 云端 5s 超时**之后**才探本侧车 |
-| `auto` + 云端 5xx 秒回 | < 1s + 本地耗时 | 立即降级探本地 |
-| `auto` + 云端与本地都不通 | ≈20s | 5s + 本地 15s 超时 |
-| `cloud` + 云端不可达 | ≈5s | 只探云端，不回落本地 |
+| `auto` + 云端不可达、本地正常 | **≈ 3s + 本地耗时** | 云端 `3s` 硬截止后自动切本侧车 |
+| `auto` + 云端 5xx 秒回 | < 1s + 本地耗时 | 立即回退探本地 |
+| `auto` + 云端与本地均阻塞/慢滴 | — | **`≤ 6.5s`**（双端 `2×3s` + 0.5s 收口） |
+| `cloud` + 云端不可达/阻塞 | — | **`≤ 3.5s`**（不回落本地） |
 
-默认 `local` 模式下 `/api/health` 不再有那 5s 停顿。后端探活**回环 / 本机地址**
+默认 `local` 模式下 `/api/health` 无云端等待。后端探活**回环 / 本机地址**
 （`127.0.0.0/8`、`localhost`、`::1`、`::ffff:127.0.0.1`、`0.0.0.0`）时**强制直连、
 绕过系统代理**，所以本机开着 Clash 等全局代理也不影响本侧车的探活结论与耗时。
 ⚠️ 若把侧车改配到**非回环地址**（`172.x` / docker 服务名 / `host.docker.internal`），
-该保护不生效，请求会重新走系统代理（退化成 502 + 秒级耗时），详见后端 README 的适用边界。只有在 `auto` 模式下
-（云端优先顺序决定）才会出现「云端地址不可达 → health 慢约 5 秒」；此时前端/
-联调请按 ≥20s 设超时。
+该保护不生效，请求会重新走系统代理（退化成 502 + 秒级耗时），详见后端 README 的适用边界。前端与联调调用方对 `/api/health` 统一按 **`15s`** 客户端超时配置即可覆盖所有模式的最坏降级窗口（`≤ 6.5s`）。
 
 ## 实现关键点
 

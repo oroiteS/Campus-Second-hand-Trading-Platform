@@ -93,19 +93,20 @@ Embedding 端点的探测策略由 `EMBEDDING_MODE` 决定，**默认 `local`：
   > 请求会重新走系统代理——实测会以绝对 URI 进代理并退化成「502 + 秒级耗时」。
   > 届时需在探针侧显式指定 `trust_env=False`，或给代理加 `no_proxy` 例外。
 
-**探活耗时（按模式分别表述）**：
+**探活耗时与三级预算（与代码实装对齐）**：
+- 单端点探活/推理硬截止：云端 `3s`、本地 `3s`；
+- `/api/health` 并发整体预算：`local`/`cloud` **`3.5s`**、`auto` **`6.5s`**（四库并发各 `3s`）；
+- 前端客户端请求超时：`/api/health`、`/api/recommendations/home`、`/api/products/search` 统一 **`15s`**（交互式推荐/搜索服务端另设 `10s` 共享请求预算）。
 
-| 模式 / 场景 | 典型耗时 | 最坏耗时 |
+| 模式 / 场景 | 典型耗时 | 最坏耗时（硬截止） |
 | --- | --- | --- |
-| `local` + 侧车正常 | 数 ms ~ 数十 ms | 本地 15s 超时 |
-| `local` + 侧车未起 | 立即失败（连接拒绝） | 本地 15s 超时 |
-| `cloud` + 云端正常 | 数十 ms ~ 1s | 云端 5s 超时 |
-| `auto` + 云端不可达、本地正常 | **5s +** 本地耗时 | 5s + 15s ≈ 20s |
-| `auto` + 双不可达 | — | ≈ 20s |
+| `local` + 侧车正常 | 数 ms ~ 数十 ms | ≤ `3.5s` |
+| `local` + 侧车未起/挂死 | 立即失败（连接拒绝） | ≤ `3.5s`（单端 `3s` + 0.5s 收口） |
+| `cloud` + 云端正常/阻塞 | 数十 ms ~ 1s | ≤ `3.5s`（不回落本地） |
+| `auto` + 云端不可达、本地正常 | **≈ 3s +** 本地耗时 | ≤ `6.5s` |
+| `auto` + 双不可达/慢滴 | — | ≤ `6.5s`（双端 `2×3s` + 0.5s 收口） |
 
-也就是说：**默认 `local` 模式的 health 不再有那 5s 云端等待**，接口从「最坏
-≈20s」降到「最坏 ≈15s、常态数十 ms」。健康检查调用方按所选模式设定超时：
-`local` / `cloud` 可按 ≥15s，`auto` 才需要 ≥20s。
+也就是说：**默认 `local` 模式无云端等待**，且所有模式在极端阻塞或慢滴故障下均于 **`≤ 6.5s`** 内返回 HTTP 200 降级响应，客户端按 **`15s`** 设超时即可安全接收全部降级结果。
 
 **切回云端**：只改一行 `.env` 即可（不需要改代码，也不需要重启之外的任何操作）：
 
@@ -122,7 +123,7 @@ EMBEDDING_MODE=auto    # 云端优先 + 本地兜底（推荐，最平滑）
 
 ```bash
 # 仓库根执行（首次加载模型约 3s，默认监听 127.0.0.1:8010）
-~/my/torch_python/.venv/bin/python tools/local_embedding/server.py
+~/my/python/.venv/bin/python tools/local_embedding/server.py
 curl -s http://127.0.0.1:8010/health | python3 -m json.tool
 # → status=ok, dim=1024, device=mps, selftest=ok
 ```
