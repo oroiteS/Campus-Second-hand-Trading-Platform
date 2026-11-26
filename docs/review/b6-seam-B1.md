@@ -115,4 +115,3 @@
 ### 7. 收尾
 
 **✅ 通过。** 在指定提交复核 `git --no-optional-locks status --short`，输出为空。分支 `integration/b6-release`，HEAD `f3ad5a5c3fa79e7909206072a2d5283e28a52164`；基线 `015346d491962ac267a784871faf98d16ce2f6b0`。本轮离线证据在 `/tmp/b6-batch-review/seam/`，最终 Git 回执见该目录 `final-git.txt`。对应历史收尾定位 `docs/review/b6-联调-R3.md:44–48`。
-
