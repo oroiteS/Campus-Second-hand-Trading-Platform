@@ -545,3 +545,48 @@ class TestSendMessageService:
         assert fake_redis.llen(cs.recent_key(conv_id)) == 50
         newest = json.loads(fake_redis.lrange(cs.recent_key(conv_id), 0, 0)[0])
         assert newest["content"] == "m54"  # 最新在头
+
+
+@pytest.mark.parametrize("send_during_watch", [True, False])
+def test_read_through_message_50_preserves_concurrent_message_51(
+    client, pair, conv_id, make_auth_header, fake_redis, monkeypatch, send_during_watch,
+):
+    alice, bob = pair
+    for number in range(1, 51):
+        message = _service_send(alice["id"], conv_id, content=str(number))["message"]
+    cutoff = message["id"]
+    newest = {}
+    lrange = fake_redis.lrange
+
+    def send_newest():
+        newest.update(_service_send(alice["id"], conv_id, content="51")["message"])
+
+    def send_after_snapshot(key, start, end):
+        result = lrange(key, start, end)
+        if key == cs.recent_key(conv_id) and not newest:
+            send_newest()
+        return result
+
+    if send_during_watch:
+        monkeypatch.setattr(fake_redis, "lrange", send_after_snapshot)
+    else:
+        send_newest()
+    headers = make_auth_header(bob["id"])
+    response = client.post(
+        f"/api/conversations/{conv_id}/read",
+        headers=headers,
+        json={"last_message_id": cutoff},
+    )
+    assert response.status_code == 200
+    assert not fake_redis.exists(cs.recent_key(conv_id), cs.meta_key(conv_id))
+    history = client.get(f"/api/conversations/{conv_id}/messages", headers=headers)
+    assert history.status_code == 200
+    items = history.get_json()["data"]["items"]
+    assert len(items) == 20
+    assert items[0]["id"] == newest["id"] and items[0]["read_at"] is None
+    assert all(item["read_at"] is not None for item in items[1:])
+    sql_unread = ChatMessage.query.filter_by(
+        conversation_id=conv_id, receiver_id=bob["id"], read_at=None,
+    ).count()
+    data = client.get("/api/conversations", headers=headers).get_json()["data"]
+    assert data["items"][0]["unread_count"] == sql_unread == 1

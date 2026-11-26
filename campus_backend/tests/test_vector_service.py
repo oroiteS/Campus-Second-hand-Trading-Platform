@@ -189,6 +189,30 @@ class TestUpdateStatusMetadata:
         assert doc["status"] == "off_sale"
         assert doc["vector"] == fake_chroma.vectors[str(product.id)]  # 向量未变
 
+    def test_status_sync_keeps_chroma_model_paired_with_vector_after_fault(
+        self, app, product, fake_mongo, fake_chroma, fake_embedding, monkeypatch,
+    ):
+        from src.common import embedding_client
+
+        vector_service.attempt_sync(product)
+        item_id = str(product.id)
+        old = fake_chroma.vectors[item_id]
+        new = [value * -1 for value in old]
+        with monkeypatch.context() as patch:
+            patch.setattr(embedding_client, "active_model", lambda: "recovered-cloud")
+            patch.setattr(embedding_client, "embed_texts", lambda texts: [new])
+            fake_chroma.fail["fail"] = True
+            with pytest.raises(ConnectionError):
+                vector_service.attempt_sync(product)
+        assert fake_chroma.vectors[item_id] == old
+
+        fake_chroma.fail["fail"] = False
+        product.status = "off_sale"
+        vector_service.update_status_metadata(product)
+        assert fake_chroma.vectors[item_id] == new
+        assert fake_chroma.metadatas[item_id]["model"] == "recovered-cloud"
+        assert fake_chroma.metadatas[item_id]["status"] == "off_sale"
+
     def test_missing_doc_falls_back_to_full_sync(
         self, app, product, fake_mongo, fake_chroma, fake_embedding
     ):
@@ -401,3 +425,36 @@ class TestFakeChromaStubSemantics:
         fake_chroma.upsert(ids=["1"], embeddings=[[1.0, 0.0]])
         assert fake_chroma.count() == 1
 
+
+def test_dependency_stubs_match_used_keyword_types_and_chroma_validation(
+    fake_mongo, fake_redis, fake_chroma,
+):
+    from chromadb.errors import DuplicateIDError
+    from redis.exceptions import ResponseError
+
+    collection = fake_mongo["test"]
+    collection.insert_one({"id": 1})
+    collection.insert_one({"id": 2})
+    assert collection.find_one(filter={"id": 2}) == {"id": 2}
+
+    fake_redis.set("key", "value", ex=13)
+    assert fake_redis.ttls["key"] == 13
+    with pytest.raises(ResponseError, match="WRONGTYPE"):
+        fake_redis.rpush("key", "item")
+    assert fake_redis.get("key") == "value"
+    fake_redis.rpush("list", "item")
+    assert fake_redis.set("list", "value", ex=13, nx=True) is None
+    with pytest.raises(ResponseError, match="WRONGTYPE"):
+        fake_redis.get("list")
+    fake_redis.set("list", "replacement")
+    assert fake_redis.get("list") == "replacement"
+
+    fake_chroma.upsert(["1"], [[1.0, 0.0]], [{"status": "on_sale", "model": "v1"}], ["doc"])
+    where = {"$and": [{"status": "on_sale"}, {"model": "v1"}]}
+    result = fake_chroma.query([[1.0, 0.0]], None, None, None, None, 1, where)
+    assert result["ids"] == [["1"]]
+    assert fake_chroma.documents["1"] == "doc"
+    with pytest.raises(DuplicateIDError):
+        fake_chroma.upsert(["1", "1"], [[1.0, 0.0], [1.0, 0.0]])
+    with pytest.raises(ValueError):
+        fake_chroma.query([[1.0, 0.0]], where={"status": "on_sale", "model": "v1"})

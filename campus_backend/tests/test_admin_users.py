@@ -267,7 +267,9 @@ class TestBanTwoChains:
         result = user_service.admin_set_status(
             SimpleAdmin(admin["id"]), target["id"], {"action": "ban"}
         )
-        assert result["status"] == "banned"  # 封禁成功（不回滚）
+        assert result["status"] == "banned"
+        assert result["degraded"] is True
+        assert "令牌黑名单同步失败" in result["degraded_reason"]
         fake_redis.fail = False
         res = client.get("/api/products", headers=stale)
         assert (res.status_code, res.get_json()["code"]) == (403, 2006)
@@ -489,3 +491,47 @@ class TestDisplayNameRecalcRegression:
             nickname="小李",
         )
         assert single_user["display_name"] == "小李-示例学院"  # 无后缀
+
+
+@pytest.mark.parametrize("action", ["ban", "revoke"])
+@pytest.mark.parametrize("fail_disconnect", [False, True])
+def test_admin_result_reports_only_real_socket_cleanup_failure(
+    client, admin, user_factory, school_fixtures, make_auth_header, monkeypatch,
+    action, fail_disconnect,
+):
+    from src.common import socketio as ws_common
+
+    target = user_factory(school_id=school_fixtures.multi.id, auth_status="approved")
+    headers = make_auth_header(admin["id"])
+    url = f"/api/admin/users/{target['id']}"
+    if fail_disconnect:
+        ws_common.gate.register("sid-cleanup-failure", target["id"])
+
+    def fail(sid, *, namespace):
+        assert namespace == "/"
+        assert sid == "sid-cleanup-failure"
+        stored = db.session.get(User, target["id"])
+        if action == "ban":
+            assert stored.status == "banned"
+        else:
+            assert stored.auth_status == "unverified"
+        raise ConnectionError("socket disconnect failed")
+
+    monkeypatch.setattr(ws_common.socketio.server, "disconnect", fail)
+    if action == "ban":
+        response = client.patch(f"{url}/status", headers=headers, json={"action": action})
+    else:
+        response = client.post(f"{url}/certification/revoke", headers=headers)
+    assert response.status_code == 200
+    data = response.get_json()["data"]
+    if fail_disconnect:
+        assert data["degraded"] is True
+        assert "连接断开失败" in data["degraded_reason"]
+        assert ws_common.is_quarantined("sid-cleanup-failure")
+    else:
+        assert "degraded" not in data and "degraded_reason" not in data
+
+    if action == "ban":
+        response = client.patch(f"{url}/status", headers=headers, json={"action": "unban"})
+        assert response.status_code == 200
+        assert "degraded" not in response.get_json()["data"]

@@ -64,7 +64,8 @@ def _query_vector(app, q: str) -> list[float]:
 
 
 def _seed(
-    fake_chroma, product, query_vector, weight: float, *, school_id: int, status: str = "on_sale"
+    fake_chroma, product, query_vector, weight: float, *, school_id: int, status: str = "on_sale",
+    model: str = "fake-embedding-model",
 ):
     """种子向量 = weight×查询向量 + (1-weight)×固定正交轴（weight 越大余弦越近）。"""
     from src.services.vector_service import build_text
@@ -82,7 +83,7 @@ def _seed(
         ids=[str(product.id)],
         embeddings=[[c / norm for c in mixed]],
         documents=[build_text(product, "")],
-        metadatas=[{"school_id": school_id, "status": status}],
+        metadatas=[{"school_id": school_id, "status": status, "model": model}],
     )
 
 
@@ -385,11 +386,10 @@ class TestDegraded:
         """S-6：``degraded_reason`` 只回固定文案，不携带异常/主机/端口细节。"""
         from src.common import embedding_client
 
-        monkeypatch.setattr(
-            embedding_client,
-            "is_available",
-            lambda: (False, "ConnectionError: 10.9.9.9:8010 refused"),
-        )
+        def reject_embedding(texts, *, interactive=False):
+            raise ConnectionError("10.9.9.9:8010 refused")
+
+        monkeypatch.setattr(embedding_client, "embed_texts", reject_embedding)
 
         res = client.get(
             SEARCH_URL,
@@ -415,7 +415,7 @@ class TestDegraded:
 
 
 class TestAdminScope:
-    def test_admin_search_cross_school_where_only_status(
+    def test_admin_search_cross_school_filters_status_and_model(
         self,
         app,
         client,
@@ -479,7 +479,9 @@ class TestAdminScope:
         )
 
         assert res.status_code == 200
-        assert captured["where"] == {"status": "on_sale"}  # 无 school_id 条件
+        assert captured["where"] == {
+            "$and": [{"status": "on_sale"}, {"model": "fake-embedding-model"}],
+        }
         ids = [item["id"] for item in res.get_json()["data"]["items"]]
         # 跨校可达：他校 d（0.99 最相似）排在本校 a 之前；下架 E 被过滤
         assert ids == [scene.products["d"].id, scene.products["a"].id]
@@ -529,13 +531,13 @@ class TestValidation:
         """W-2：筛选校验前置——非法筛选直接 9001，不做探活、不打降级日志。"""
         from src.common import embedding_client
 
-        probes: list[int] = []
+        calls = []
 
-        def _is_available():
-            probes.append(1)
-            return True, "ok"
+        def embed(texts, *, interactive=False):
+            calls.extend(texts)
+            raise AssertionError("参数校验应先于向量化")
 
-        monkeypatch.setattr(embedding_client, "is_available", _is_available)
+        monkeypatch.setattr(embedding_client, "embed_texts", embed)
         viewer = user_factory(
             username="viewer01",
             school_id=school_fixtures.multi.id,
@@ -552,5 +554,67 @@ class TestValidation:
         assert res.status_code == 422
         assert res.get_json()["code"] == 9001
         assert "price_min" in res.get_json()["data"]["fields"]
-        assert probes == []  # 未触达 embedding 探活
+        assert calls == []
         assert not any("搜索降级" in r.message for r in caplog.records)
+
+
+def test_search_filters_model_used_to_embed_query(
+    app, client, scene, fake_chroma, make_auth_header, monkeypatch,
+):
+    from src.common import embedding_client
+
+    query = _query_vector(app, QUERY)
+    cloud_item, local_item = scene.products["a"], scene.products["b"]
+    _seed(fake_chroma, cloud_item, query, 0.8, school_id=scene.school_id, model="cloud")
+    _seed(fake_chroma, local_item, query, 1, school_id=scene.school_id, model="local")
+    active = None
+    requested_model = None
+
+    def embed(texts, *, interactive):
+        nonlocal active
+        assert interactive and len(texts) == 1
+        active = requested_model
+        return [query]
+
+    monkeypatch.setattr(embedding_client, "embed_texts", embed)
+    monkeypatch.setattr(embedding_client, "active_model", lambda: active)
+    headers = make_auth_header(scene.viewer["id"])
+    for model, item in [("cloud", cloud_item), ("local", local_item), ("cloud", cloud_item)]:
+        requested_model = model
+        result = client.get(SEARCH_URL, headers=headers, query_string={"q": QUERY})
+        data = result.get_json()["data"]
+        assert "degraded" not in data
+        assert [entry["id"] for entry in data["items"]] == [item.id]
+
+    fake_chroma.delete(ids=[str(cloud_item.id)])
+    result = client.get(SEARCH_URL, headers=headers, query_string={"q": QUERY})
+    assert result.status_code == 200
+    data = result.get_json()["data"]
+    assert data["degraded"] is True
+    assert cloud_item.id in [entry["id"] for entry in data["items"]]
+
+
+def test_vector_search_top_60_after_filter_and_like_keeps_full_total(
+    app, client, scene, product_factory, fake_chroma, fake_embedding, make_auth_header,
+):
+    seller = scene.seller
+    category_id = scene.products["a"].category_id
+    query = _query_vector(app, QUERY)
+    filtered = product_factory(seller, category_id, title=f"{QUERY} filtered", price="999")
+    _seed(fake_chroma, filtered, query, 1.0, school_id=scene.school_id)
+    products = []
+    for index in range(62):
+        product = product_factory(seller, category_id, title=f"{QUERY} {index}", price="20")
+        _seed(fake_chroma, product, query, 0.95 - index * 0.008, school_id=scene.school_id)
+        products.append(product)
+    headers = make_auth_header(scene.viewer["id"])
+    params = {"q": QUERY, "page": 2, "page_size": 40, "price_max": "50"}
+    data = client.get(SEARCH_URL, headers=headers, query_string=params).get_json()["data"]
+    assert "degraded" not in data
+    assert (data["total"], data["pages"]) == (60, 2)
+    assert [item["id"] for item in data["items"]] == [p.id for p in products[40:60]]
+
+    fake_embedding.fail = True
+    fallback = client.get(SEARCH_URL, headers=headers, query_string=params).get_json()["data"]
+    assert fallback["degraded"] is True
+    assert fallback["total"] >= 62

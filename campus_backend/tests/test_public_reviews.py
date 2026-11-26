@@ -157,7 +157,7 @@ class TestCacheIsolationAndStats:
         assert items[0]["reviewer"] == "买家"  # 未读旧键（旧键 reviewer 是对象）
         assert all(set(i) == {"rating", "content", "created_at", "reviewer"} for i in items)
         # 新键已写入（后续读取走 v2 缓存）
-        assert review_list_cache_key(seller["id"], 1) in fake_redis.store
+        assert review_list_cache_key(seller["id"], 1, 20) in fake_redis.store
 
     def test_stats_aggregate_cache_preserved(
         self, client, reviewed_pair, make_auth_header, fake_redis, user_factory,

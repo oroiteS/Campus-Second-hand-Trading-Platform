@@ -254,3 +254,22 @@ def test_seed_cli_propagates_chroma_delete_failure(app, db_create_all, monkeypat
 
     assert "synced" not in capsys.readouterr().out
     assert len(_all(Product)) == 300  # 向量阶段失败时关系事务已提交。
+
+
+def test_seed_lost_commit_reply_keeps_committed_files(app, db_create_all, monkeypatch, caplog):
+    commit = db.session.commit
+
+    def commit_without_reply():
+        commit()
+        raise ConnectionError("提交回执丢失")
+
+    monkeypatch.setattr(db.session, "commit", commit_without_reply)
+    with pytest.raises(ConnectionError, match="提交回执丢失"):
+        seed_data.seed(skip_vectors=True)
+
+    images, covers = _all(Image), _all(OrderCover)
+    assert images and covers and _all(User) and _all(Product)
+    upload_dir = Path(app.config["UPLOAD_DIR"])
+    for path in [*(row.path for row in images), *(row.storage_key for row in covers)]:
+        assert (upload_dir / path).read_bytes().startswith(b"\x89PNG")
+    assert "提交结果未知" in caplog.text

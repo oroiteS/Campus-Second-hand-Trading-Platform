@@ -24,6 +24,7 @@ import json
 import logging
 
 from flask import current_app
+from redis.exceptions import WatchError
 from sqlalchemy import func, or_
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
@@ -239,12 +240,12 @@ def _rebuild_unread_meta(conversation: Conversation, field: str, count: int) -> 
         logger.warning("meta 未读重建失败（下次 miss 重试）key=%s: %s", key, exc)
 
 
-def _invalidate_cache(key: str) -> None:
+def _invalidate_cache(*keys: str) -> None:
     """尽力作废半写缓存，后续读取失效时回源 MySQL。"""
     try:
-        _chat_redis().delete(key)
+        _chat_redis().delete(*keys)
     except Exception as exc:  # noqa: BLE001 - 缓存作废失败仅日志
-        logger.warning("聊天缓存作废失败 key=%s: %s", key, exc)
+        logger.warning("聊天缓存作废失败 keys=%s: %s", keys, exc)
 
 
 # ---- 成员校验（REST / WS 共用）----
@@ -760,49 +761,44 @@ def mark_read(user: User, conversation_id: int, payload: dict) -> tuple[dict, Co
 def _clear_unread_cache(
     conversation: Conversation, viewer_id: int, effective: int, read_at
 ) -> None:
-    """Redis meta 未读清零 + recent 内受影响消息 read_at 同步。
-
-    recent 同步是「缓存直读路径与 MySQL 输出一致」的关键：mark_read 改写
-    后缓存条目携带真实 read_at（发送时恒 null）。任何失败仅日志（降级窗口
-    内允许陈旧、下一次 mark_read / 新消息 LPUSH 恢复自愈，审查重点 6）。
-    """
+    """同步已读状态。与发送或其他已读事务冲突时，作废缓存并回源。"""
     key_recent = recent_key(conversation.id)
     key_meta = meta_key(conversation.id)
-    recent_pending = False
     try:
         client = _chat_redis()
-        entries = client.lrange(key_recent, 0, -1)
-        changed = False
-        parsed = []
-        for raw in entries:
-            item = json.loads(raw)
-            if (
-                item.get("sender_id") != viewer_id
-                and item.get("message_id", 0) <= effective
-                and item.get("read_at") is None
-            ):
-                item["read_at"] = iso8(read_at)
-                changed = True
-            parsed.append(item)
-        if changed:
-            recent_pending = True
-            with client.pipeline(transaction=True) as pipe:
-                pipe.delete(key_recent)
-                pipe.rpush(key_recent, *(json.dumps(item, ensure_ascii=False) for item in parsed))
-                pipe.expire(key_recent, CHAT_META_TTL_SECONDS)
-                pipe.execute()
-            recent_pending = False
-        client.hset(key_meta, key=_unread_field(conversation, viewer_id), value=0)
-        client.expire(key_meta, CHAT_META_TTL_SECONDS)  # F2：成功写顺续期（见常量注）
-    except Exception as exc:  # noqa: BLE001 - 缓存降级（MySQL 已权威置值）
+        with client.pipeline(transaction=True) as pipe:
+            pipe.watch(key_recent, key_meta)
+            entries = [json.loads(raw) for raw in pipe.lrange(key_recent, 0, -1)]
+            meta = pipe.hgetall(key_meta)
+            newer_message = int(meta.get("last_message_id", 0)) > effective or any(
+                item["message_id"] > effective for item in entries
+            )
+            pipe.multi()
+            if newer_message:
+                # 截止点之后已有消息，保留由 SQL 计算的剩余未读数。
+                pipe.delete(key_recent, key_meta)
+            else:
+                changed = False
+                for item in entries:
+                    if item.get("sender_id") != viewer_id and item.get("read_at") is None:
+                        item["read_at"] = iso8(read_at)
+                        changed = True
+                if changed:
+                    pipe.delete(key_recent)
+                    pipe.rpush(
+                        key_recent, *(json.dumps(item, ensure_ascii=False) for item in entries)
+                    )
+                    pipe.expire(key_recent, CHAT_META_TTL_SECONDS)
+                pipe.hset(key_meta, key=_unread_field(conversation, viewer_id), value=0)
+                pipe.expire(key_meta, CHAT_META_TTL_SECONDS)
+            pipe.execute()
+    except WatchError:
+        _invalidate_cache(key_recent, key_meta)
+    except Exception as exc:  # noqa: BLE001 - MySQL 已持久化已读状态
         current_app.logger.warning(
-            "已读缓存清零失败（仅日志，MySQL 权威）conversation_id=%s: %s",
-            conversation.id,
-            exc,
+            "已读缓存同步失败 conversation_id=%s: %s", conversation.id, exc
         )
-        if recent_pending:
-            _invalidate_cache(key_recent)
-        _invalidate_cache(key_meta)
+        _invalidate_cache(key_recent, key_meta)
 
 
 # ---- 发送（WS 专用，FR-CHT-04 权威序）----

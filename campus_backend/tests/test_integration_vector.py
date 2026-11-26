@@ -97,7 +97,7 @@ class TestPublishToVector:
         assert len(fake_embedding.calls) == 1
         assert fake_chroma.vectors[str(product_id)] == doc["vector"]
         assert fake_chroma.documents[str(product_id)] == fake_embedding.calls[0]
-        assert fake_chroma.metadatas[str(product_id)] == doc["metadata"]
+        assert fake_chroma.metadatas[str(product_id)] == {**doc["metadata"], "model": doc["model"]}
         assert mongo.find_one({"product_id": product_id}) == doc
 
     def test_edit_title_rebuilds_vector(

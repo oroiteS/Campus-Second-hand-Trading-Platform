@@ -6,11 +6,13 @@
 真实环境复核）。
 """
 
+import errno
 import fcntl
 import os
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -337,3 +339,31 @@ class TestUploadsExclusiveSave:
             uploads.save_exclusive(rel, b"incoming")
         assert exc_info.value.error.code == 9001
         assert target.read_bytes() == b"tampered"  # 未覆盖
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_exclusive_upload_recovers_after_disk_failure(app, monkeypatch, existing):
+    rel_path = "student_card/seed/example.png"
+    directory = Path(app.config["UPLOAD_DIR"]) / "student_card/seed"
+    target = directory / "example.png"
+    data = b"complete PNG"
+    with app.app_context():
+        if existing:
+            assert uploads.save_exclusive(rel_path, data) == target
+
+        def fail_mid_write(fd):
+            os.ftruncate(fd, 2)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(file_coordination.os, "fsync", fail_mid_write)
+            with pytest.raises(OSError) as failure:
+                uploads.save_exclusive(rel_path, data)
+            assert failure.value.errno == errno.ENOSPC
+            assert list(directory.iterdir()) == ([target] if existing else [])
+            if existing:
+                assert target.read_bytes() == data
+
+        assert uploads.save_exclusive(rel_path, data) == (None if existing else target)
+        assert target.read_bytes() == data
+        assert list(directory.iterdir()) == [target]

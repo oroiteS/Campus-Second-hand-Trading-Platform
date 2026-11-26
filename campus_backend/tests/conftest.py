@@ -37,8 +37,8 @@ from itertools import count
 from types import SimpleNamespace
 
 import pytest
-from chromadb.api.types import ReadLevel
-from redis.exceptions import ResponseError
+from chromadb.api.types import ReadLevel, validate_ids, validate_where
+from redis.exceptions import ResponseError, WatchError
 
 from src.app import create_app
 from src.common import redis_client, security
@@ -121,36 +121,62 @@ class FakeRedisPipeline:
     def __init__(self, client):
         self.client = client
         self.commands = []
+        self.watched = {}
+        self.in_multi = False
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc_info):
+        self.reset()
+
+    def reset(self):
         self.commands.clear()
+        self.watched.clear()
+        self.in_multi = False
+
+    def watch(self, *names):
+        self.client._maybe_fail()
+        self.watched.update((name, self.client.versions.get(name, 0)) for name in names)
+        return True
+
+    def unwatch(self):
+        self.client._maybe_fail()
+        self.watched.clear()
+        return True
+
+    def multi(self):
+        self.in_multi = True
 
     def __getattr__(self, name):
         command = getattr(self.client, name)
 
         def enqueue(*args, **kwargs):
+            if self.watched and not self.in_multi:
+                return command(*args, **kwargs)
             self.commands.append((command, args, kwargs))
             return self
 
         return enqueue
 
-    def execute(self):
+    def execute(self, raise_on_error=True):
         results = []
-        first_error = None
-        for command, args, kwargs in self.commands:
-            try:
-                results.append(command(*args, **kwargs))
-            except ResponseError as exc:
-                if first_error is None:
-                    first_error = exc
-        self.commands.clear()
-        if first_error is not None:
-            raise first_error
-        return results
-
+        try:
+            self.client._maybe_fail()
+            if any(self.client.versions.get(name, 0) != old for name, old in self.watched.items()):
+                raise WatchError("Watched variable changed.")
+            for command, args, kwargs in self.commands:
+                try:
+                    results.append(command(*args, **kwargs))
+                except ResponseError as exc:
+                    results.append(exc)
+            if raise_on_error:
+                for result in results:
+                    if isinstance(result, ResponseError):
+                        raise result
+            return results
+        finally:
+            self.reset()
 
 class FakeRedis:
     """内存 Redis 桩：覆盖限流（incr/expire/get/delete）与黑名单（setex/exists）。
@@ -165,7 +191,7 @@ class FakeRedis:
     - ``hset`` / ``hgetall``：评价统计 ``review:user:{id}:stats`` HASH
       （值一律存字符串，与真实 redis-py ``decode_responses=True`` 同构）；
     - ``keys(pattern)``：评价列表分页 ``review:user:{id}:page:*`` 失效用
-      （fnmatch 语义，仅扫描 string 键空间）。
+      （fnmatch 语义，扫描所有键类型）。
 
     b4be 纯增量五件（任务卡 §前置 5，全部先 ``self._maybe_fail()``）：
     - ``lpush(key, value)``：聊天 recent LIST 左插（新元素在头）；
@@ -186,6 +212,7 @@ class FakeRedis:
         self.zsets: dict[str, dict[str, float]] = {}
         # TTL 记录（b4 F2：meta 键自愈 TTL 断言用；键 → 最近一次 EXPIRE 秒数）
         self.ttls: dict[str, int] = {}
+        self.versions: dict[str, int] = {}
         self.fail = False
 
     def _maybe_fail(self) -> None:
@@ -196,25 +223,36 @@ class FakeRedis:
         assert transaction
         return FakeRedisPipeline(self)
 
+    def _touch(self, name: str) -> None:
+        self.versions[name] = self.versions.get(name, 0) + 1
+
+    def _check_type(self, name: str, expected: dict) -> None:
+        for bucket in (self.store, self.lists, self.hashes, self.zsets):
+            if bucket is not expected and name in bucket:
+                raise ResponseError(
+                    "WRONGTYPE Operation against a key holding the wrong kind of value"
+                )
+
     def get(self, name: str) -> str | None:
         self._maybe_fail()
+        self._check_type(name, self.store)
         return self.store.get(name)
 
     def set(
         self, name: str, value: str, ex: int | None = None, *, nx: bool = False
     ) -> bool | None:
         self._maybe_fail()
-        if nx and name in self.store:
+        if nx and self.exists(name):
             return None
+        self.delete(name)
         self.store[name] = str(value)
+        if ex is not None:
+            self.ttls[name] = int(ex)
+        self._touch(name)
         return True
 
     def setex(self, name: str, time: int, value: str) -> bool:
-        self._maybe_fail()
-        self.store[name] = str(value)
-        # SETEX = SET + EXPIRE：记录 TTL（b5be revoke_all 黑名单 TTL 断言用）
-        self.ttls[name] = int(time)
-        return True
+        return bool(self.set(name, value, ex=time))
 
     def delete(self, *names: str) -> int:
         """DEL 任意类型键（string/list/hash/zset 四键空间，与 redis-py 同构）。
@@ -234,6 +272,7 @@ class FakeRedis:
             )
             if existed:
                 self.ttls.pop(key, None)
+                self._touch(key)
                 removed += 1
         return removed
 
@@ -246,7 +285,9 @@ class FakeRedis:
 
     def incr(self, name: str, amount: int = 1) -> int:
         self._maybe_fail()
+        self._check_type(name, self.store)
         value = int(self.store.get(name, "0")) + amount
+        self._touch(name)
         self.store[name] = str(value)
         return value
 
@@ -255,6 +296,7 @@ class FakeRedis:
         if not self.exists(name):
             return False
         self.ttls[name] = time
+        self._touch(name)
         return True
 
     # ---- 哈希操作（b3be 评价统计缓存；b4be 扩单字段与 hincrby）----
@@ -271,6 +313,8 @@ class FakeRedis:
         返回新增字段数（redis-py 语义）；值一律转字符串存储。
         """
         self._maybe_fail()
+        self._check_type(name, self.hashes)
+        self._touch(name)
         bucket = self.hashes.setdefault(name, {})
         added = 0
         if key is not None:
@@ -285,11 +329,14 @@ class FakeRedis:
 
     def hgetall(self, name: str) -> dict:
         self._maybe_fail()
+        self._check_type(name, self.hashes)
         return dict(self.hashes.get(name, {}))
 
     def hincrby(self, name: str, key: str, amount: int = 1) -> int:
         """HASH 字段整型自增（返回自增后的值，int；存储字符串）。"""
         self._maybe_fail()
+        self._check_type(name, self.hashes)
+        self._touch(name)
         bucket = self.hashes.setdefault(name, {})
         current = int(bucket.get(str(key), "0"))
         bucket[str(key)] = str(current + amount)
@@ -298,6 +345,7 @@ class FakeRedis:
     def hdel(self, name: str, *keys: str) -> int:
         """HASH 删字段（redis-py 同构，返回实际删除字段数；b4 R2 F5 增量）。"""
         self._maybe_fail()
+        self._check_type(name, self.hashes)
         bucket = self.hashes.get(name)
         if bucket is None:
             return 0
@@ -306,34 +354,44 @@ class FakeRedis:
             if str(field) in bucket:
                 del bucket[str(field)]
                 removed += 1
+        if removed:
+            self._touch(name)
         if not bucket:
             del self.hashes[name]
+            self.ttls.pop(name, None)
         return removed
 
     def keys(self, pattern: str = "*") -> list[str]:
         self._maybe_fail()
-        return [k for k in self.store if fnmatch.fnmatchcase(k, pattern)]
+        names = self.store.keys() | self.lists.keys() | self.hashes.keys() | self.zsets.keys()
+        return [k for k in names if fnmatch.fnmatchcase(k, pattern)]
 
     # ---- 列表操作（b2be2 向量重试队列 queue:vector:retry）----
 
     def rpush(self, name: str, *values: str) -> int:
         self._maybe_fail()
+        self._check_type(name, self.lists)
+        self._touch(name)
         items = self.lists.setdefault(name, [])
         items.extend(map(str, values))
         return len(items)
 
     def lpop(self, name: str) -> str | None:
         self._maybe_fail()
+        self._check_type(name, self.lists)
         items = self.lists.get(name)
         if not items:
             return None
+        self._touch(name)
         value = items.pop(0)
         if not items:
             del self.lists[name]
+            self.ttls.pop(name, None)
         return value
 
     def llen(self, name: str) -> int:
         self._maybe_fail()
+        self._check_type(name, self.lists)
         return len(self.lists.get(name, []))
 
     # ---- 列表操作（b4be 聊天 recent LIST：LPUSH + LTRIM 0 49 + LRANGE）----
@@ -351,6 +409,8 @@ class FakeRedis:
     def lpush(self, name: str, *values: str) -> int:
         """左插（新元素在头）；返回列表长度。"""
         self._maybe_fail()
+        self._check_type(name, self.lists)
+        self._touch(name)
         items = self.lists.setdefault(name, [])
         items[:0] = map(str, reversed(values))
         return len(items)
@@ -358,18 +418,22 @@ class FakeRedis:
     def ltrim(self, name: str, start: int, end: int) -> bool:
         """闭区间截留（负索引支持）；空键 / 越界清空，恒返回 True。"""
         self._maybe_fail()
+        self._check_type(name, self.lists)
         items = self.lists.get(name)
         if items is not None:
+            self._touch(name)
             remaining = self._list_window(items, start, end)
             if remaining:
                 self.lists[name] = remaining
             else:
                 del self.lists[name]
+                self.ttls.pop(name, None)
         return True
 
     def lrange(self, name: str, start: int, end: int) -> list[str]:
         """闭区间读取（负索引支持），返回字符串列表。"""
         self._maybe_fail()
+        self._check_type(name, self.lists)
         return self._list_window(self.lists.get(name, []), start, end)
 
     # ---- 有序集合操作（b5be jti 登记簿：ZADD/ZREM/ZREMRANGEBYSCORE/
@@ -379,6 +443,8 @@ class FakeRedis:
     def zadd(self, name: str, mapping: dict[str, float]) -> int:
         """新增成员数（已存在成员仅更新 score，不重复计数，redis-py 语义）。"""
         self._maybe_fail()
+        self._check_type(name, self.zsets)
+        self._touch(name)
         bucket = self.zsets.setdefault(name, {})
         added = 0
         for member, score in mapping.items():
@@ -412,6 +478,7 @@ class FakeRedis:
     def zrange(self, name: str, start: int, end: int, *, withscores: bool = False):
         """按 score 升序闭区间切片（负索引自尾数，redis-py zrange 同构）。"""
         self._maybe_fail()
+        self._check_type(name, self.zsets)
         bucket = self.zsets.get(name, {})
         ordered = sorted(bucket.items(), key=lambda pair: (pair[1], pair[0]))
         n = len(ordered)
@@ -425,6 +492,7 @@ class FakeRedis:
     def _zrangebyscore(self, key, min_score, max_score, *, withscores: bool):
         """score 区间过滤（支持 '-inf'/'+inf'/数值；升序、闭区间端点）。"""
         self._maybe_fail()
+        self._check_type(key, self.zsets)
         bucket = self.zsets.get(key, {})
         lo = None if min_score in ("-inf",) else float(min_score)
         hi = None if max_score in ("+inf",) else float(max_score)
@@ -440,6 +508,7 @@ class FakeRedis:
 
     def _zdrop(self, key: str, members: list[str]) -> int:
         self._maybe_fail()
+        self._check_type(key, self.zsets)
         bucket = self.zsets.get(key)
         if bucket is None:
             return 0
@@ -448,8 +517,11 @@ class FakeRedis:
             if member in bucket:
                 del bucket[member]
                 removed += 1
+        if removed:
+            self._touch(key)
         if not bucket:
             del self.zsets[key]
+            self.ttls.pop(key, None)
         return removed
 
 
@@ -813,20 +885,20 @@ class FakeMongoCollection:
     def _filtered(self, filter_: dict | None) -> list[dict]:
         return [doc for doc in self.docs if self._match(doc, filter_)]
 
-    def find_one(self, filter_: dict | None = None, *args, **kwargs) -> dict | None:
+    def find_one(self, filter: dict | None = None, *args, **kwargs) -> dict | None:
         """``find_one(filter, sort=[("k", -1)])``：sort 为 pymongo 关键字参数。"""
-        trace: dict = {"filter": filter_, "sort": kwargs.get("sort"), "limit": None}
+        trace: dict = {"filter": filter, "sort": kwargs.get("sort"), "limit": None}
         self.find_one_calls.append(trace)
-        cursor = FakeCursor(self._filtered(filter_), trace)
+        cursor = FakeCursor(self._filtered(filter), trace)
         if kwargs.get("sort"):
             cursor.sort(kwargs["sort"])
         doc = next(iter(cursor), None)
         return dict(doc) if doc is not None else None
 
-    def find(self, filter_: dict | None = None, *args, **kwargs) -> FakeCursor:
-        trace: dict = {"filter": filter_, "sort": None, "limit": None}
+    def find(self, filter: dict | None = None, *args, **kwargs) -> FakeCursor:
+        trace: dict = {"filter": filter, "sort": None, "limit": None}
         self.find_calls.append(trace)
-        return FakeCursor(self._filtered(filter_), trace)
+        return FakeCursor(self._filtered(filter), trace)
 
     def insert_one(self, doc: dict):
         self.docs.append(dict(doc))
@@ -933,7 +1005,11 @@ class FakeChromaCollection:
             else:
                 target[key] = value
 
-    def upsert(self, ids, embeddings, documents=None, metadatas=None):
+    def upsert(
+        self, ids, embeddings=None, metadatas=None, documents=None, images=None, uris=None
+    ):
+        ids = [ids] if isinstance(ids, str) else ids
+        validate_ids(ids)
         for i, item_id in enumerate(ids):
             self.vectors[str(item_id)] = list(embeddings[i])
             if documents is not None:
@@ -943,10 +1019,21 @@ class FakeChromaCollection:
                 self._apply_metadata(merged, dict(metadatas[i]))
                 self.metadatas[str(item_id)] = merged
 
-    def query(self, query_embeddings, n_results: int = 10, where: dict | None = None):
+    def query(
+        self, query_embeddings=None, query_texts=None, query_images=None, query_uris=None,
+        ids=None, n_results=10, where=None, where_document=None,
+        include=("metadatas", "documents", "distances"),
+    ):
+        if where is not None:
+            validate_where(where)
+        if ids is not None:
+            ids = [ids] if isinstance(ids, str) else ids
+            validate_ids(ids)
         scored: list[tuple[str, float]] = []
         query = query_embeddings[0]
         for item_id, vector in self.vectors.items():
+            if ids is not None and item_id not in ids:
+                continue
             if _match_where(self.metadatas.get(item_id, {}), where):
                 scored.append((item_id, 1.0 - _cosine(query, vector)))
         scored.sort(key=lambda pair: pair[1])
@@ -972,8 +1059,9 @@ class FakeChromaCollection:
         TypeError，与真实 Chroma 行为同构。语义：仅更新已存在条目的提供字段
         （metadata 按键合并，与真实 update 一致），不创建新条目。
         """
+        ids = [ids] if isinstance(ids, str) else ids
+        validate_ids(ids)
         for i, item_id in enumerate(ids):
-            item_id = str(item_id)
             if item_id not in self.vectors:
                 continue
             if embeddings is not None:
@@ -1045,7 +1133,7 @@ def fake_embedding(monkeypatch):
 
     from src.common import embedding_client
 
-    def _embed(texts):
+    def _embed(texts, *, interactive=False):
         if _embed.fail:
             raise ConnectionError("模拟 embedding 故障")
         _embed.calls.extend(texts)

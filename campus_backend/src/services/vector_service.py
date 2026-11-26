@@ -67,8 +67,8 @@ def _category_name(product: Product) -> str:
     return category.name if category is not None else ""
 
 
-def _product_metadata(product: Product) -> dict:
-    """Chroma metadata（需求「Chroma 集合」节六字段）。
+def _product_metadata(product: Product, *, model: str | None = None) -> dict:
+    """商品 metadata。Chroma 额外保存向量模型以限定召回空间。
 
     campus_id 可空而 Chroma metadata 不接受 None，空值落哨兵 0（仅作
     过滤/展示辅助，不参与业务语义）。
@@ -80,6 +80,7 @@ def _product_metadata(product: Product) -> dict:
         "price": float(product.price),
         "status": product.status,
         "seller_id": int(product.seller_id),
+        **({"model": model} if model else {}),
     }
 
 
@@ -107,13 +108,15 @@ def attempt_sync(product: Product) -> None:
     collection = mongo_client.get_db()["product_vectors"]
     existing = collection.find_one({"product_id": product_id}) or {}
     vector = existing.get("vector")
+    model = existing.get("model")
     if (
         existing.get("text_hash") != digest
         or existing.get("metadata") != metadata
         or not isinstance(vector, list)
         or len(vector) != dim
         or not all(type(value) in (int, float) and math.isfinite(value) for value in vector)
-        or existing.get("model") != embedding_client.active_model()
+        or not model
+        or model != embedding_client.active_model()
     ):
         vector = embedding_client.embed_texts([text])[0]
         if len(vector) != dim:
@@ -122,6 +125,7 @@ def attempt_sync(product: Product) -> None:
                 f"向量维度不符（got {len(vector)}, expect {dim}），拒写 product_id={product_id}"
             )
 
+        model = embedding_client.active_model()
         # 先 Mongo（权威副本）后 Chroma（派生索引）
         collection.update_one(
             {"product_id": product_id},
@@ -129,7 +133,7 @@ def attempt_sync(product: Product) -> None:
                 "$set": {
                     "vector": vector,
                     "dim": len(vector),
-                    "model": embedding_client.active_model(),
+                    "model": model,
                     "text_hash": digest,
                     "school_id": int(product.school_id),
                     "status": product.status,
@@ -143,7 +147,7 @@ def attempt_sync(product: Product) -> None:
         ids=[str(product_id)],
         embeddings=[vector],
         documents=[text],
-        metadatas=[metadata],
+        metadatas=[_product_metadata(product, model=model)],
     )
 
 
@@ -154,33 +158,37 @@ def sync_product(product: Product) -> None:
     except VectorDimMismatch as exc:
         logger.error("%s", exc)
     except Exception as exc:  # noqa: BLE001 - 向量失败绝不影响主流程
-        logger.error("向量同步失败，进重试队列 product_id=%s: %s", product.id, exc)
+        logger.error("向量同步失败，进重试队列: %s", embedding_client.summarize_error(exc))
         _enqueue_retry(product.id)
 
 
 def update_status_metadata(product: Product) -> None:
-    """仅状态/价格/校区变化：Chroma metadata 局部 update + Mongo 同步。
+    """同步状态 metadata，沿用 Mongo 的向量和模型。
 
-    不重算向量（text_hash 未变语义）。Mongo 无存量文档（此前同步整体
-    失败、补偿未完成）时退化为全量 attempt_sync。任何失败转重试队列。
+    若此前仅 Mongo 写入成功，同步向量可防止 Chroma 将旧向量标为新模型。
+    无可用存量时走全量同步，失败转重试队列。
     """
     product_id = int(product.id)
     try:
         collection = mongo_client.get_db()["product_vectors"]
         doc = collection.find_one({"product_id": product_id})
-        if doc is None:
+        if doc is None or not doc.get("model"):
             attempt_sync(product)
             return
         metadata = _product_metadata(product)
         chroma_client.get_collection().update(
-            ids=[str(product_id)], metadatas=[metadata]
+            ids=[str(product_id)],
+            embeddings=[doc["vector"]],
+            metadatas=[_product_metadata(product, model=doc["model"])],
         )
         collection.update_one(
             {"product_id": product_id},
             {"$set": {"status": product.status, "metadata": metadata, "updated_at": now_cst()}},
         )
     except Exception as exc:  # noqa: BLE001 - 与 sync_product 同一降级口径
-        logger.error("向量 metadata 更新失败，进重试队列 product_id=%s: %s", product_id, exc)
+        logger.error(
+            "向量 metadata 更新失败，进重试队列: %s", embedding_client.summarize_error(exc)
+        )
         _enqueue_retry(product_id)
 
 
@@ -227,6 +235,6 @@ def rebuild_all() -> dict:
             synced += 1
         except Exception as exc:  # noqa: BLE001 - 单件失败不中断重建
             failed += 1
-            logger.error("向量重建失败 product_id=%s: %s", product.id, exc)
+            logger.error("向量重建失败: %s", embedding_client.summarize_error(exc))
             _enqueue_retry(product.id)
     return {"total": total, "synced": synced, "failed": failed}

@@ -17,6 +17,7 @@ from src.services.degradation import (
 from tests.conftest import _pseudo_vector
 
 _REAL_IS_AVAILABLE = embedding_client.is_available
+_REAL_ACTIVE_MODEL = embedding_client.active_model
 
 HOME_URL = "/api/recommendations/home"
 
@@ -67,7 +68,7 @@ def world(
     )
 
 
-def _seed_profile(fake_mongo, app, user_id: int) -> list[float]:
+def _seed_profile(fake_mongo, app, user_id: int, *, model="fake-embedding-model") -> list[float]:
     """写入画像向量（确定性伪向量），返回同一向量供 Chroma 种子对齐。"""
     vector = _pseudo_vector("profile-seed", app.config["EMBEDDING_DIM"])
     fake_mongo["user_profiles"].update_one(
@@ -76,7 +77,7 @@ def _seed_profile(fake_mongo, app, user_id: int) -> list[float]:
             "$set": {
                 "vector": vector,
                 "dim": app.config["EMBEDDING_DIM"],
-                "model": "fake-embedding-model",
+                "model": model,
                 "behavior_count": 1,
             }
         },
@@ -86,7 +87,8 @@ def _seed_profile(fake_mongo, app, user_id: int) -> list[float]:
 
 
 def _seed_chroma(
-    fake_chroma, product, profile_vector, weight: float, *, school_id: int, status: str = "on_sale"
+    fake_chroma, product, profile_vector, weight: float, *, school_id: int, status: str = "on_sale",
+    model: str = "fake-embedding-model",
 ):
     dim = len(profile_vector)
     axis = 0 if abs(profile_vector[0]) < 0.95 else 1
@@ -100,7 +102,7 @@ def _seed_chroma(
     fake_chroma.upsert(
         ids=[str(product.id)],
         embeddings=[[c / norm for c in mixed]],
-        metadatas=[{"school_id": school_id, "status": status}],
+        metadatas=[{"school_id": school_id, "status": status, "model": model}],
     )
 
 
@@ -223,17 +225,13 @@ class TestProfileFeed:
     ):
         from src.services import product_service
 
-        _seed_profile(fake_mongo, app, world.viewer["id"])
+        vector = _seed_profile(fake_mongo, app, world.viewer["id"])
+        _seed_chroma(fake_chroma, world.pool[0], vector, 1, school_id=world.school_id)
         first = client.get(HOME_URL, headers=make_auth_header(world.viewer["id"]))
         key = f"product:home:{world.school_id}:{world.viewer['id']}"
         assert key in fake_redis.store
 
-        # 二次调用且三依赖均健康时命中缓存：不再触发召回 query 或随机重算
-        monkeypatch.setattr(
-            fake_chroma,
-            "query",
-            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("缓存命中不应重算召回")),
-        )
+        # 暖命中验证索引兼容和商品状态，保留缓存顺序且不重算随机池。
         monkeypatch.setattr(
             product_service,
             "list_on_sale_random",
@@ -289,9 +287,11 @@ class TestProfileFeed:
 
 class TestDegraded:
     def test_warm_cache_reports_embedding_outage_until_recovery(
-        self, app, client, world, fake_mongo, fake_embedding, fake_redis, make_auth_header,
+        self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
+        make_auth_header,
     ):
-        _seed_profile(fake_mongo, app, world.viewer["id"])
+        vector = _seed_profile(fake_mongo, app, world.viewer["id"])
+        _seed_chroma(fake_chroma, world.pool[0], vector, 1, school_id=world.school_id)
         headers = make_auth_header(world.viewer["id"])
         key = f"product:home:{world.school_id}:{world.viewer['id']}"
         warm = client.get(HOME_URL, headers=headers).get_json()["data"]
@@ -333,7 +333,8 @@ class TestDegraded:
         self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
         make_auth_header,
     ):
-        _seed_profile(fake_mongo, app, world.viewer["id"])
+        vector = _seed_profile(fake_mongo, app, world.viewer["id"])
+        _seed_chroma(fake_chroma, world.pool[0], vector, 1, school_id=world.school_id)
         headers = make_auth_header(world.viewer["id"])
         key = f"product:home:{world.school_id}:{world.viewer['id']}"
         warm = client.get(HOME_URL, headers=headers).get_json()["data"]
@@ -355,7 +356,8 @@ class TestDegraded:
         self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
         make_auth_header, monkeypatch,
     ):
-        _seed_profile(fake_mongo, app, world.viewer["id"])
+        vector = _seed_profile(fake_mongo, app, world.viewer["id"])
+        _seed_chroma(fake_chroma, world.pool[0], vector, 1, school_id=world.school_id)
         headers = make_auth_header(world.viewer["id"])
         key = f"product:home:{world.school_id}:{world.viewer['id']}"
         warm = client.get(HOME_URL, headers=headers).get_json()["data"]
@@ -389,7 +391,8 @@ class TestDegraded:
         self, app, client, world, fake_mongo, fake_chroma, fake_embedding, fake_redis,
         make_auth_header,
     ):
-        _seed_profile(fake_mongo, app, world.viewer["id"])
+        vector = _seed_profile(fake_mongo, app, world.viewer["id"])
+        _seed_chroma(fake_chroma, world.pool[0], vector, 1, school_id=world.school_id)
         headers = make_auth_header(world.viewer["id"])
         key = f"product:home:{world.school_id}:{world.viewer['id']}"
         client.get(HOME_URL, headers=headers)
@@ -456,7 +459,8 @@ class TestDegraded:
         monkeypatch.setattr(embedding_client, "is_available", _REAL_IS_AVAILABLE)
         monkeypatch.setattr(embedding_client, "_embed_batch", batch)
 
-        _seed_profile(fake_mongo, app, world.viewer["id"])
+        vector = _seed_profile(fake_mongo, app, world.viewer["id"])
+        _seed_chroma(fake_chroma, world.pool[0], vector, 1, school_id=world.school_id)
         headers = make_auth_header(world.viewer["id"])
         key = f"product:home:{world.school_id}:{world.viewer['id']}"
         warm = client.get(HOME_URL, headers=headers).get_json()["data"]
@@ -646,3 +650,87 @@ class TestAdmin:
         assert res.status_code == 200
         assert res.get_json()["data"]["items"] == []
         assert not any(key.startswith("product:home") for key in fake_redis.store)
+
+
+def test_auto_home_refuses_wrong_space_on_failover_and_recovery(
+    app, client, world, fake_mongo, fake_chroma, fake_redis, make_auth_header, monkeypatch,
+):
+    app.config.update(
+        EMBEDDING_MODE="auto", EMBEDDING_BASE_URL="https://cloud.invalid/v1",
+        EMBEDDING_API_KEY="key", EMBEDDING_MODEL="cloud-review-model",
+        EMBEDDING_LOCAL_BASE_URL="http://127.0.0.1:8010/v1",
+        EMBEDDING_LOCAL_MODEL="local-review-model", EMBEDDING_LOCAL_ENABLED=True,
+    )
+    cloud_model = app.config["EMBEDDING_MODEL"]
+    local_model = app.config["EMBEDDING_LOCAL_MODEL"]
+    cloud_online = True
+    vector = _seed_profile(fake_mongo, app, world.viewer["id"], model=cloud_model)
+
+    def embed_batch(endpoint, texts, *, timeout):
+        assert timeout == 3.0
+        if endpoint.mode == "cloud" and not cloud_online:
+            raise TimeoutError("cloud timeout")
+        return [vector for _ in texts]
+
+    monkeypatch.setattr(embedding_client, "_embed_batch", embed_batch)
+    monkeypatch.setattr(embedding_client, "is_available", _REAL_IS_AVAILABLE)
+    monkeypatch.setattr(embedding_client, "active_model", _REAL_ACTIVE_MODEL)
+    cloud_item, local_item = world.pool[:2]
+    _seed_chroma(fake_chroma, cloud_item, vector, 0.6, school_id=world.school_id, model=cloud_model)
+    _seed_chroma(fake_chroma, local_item, vector, 1, school_id=world.school_id, model=local_model)
+    headers = make_auth_header(world.viewer["id"])
+    cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+
+    def feed():
+        response = client.get(HOME_URL, headers=headers)
+        assert response.status_code == 200
+        return response.get_json()["data"]
+
+    def assert_normal_first(item):
+        data = feed()
+        assert "degraded" not in data
+        assert data["items"][0]["id"] == item.id
+
+    assert_normal_first(cloud_item)
+    initial = fake_redis.store[cache_key]
+    cloud_online = False
+    assert feed()["degraded"] is True
+    assert fake_redis.store[cache_key] == initial
+
+    _seed_profile(fake_mongo, app, world.viewer["id"], model=local_model)
+    fake_chroma.delete(ids=[str(local_item.id)])
+    assert feed()["degraded"] is True
+    _seed_chroma(fake_chroma, local_item, vector, 0.5, school_id=world.school_id, model=local_model)
+    assert_normal_first(local_item)
+
+    cloud_online = True
+    assert feed()["degraded"] is True
+    _seed_profile(fake_mongo, app, world.viewer["id"], model=cloud_model)
+    assert_normal_first(cloud_item)
+    _seed_profile(fake_mongo, app, world.viewer["id"], model=None)
+    assert feed()["degraded"] is True
+
+
+def test_home_warm_cache_rechecks_products_after_certification_revoked(
+    client, world, user_factory, make_auth_header, fake_redis,
+):
+    viewer_headers = make_auth_header(world.viewer["id"])
+    cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+    warm = client.get(HOME_URL, headers=viewer_headers).get_json()["data"]
+    assert len(warm["items"]) == 40
+    previous_cache = fake_redis.store[cache_key]
+
+    admin = user_factory(role="admin")
+    revoke = client.post(
+        f"/api/admin/users/{world.seller['id']}/certification/revoke",
+        headers=make_auth_header(admin["id"]),
+    )
+    assert revoke.status_code == 200
+
+    response = client.get(HOME_URL, headers=viewer_headers)
+    assert response.status_code == 200
+    data = response.get_json()["data"]
+    revoked_ids = {item.id for item in world.pool}
+    assert revoked_ids.isdisjoint(item["id"] for item in data["items"])
+    assert "degraded" not in data
+    assert fake_redis.store[cache_key] != previous_cache

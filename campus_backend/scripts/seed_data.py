@@ -459,7 +459,7 @@ def seed(*, skip_vectors: bool = False) -> dict:
             _seed_catalog(rows, students, categories)
         _seed_orders(rows, groups, categories, now)
         _seed_chats(rows, groups, now)
-        db.session.commit()
+        db.session.flush()
     except Exception:
         db.session.rollback()
         for path in rows.created_files:
@@ -467,6 +467,16 @@ def seed(*, skip_vectors: bool = False) -> dict:
                 path.unlink(missing_ok=True)
             except OSError:
                 current_app.logger.exception("播种回滚后无法清理新建文件 %s", path)
+        raise
+
+    try:
+        db.session.commit()
+    except Exception:
+        current_app.logger.warning("播种事务提交结果未知，保留本次新建的文件")
+        try:
+            db.session.rollback()
+        except Exception:
+            current_app.logger.warning("播种事务提交异常后回滚失败", exc_info=True)
         raise
 
     vector_started = time.perf_counter()

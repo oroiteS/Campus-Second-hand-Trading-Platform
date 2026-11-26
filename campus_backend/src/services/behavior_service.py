@@ -12,9 +12,8 @@
 
 取消收藏（favorited=False）仅记流水、不更新画像——权重公式只会把画像
 拉向商品，没有「拉离」语义（任务卡未定义负向更新，b3 购买接入时再议）。
-商品向量缺失时先以 ``is_available()`` 快速探测 embedding 可用性（TCP 级
-约 1s 超时），可用才现场 ``embed_texts`` 补算——探测失败直接跳过（流水
-照记、画像跳过、不报错），避免请求线程内最长约 20s 的现场补算阻塞详情
+商品向量缺失时先以 ``is_available()`` 发起轻量向量化探测，可用才现场 ``embed_texts`` 补算。
+探测失败直接跳过（流水照记、画像跳过、不报错），避免请求线程内最长约 20s 的现场补算阻塞详情
 响应（契约：画像记录不影响响应延迟）；探测可用但补算失败同样跳过
 （向量侧已有重试队列补偿，此处不重复入队）。
 
@@ -108,23 +107,20 @@ def _product_vector(product) -> tuple[list[float], str] | None:
     """
     collection = mongo_client.get_db()["product_vectors"]
     doc = collection.find_one({"product_id": int(product.id)})
-    if doc is not None:
+    if doc is not None and doc.get("model"):
         stored = list(doc["vector"])
         if len(stored) == current_app.config["EMBEDDING_DIM"]:
-            return stored, doc.get("model") or embedding_client.active_model()
-        # 存量商品向量维度不符（切模型未重建）：不得参与混合，改走现场补算
+            return stored, doc["model"]
         logger.error(
             "商品存量向量维度不符，画像改用现场补算 product_id=%s got=%s expect=%s",
             product.id,
             len(stored),
             current_app.config["EMBEDDING_DIM"],
         )
-    available, probe_reason = embedding_client.is_available()
+    available, _ = embedding_client.is_available()
     if not available:
         logger.warning(
-            "商品向量缺失且 embedding 不可用（%s），画像更新跳过 product_id=%s",
-            probe_reason,
-            product.id,
+            "商品向量缺失且 embedding 不可用，画像更新跳过"
         )
         return None
     try:
@@ -133,7 +129,7 @@ def _product_vector(product) -> tuple[list[float], str] | None:
         vector = embedding_client.embed_texts([build_text(product, category_name)])[0]
     except Exception as exc:  # noqa: BLE001 - 补算失败：跳过本次画像更新
         logger.warning(
-            "商品向量缺失且补算失败，画像更新跳过 product_id=%s: %s", product.id, exc
+            "商品向量补算失败，画像更新跳过: %s", embedding_client.summarize_error(exc)
         )
         return None
     dim = current_app.config["EMBEDDING_DIM"]

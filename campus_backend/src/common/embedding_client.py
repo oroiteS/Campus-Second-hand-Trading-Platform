@@ -1,7 +1,7 @@
 """Embedding 业务客户端（b2be2）：批量向量化与可用性探测，OpenAI 兼容端点。
 
 全项目仅本模块（与 system_service 的探活）import openai。与 b0 health
-探活的关系（取舍注明）：探活是「单条真实请求」语义（慢超时、计入延迟、
+探活的关系（取舍注明）：探活是「单条真实请求」语义（短超时、计入延迟、
 如实上报 mode/latency）；本模块负责批量向量化、端点选择和业务降级。
 
 端点按 ``EMBEDDING_MODE`` 分派（语义与 config.py 一致）：
@@ -27,8 +27,17 @@ BATCH_SIZE = 32
 # 单批请求超时（秒）与失败重试次数（共尝试 1 + RETRIES 次）
 TIMEOUT_S = 10.0
 RETRIES = 1
+PROBE_TIMEOUT_S = 3.0
+INTERACTIVE_TIMEOUT_S = 3.0
 
 logger = logging.getLogger(__name__)
+
+
+def summarize_error(exc: Exception) -> str:
+    """只记录异常类型和合法 HTTP 状态码，避免泄露 SDK 响应正文。"""
+    status = getattr(exc, "status_code", None)
+    name = type(exc).__name__
+    return f"{name} (HTTP {status})" if type(status) is int and 100 <= status <= 599 else name
 
 
 class _Endpoint(NamedTuple):
@@ -118,25 +127,27 @@ def _embed_batch(
             http_client.close()
 
 
-def _embed_at(endpoint: _Endpoint, texts: list[str]) -> list[list[float]]:
+def _embed_at(
+    endpoint: _Endpoint, texts: list[str], *, timeout: float, retries: int
+) -> list[list[float]]:
     vectors: list[list[float]] = []
     for start in range(0, len(texts), BATCH_SIZE):
         batch = texts[start : start + BATCH_SIZE]
-        for attempt in range(RETRIES + 1):
+        for attempt in range(retries + 1):
             try:
-                vectors.extend(_embed_batch(endpoint, batch))
+                vectors.extend(_embed_batch(endpoint, batch, timeout=timeout))
                 break
             except Exception as exc:  # noqa: BLE001 - 网络类异常统一重试
-                if attempt == RETRIES:
+                if attempt == retries:
                     raise
                 logger.warning(
                     "embedding %s 请求失败（第 %s 次重试前）: %s",
-                    endpoint.mode, attempt + 1, type(exc).__name__,
+                    endpoint.mode, attempt + 1, summarize_error(exc),
                 )
     return vectors
 
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
+def embed_texts(texts: list[str], *, interactive: bool = False) -> list[list[float]]:
     """按 ``BATCH_SIZE`` 分批，切换端点时重算整批输入，避免混用模型。"""
     if not texts:
         return []
@@ -149,14 +160,16 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     if not candidates:
         raise ValueError("embedding 端点配置不完整或未启用")
     endpoint, *fallback = candidates
+    timeout = INTERACTIVE_TIMEOUT_S if interactive else TIMEOUT_S
+    retries = 0 if interactive else RETRIES
     try:
-        vectors = _embed_at(endpoint, texts)
+        vectors = _embed_at(endpoint, texts, timeout=timeout, retries=retries)
     except Exception as exc:  # noqa: BLE001 - auto 请求失败时回退
         if not fallback:
             raise
-        logger.warning("embedding 云端请求失败，回退本地侧车: %s", type(exc).__name__)
+        logger.warning("embedding 云端请求失败，回退本地侧车: %s", summarize_error(exc))
         endpoint = fallback[0]
-        vectors = _embed_at(endpoint, texts)
+        vectors = _embed_at(endpoint, texts, timeout=timeout, retries=retries)
     g._embedding_endpoint = endpoint
     return vectors
 
@@ -183,13 +196,14 @@ def is_available() -> tuple[bool, str]:
     g.pop("_embedding_probe", None)
     reason = "embedding 端点配置不完整或未启用"
     for endpoint in candidates:
-        timeout = 5.0 if endpoint.mode == "cloud" else 15.0
         try:
-            _embed_batch(endpoint, ["ping"], timeout=timeout)
+            _embed_batch(endpoint, ["ping"], timeout=PROBE_TIMEOUT_S)
         except Exception as exc:  # noqa: BLE001 - 探测失败时尝试下一端点
-            reason = f"embedding {endpoint.mode} 探测失败: {type(exc).__name__}"
+            reason = f"embedding {endpoint.mode} 探测失败: {summarize_error(exc)}"
             if endpoint.mode == "cloud" and len(candidates) > 1:
                 logger.warning("%s，回退本地侧车", reason)
+            else:
+                logger.warning("%s", reason)
         else:
             g._embedding_endpoint = endpoint
             if mode == "auto":

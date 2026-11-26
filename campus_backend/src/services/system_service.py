@@ -17,6 +17,7 @@ import yaml
 from flask import current_app
 from sqlalchemy import text
 
+from src.common.embedding_client import PROBE_TIMEOUT_S, summarize_error
 from src.model import db
 
 # 统一东八区（契约：时间一律 ISO 8601 含 +08:00 偏移）
@@ -24,13 +25,11 @@ _CST = timezone(timedelta(hours=8))
 
 # 探活超时（秒）：本地容器应毫秒级返回，超时仅用于防止挂死
 _PROBE_TIMEOUT_S = 3.0
-# Embedding 探活超时：云端 5s（对外网络），本地侧车 15s（首次请求可能伴随
-# 权重换页，但侧车启动时已预热，稳态毫秒级；超时只用于防止挂死）
-_EMBEDDING_TIMEOUT_S = 5.0
-_EMBEDDING_LOCAL_TIMEOUT_S = 15.0
+# auto 模式最多执行两次真实探活，每个端点各 3 秒。
+_EMBEDDING_TIMEOUT_S = PROBE_TIMEOUT_S
+_EMBEDDING_LOCAL_TIMEOUT_S = PROBE_TIMEOUT_S
 # EMBEDDING_MODE 合法取值；config.py 已校验并回退，这里做服务层兜底校验。
 _EMBEDDING_MODES = ("local", "cloud", "auto")
-_ERROR_SUMMARY_MAX = 200
 
 
 def _now_iso() -> str:
@@ -39,9 +38,8 @@ def _now_iso() -> str:
 
 
 def _summarize(exc: Exception) -> str:
-    """错误摘要（类型 + 信息，截断），用于 ServiceHealth.error。"""
-    summary = f"{type(exc).__name__}: {exc}"
-    return summary[:_ERROR_SUMMARY_MAX]
+    """错误摘要供日志及 ServiceHealth.error 使用。"""
+    return summarize_error(exc)
 
 
 def _service_probe(ping: Callable[[], None]) -> dict:
@@ -144,7 +142,7 @@ def _embedding_ping(base_url: str, api_key: str, model: str, timeout_s: float) -
     """向 OpenAI 兼容端点真实发一次向量化请求（失败抛异常）。
 
     复用项目已有 ``openai`` 包，与云端同构；不记录 api_key，异常摘要由
-    调用方经 ``_summarize`` 截断后落日志。
+    调用方经 ``_summarize`` 脱敏后落日志。
 
     入口再做一次兜底校验：``OpenAI(base_url="")`` 会回落到官方
     ``https://api.openai.com/v1``，若此时 api_key 非空，凭据就会被发到境外
@@ -264,7 +262,7 @@ def _embedding_health(
     """
     normalized = (mode or "").strip().lower()
     if normalized not in _EMBEDDING_MODES:
-        current_app.logger.warning("EMBEDDING_MODE 取值非法（%r），按 local 处理", mode)
+        current_app.logger.warning("EMBEDDING_MODE 取值非法，按 local 处理")
         normalized = "local"
 
     if normalized == "local":
@@ -289,7 +287,7 @@ def _embedding_health(
     if local["status"] == "down":
         # 双失败：契约沿用云端模型名（本地也没真正接管）
         return _embedding_down(cloud_model, dim)
-    current_app.logger.info("embedding 已降级到本地侧车：%s", local_base_url)
+    current_app.logger.info("embedding 已降级到本地侧车")
     return local
 
 

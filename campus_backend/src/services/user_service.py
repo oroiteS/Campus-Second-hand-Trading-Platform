@@ -314,6 +314,7 @@ def admin_set_status(admin: User, user_id: int, payload: dict) -> dict:
     if target.status == expected:
         raise ApiError(ErrorCode.CONFLICT)  # 重复封禁/解封
 
+    failures = []
     if action == "ban":
         ws_common.close_gate([target.id])  # 先锁用户行 → 关门 bump（持锁）
         try:
@@ -330,8 +331,12 @@ def admin_set_status(admin: User, user_id: int, payload: dict) -> dict:
         finally:
             ws_common.open_gate([target.id])  # commit/rollback 后开门 bump
         # commit 后加速层 + WS 扫描（失败仅告警；commit → 扫描为顺序约定）
-        token_store.revoke_all(target.id, time.time())
-        disconnected = ws_common.disconnect_user_sockets(target.id)
+        _, token_failed = token_store.revoke_all_with_status(target.id, time.time())
+        disconnected, socket_failed = ws_common.disconnect_user_sockets_with_status(target.id)
+        if token_failed:
+            failures.append("令牌黑名单同步失败，封禁已生效")
+        if socket_failed:
+            failures.append("部分在线连接断开失败，连接已限制")
         logger.info(
             "ban post-commit sweep user=%s disconnected_sids=%d",
             target.id, disconnected)
@@ -341,7 +346,10 @@ def admin_set_status(admin: User, user_id: int, payload: dict) -> dict:
             admin, "user", target.id, f"用户 {target.nickname}", "unban"
         )
         db.session.commit()
-    return _admin_user_item(target, *_admin_counts(target.id))
+    result = _admin_user_item(target, *_admin_counts(target.id))
+    if failures:
+        result.update(degraded=True, degraded_reason="。".join(failures))
+    return result
 
 
 def _admin_counts(user_id: int) -> tuple[int, int]:
@@ -408,8 +416,11 @@ def admin_revoke_certification(admin: User, user_id: int) -> dict:
     finally:
         ws_common.open_gate([target.id])  # commit/rollback 后开门 bump
     # commit 后 WS 扫描（静默客户端一并断开；清理失败 → quarantine 并告警）
-    disconnected = ws_common.disconnect_user_sockets(target.id)
+    disconnected, socket_failed = ws_common.disconnect_user_sockets_with_status(target.id)
     logger.info(
         "revoke post-commit sweep user=%s disconnected_sids=%d",
         target.id, disconnected)
-    return _admin_user_item(target, *_admin_counts(target.id))
+    result = _admin_user_item(target, *_admin_counts(target.id))
+    if socket_failed:
+        result.update(degraded=True, degraded_reason="部分在线连接断开失败，认证撤销已生效")
+    return result

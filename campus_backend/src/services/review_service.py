@@ -58,10 +58,10 @@ LIST_CACHE_KEY_VERSION = "v2"
 # ---- 缓存键（评价库）----
 
 
-def review_list_cache_key(user_id: int, page: int) -> str:
+def review_list_cache_key(user_id: int, page: int, page_size: int) -> str:
     """v2 匿名条目缓存键（旧键不再读写）。"""
     return scoped_key(
-        f"review:{LIST_CACHE_KEY_VERSION}:user", user_id, f"page:{page}"
+        f"review:{LIST_CACHE_KEY_VERSION}:user", user_id, f"page:{page}:size:{page_size}"
     )
 
 
@@ -123,15 +123,17 @@ def _write_stats_cache(user_id: int, stats: dict) -> None:
     client = None
     try:
         client = redis_client.get_redis(REVIEW_DB_OFFSET)
-        client.hset(
-            key,
-            mapping={
-                "count": stats["count"],
-                "average": "" if stats["average"] is None else stats["average"],
-                **stats["distribution"],
-            },
-        )
-        client.expire(key, REVIEW_STATS_TTL_SECONDS)
+        with client.pipeline(transaction=True) as pipe:
+            pipe.hset(
+                key,
+                mapping={
+                    "count": stats["count"],
+                    "average": "" if stats["average"] is None else stats["average"],
+                    **stats["distribution"],
+                },
+            )
+            pipe.expire(key, REVIEW_STATS_TTL_SECONDS)
+            pipe.execute()
     except Exception as exc:  # noqa: BLE001 - 缓存降级：可用性优先
         if client is not None:
             with suppress(Exception):
@@ -145,7 +147,7 @@ def _invalidate_list_cache(user_id: int) -> None:
     """失效该用户评价列表分页缓存（v2 键 page:* 全部；评价库键空间小）。"""
     try:
         client = redis_client.get_redis(REVIEW_DB_OFFSET)
-        prefix = f"{review_list_cache_key(user_id, '')}*"
+        prefix = scoped_key(f"review:{LIST_CACHE_KEY_VERSION}:user", user_id, "page:*")
         keys = client.keys(prefix)
         if keys:
             client.delete(*keys)
@@ -290,7 +292,7 @@ def list_public_reviews(user_id: int, page: int, page_size: int) -> list[dict]:
     旧 ``review:user:{id}:page:{n}`` ReviewItem 缓存**停读不迁移**
     （v2 键版本隔离，TTL 自然过期）；评价提交时失效 v2 键。
     """
-    cache_key = review_list_cache_key(user_id, page)
+    cache_key = review_list_cache_key(user_id, page, page_size)
     try:
         raw = redis_client.get_redis(REVIEW_DB_OFFSET).get(cache_key)
     except Exception as exc:  # noqa: BLE001

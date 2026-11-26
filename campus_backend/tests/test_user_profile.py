@@ -189,7 +189,7 @@ class TestReceivedReviews:
             headers=_h(buyer["id"]),
         ).get_json()["data"]
         assert len(first["items"]) == 1  # 仅造数的 1 笔评价
-        assert review_list_cache_key(seller["id"], 1) in fake_redis.store
+        assert review_list_cache_key(seller["id"], 1, 20) in fake_redis.store
         # 缓存窗口内的库变更：新完成订单 + 直插评价（绕过 service，缓存不知情）
         extra = product_factory(seller, category_fixtures.items[3].id)
         extra_order = order_service.create(
