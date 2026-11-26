@@ -28,7 +28,7 @@
 
 - **Docker & Docker Compose**（运行 MySQL 8.4 / MongoDB 8.0 / Redis 7.4 / Chroma 1.5.9）
 - **Python 3.12 + `uv`**（后端工程 `campus_backend/`）
-- **Node.js 20+ & `pnpm`**（前端工程 `campus_frontend/`）
+- **Node.js `^20.19.0` 或 `>=22.12.0` & `pnpm`**（前端工程 `campus_frontend/`，对齐 `vite@8.3.4` 引擎要求）
 - **本地 Embedding 推理环境**（可选，默认启用本地侧车时需安装 `torch` / `transformers` / `safetensors`，并具备 `qwen3_embedding_0_6b/` 模型目录；详见 [tools/local_embedding/README.md](tools/local_embedding/README.md)）
 
 ---
@@ -93,7 +93,7 @@ OPENPYXL_DEFUSEDXML=True .venv/bin/python scripts/seed_data.py
 **种子脚本体量与实测耗时说明**：
 - 自动生成 **3 所学校**（2 多校区 + 1 单校区）、**5 个校区**、**6 个分类**、**17 个演示账号**、**300 件商品**（每校 90 件全组合在售 + 1 件回架在售，每校含 9 件描述带机械键盘外设语义的召回商品，纯标准库生成合法 PNG 占位图，零外网依赖）、**30 条分布于近 7 日的历史订单与封面快照**、**21 条评价（重算 9 位卖家信誉分）**、**2 组同校会话与 20 条消息（含图片消息）**。
 - **幂等性**：支持重复执行，二次运行关系表新增 **0 行**，不产生重复数据。
-- **预期耗时**：本机 Apple Silicon MPS 本地 Embedding 模式（`qwen3_embedding_0_6b`）实测 300 件商品向量化耗时约 **33–40 秒**（首次模型冷启动加载约 10 秒）；云端模式通常更快，受网络延迟影响。若仅需关系数据演练可加 `--skip-vectors`。
+- **预期耗时**：本机 Apple Silicon MPS 本地 Embedding 模式（`qwen3_embedding_0_6b`）实测 300 件商品：首播总耗时约 **47.65 秒**（向量同步阶段 **41.18 秒**），重播幂等总耗时约 **44.05 秒**（向量阶段 **40.58 秒**，全部关系表新增 0 行）；首次模型冷启动加载另计约 10 秒。云端模式耗时取决于网络与接口延迟。若仅需关系数据演练可加 `--skip-vectors`。
 
 ### 6. 启动后端与前端
 
@@ -102,12 +102,12 @@ OPENPYXL_DEFUSEDXML=True .venv/bin/python scripts/seed_data.py
 cd campus_backend
 OPENPYXL_DEFUSEDXML=True .venv/bin/python main.py
 
-# 终端 B：启动前端（默认监听 http://127.0.0.1:5173）
+# 终端 B：启动前端（vite.config.ts 默认固定监听 http://127.0.0.1:5180，strictPort: true）
 cd campus_frontend
 pnpm dev
 ```
 
-打开浏览器访问 `http://127.0.0.1:5173`，健康检查可访问 `http://127.0.0.1:5173/api/health`，接口文档可访问 `http://127.0.0.1:5000/api/docs`。
+打开浏览器访问 `http://127.0.0.1:5180`，健康检查可访问 `http://127.0.0.1:5180/api/health`，接口文档可访问 `http://127.0.0.1:5000/api/docs`。
 
 ---
 
@@ -143,8 +143,8 @@ pnpm dev
 2. 游客访问商品页被拦跳登录；注册新账号，访问商品列表被 403/1004 拦截引导认证；
 3. 提交校园认证（多校区选校区 + 上传学生证），用 `admin01` 登录 `/admin` 审核通过；
 4. 新学生重新登录，查看展示名 `昵称-学校(校区)`，首页加载 40 件同校推荐商品；
-5. 登录 `xinghai01`（若刚执行完初始种子脚本，先点击 2–3 件本校他人的商品以生成兴趣画像），对照 Redis db2 缓存键说明 32 画像 + 8 随机推荐配比；
-6. 连续点击若干数码类商品后刷新首页，展示推荐结果变化与 MongoDB `user_profiles` 向量更新；
+5. 登录 `xinghai01`（若刚执行完初始种子脚本，先点击 2–3 件未浏览过的本校他人商品以生成兴趣画像，再在首页点击「换一批」绕过冷启动暖缓存），对照 Redis db2 缓存键说明 32 画像 + 8 随机推荐配比；
+6. 继续点击若干件 24 小时内未浏览过的数码类他人商品，回到首页点击「换一批」（`refresh=true`），观察推荐结果变化并展示 MongoDB `user_profiles` 向量更新；
 7. 在搜索栏输入“机械键盘”，展示 Chroma 语义召回标题不含“机械键盘”的客制化轴体商品（且严守同校隔离）；
 8. 发布新商品，切换同校另一账号 `xinghai02` 搜索并点击「联系卖家」，双屏演示 Socket.IO 实时文本/图片消息与已读回执；
 9. 下单商品（携带 `expected_price` 校验）→ 弹出固定模拟支付二维码 → 点击「已完成支付」轮询至 `paid`；
