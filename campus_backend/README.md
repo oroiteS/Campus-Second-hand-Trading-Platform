@@ -54,7 +54,7 @@ OPENPYXL_DEFUSEDXML=True .venv/bin/python -m main  # host/port 来自 .env（HOS
 ## Embedding 三模式（默认纯本地，云端开关保留）
 
 Embedding 端点的探测策略由 `EMBEDDING_MODE` 决定，**默认 `local`：只打本地
-侧车，完全不碰云端**（零外发请求、零云端费用、零 5s 云端等待）。`/api/health`
+侧车，完全不碰云端**（零外发请求、零云端费用、无云端等待）。`/api/health`
 的 `data.embedding.mode` 如实上报实际生效的一方：
 
 | `EMBEDDING_MODE` | 探测顺序 | 成功时 mode / model | 失败时 mode / model |
@@ -101,7 +101,8 @@ Embedding 端点的探测策略由 `EMBEDDING_MODE` 决定，**默认 `local`：
 | 模式 / 场景 | 典型耗时 | 最坏耗时（硬截止） |
 | --- | --- | --- |
 | `local` + 侧车正常 | 数 ms ~ 数十 ms | ≤ `3.5s` |
-| `local` + 侧车未起/挂死 | 立即失败（连接拒绝） | ≤ `3.5s`（单端 `3s` + 0.5s 收口） |
+| `local` + 侧车未启动 | 立即降级（连接拒绝 `ECONNREFUSED`） | ≤ `3.5s`（HTTP 200 + `degraded`） |
+| `local` + 侧车挂死/慢滴（已建连无响应） | 约 `3s` 单端截止后降级 | ≤ `3.5s`（单端 `3s` + 0.5s 收口） |
 | `cloud` + 云端正常/阻塞 | 数十 ms ~ 1s | ≤ `3.5s`（不回落本地） |
 | `auto` + 云端不可达、本地正常 | **≈ 3s +** 本地耗时 | ≤ `6.5s` |
 | `auto` + 双不可达/慢滴 | — | ≤ `6.5s`（双端 `2×3s` + 0.5s 收口） |

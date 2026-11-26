@@ -175,7 +175,7 @@ campus_backend (Py3.12, 无 torch)
        EMBEDDING_MODE=local（默认，推荐）
          └─ 只探本侧车 EMBEDDING_LOCAL_BASE_URL（默认 http://127.0.0.1:8010/v1）
               → 可用则 mode=local；否则 mode=null / status=down
-            （不读云端配置、不发云端请求、无 5s 云端等待）
+            （不读云端配置、不发云端请求、无云端等待）
        EMBEDDING_MODE=auto（云端优先 + 本地兜底）
          ├─ 1) 云端 EMBEDDING_BASE_URL（单端点 3s 硬截止）→ 可用则 mode=cloud
          └─ 2) 云端失败且 EMBEDDING_LOCAL_ENABLED → 本侧车（单端点 3s 硬截止）→ mode=local
