@@ -56,8 +56,8 @@ export default function CategoryManagePage() {
   return <section className="category-manage" aria-busy={busy || loading}>
     <header><h1>分类管理</h1><Button type="primary" onClick={() => begin(null)}>新增分类</Button></header>
     <p>停用分类不影响已有商品引用；排序值越小越靠前。上下移会依次调整多个分类的排序值，不是原子操作；请避免多人同时排序。</p>
-    {error && <Alert type="error" role="alert" message={error} showIcon closable onClose={() => setError('')} />}
-    <div className="admin-scroll-region" role="region" aria-label="分类表格，可纵向与横向滚动" tabIndex={0}><Table<Category> rowKey="id" loading={loading} dataSource={items} pagination={false} locale={{ emptyText: '暂无分类' }} columns={[
+    {error && <Alert type="error" role="alert" title={error} showIcon closable={{ onClose: () => setError('') }} />}
+    <div className="admin-scroll-region" role="region" aria-label="分类表格，可纵向与横向滚动" tabIndex={0}><Table<Category> rowKey="id" loading={loading} dataSource={items} pagination={false} locale={{ emptyText: error ? null : <span role="status">暂无分类，可新增分类</span> }} columns={[
       { title: '名称', dataIndex: 'name', rowScope: 'row' },
       { title: '排序值', dataIndex: 'sort_order' },
       { title: '在售数 / 全部', render: (_, item) => `${item.on_sale_count} / ${item.product_count}` },
@@ -66,7 +66,7 @@ export default function CategoryManagePage() {
     ]} /></div>
     {error && <Button onClick={() => void load()}>重试加载</Button>}
     <Modal title={editing ? '编辑分类' : '新增分类'} open={open} onCancel={() => setOpen(false)} onOk={() => form.submit()} confirmLoading={busy} destroyOnHidden>
-      {error && <Alert type="error" role="alert" message={error} />}
+      {error && <Alert type="error" role="alert" title={error} />}
       <Form form={form} layout="vertical" onFinish={save}><Form.Item name="name" label="分类名称" rules={[{ required: true, whitespace: true, max: 50 }]}><Input maxLength={50} /></Form.Item><Form.Item name="sort_order" label="排序值" rules={[{ required: true, type: 'integer', min: 0, message: '请输入非负整数' }]}><InputNumber min={0} precision={0} /></Form.Item></Form>
     </Modal>
   </section>

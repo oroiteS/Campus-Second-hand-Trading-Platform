@@ -95,10 +95,10 @@ export function CertificationPage() {
         </p>
 
         {submitNotice && (
-          <Alert type="success" showIcon role="status" message={submitNotice} />
+          <Alert type="success" showIcon role="status" title={submitNotice} />
         )}
         {submitError && (
-          <Alert type="error" showIcon role="alert" message={submitError} />
+          <Alert type="error" showIcon role="alert" title={submitError} />
         )}
 
         {status === 'pending' && (

@@ -405,7 +405,7 @@ function PublishFormBody(props: PublishFormBodyProps) {
   return (
     <>
       {formError && (
-        <Alert type="error" showIcon role="alert" message={formError} className="publish-alert" />
+        <Alert type="error" showIcon role="alert" title={formError} className="publish-alert" />
       )}
       {blockedMessage && (
         <Alert

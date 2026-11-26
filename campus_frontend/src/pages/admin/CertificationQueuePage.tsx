@@ -35,7 +35,7 @@ export function CertificationQueuePage() {
     <Segmented aria-label="认证状态" value={status} onChange={value => { setStatus(value as Item['status']); setPage(1) }} options={[{ label: '待审核', value: 'pending' }, { label: '已通过', value: 'approved' }, { label: '已驳回', value: 'rejected' }]} />
     {(error || message) && <p role="alert">{message || error} {error && <Button onClick={retry}>重试</Button>}</p>}
     {fetching && <p role="status">正在加载…</p>}
-    {!fetching && !error && !data?.items.length && <p>{status === 'pending' ? '暂无待审核申请' : '暂无申请'}</p>}
+    {!fetching && !error && !data?.items.length && <p role="status">{status === 'pending' ? '暂无待审核申请' : '所选状态暂无申请，可切换状态查看'}</p>}
     <div>
       {!fetching && !error && data?.items.map(item => <Card key={item.id} title={item.applicant.display_name}>
         <p>学校：{item.school.name}{item.campus ? ` / ${item.campus.name}` : ''}</p>

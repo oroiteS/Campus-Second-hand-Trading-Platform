@@ -117,7 +117,7 @@ function ConversationList({ identityVersion, lifecycleEpoch }: { identityVersion
         error={error}
         onRetry={retry}
         empty={items.length === 0 && !fetching}
-        emptyDescription="暂无会话，去商品页联系卖家吧"
+        emptyDescription={<span>暂无会话，<Link to="/products">浏览商品并联系卖家</Link></span>}
       >
         <>
           <p className="chat-list__meta" aria-live="polite">

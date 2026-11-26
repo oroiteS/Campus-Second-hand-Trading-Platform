@@ -159,7 +159,11 @@ function OrderList() {
         onRetry={retry}
         empty={(data?.items.length ?? 0) === 0 && !fetching}
         emptyDescription={
-          role === 'bought' ? '还没有买过商品，去逛逛吧' : '还没有卖出商品，去发布吧'
+          status
+            ? '此状态下暂无订单，可切换订单状态查看'
+            : role === 'bought'
+              ? <span>还没有买过商品，<Link to="/products">去逛逛</Link></span>
+              : <span>还没有卖出商品，<Link to="/publish">发布商品</Link></span>
         }
       >
         {data && (

@@ -1,4 +1,4 @@
-import { ConfigProvider, theme } from 'antd'
+import { App as AntdApp, ConfigProvider, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import { RouterProvider } from 'react-router-dom'
 import { useSystemDark } from './hooks/useSystemDark'
@@ -17,7 +17,9 @@ export default function App() {
         algorithm: isDark ? theme.darkAlgorithm : theme.defaultAlgorithm,
       }}
     >
-      <RouterProvider router={router} />
+      <AntdApp component={false}>
+        <RouterProvider router={router} />
+      </AntdApp>
     </ConfigProvider>
   )
 }

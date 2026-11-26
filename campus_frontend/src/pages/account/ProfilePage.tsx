@@ -1,4 +1,4 @@
-import { Alert, Button, Input, message, Modal, Tag } from 'antd'
+import { Alert, App, Button, Input, Modal, Tag } from 'antd'
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
 import { logout } from '../../api/auth'
@@ -92,6 +92,7 @@ interface ProfilePanelsProps {
 }
 
 function ProfilePanels({ profile, onProfileSync, onReload, onClearAuth, onNavigateLogin }: ProfilePanelsProps) {
+  const { message } = App.useApp()
   const [editErrors, setEditErrors] = useState<ProfileEditErrors>({})
   const [editNotice, setEditNotice] = useState<string | null>(null)
   const [editError, setEditError] = useState<string | null>(null)
@@ -288,10 +289,10 @@ function ProfilePanels({ profile, onProfileSync, onReload, onClearAuth, onNaviga
           编辑资料
         </h2>
         {editNotice && (
-          <Alert type="success" showIcon role="status" message={editNotice} closable />
+          <Alert type="success" showIcon role="status" title={editNotice} closable />
         )}
         {editError && (
-          <Alert type="error" showIcon role="alert" message={editError} />
+          <Alert type="error" showIcon role="alert" title={editError} />
         )}
         <form onSubmit={handleProfileSave} noValidate className="account-form">
           <div className="form-field">
@@ -397,7 +398,7 @@ function ProfilePanels({ profile, onProfileSync, onReload, onClearAuth, onNaviga
         }}
       />
       {passwordNotice && (
-        <Alert type="success" showIcon role="status" message={passwordNotice} closable />
+        <Alert type="success" showIcon role="status" title={passwordNotice} closable />
       )}
       {USE_MOCK && (
         <p className="account-mock-hint">
@@ -415,12 +416,13 @@ function ProfilePanels({ profile, onProfileSync, onReload, onClearAuth, onNaviga
       // 契约消费纪律（b1 审查建议⑥）：logout 降级字段不得静默吞掉——
       // Redis 故障时黑名单未落、令牌有效至自然过期，给用户可见提示
       if (result.degraded) {
-        message.warning(
-          result.degraded_reason ?? '登出服务暂时不可用，令牌将在过期后自动失效',
-        )
+        const reason = result.degraded_reason?.trim() || '服务端注销暂不可用，令牌将在到期后自动失效'
+        void message.warning(<span role="status">已退出此设备。{reason}</span>, 6)
       }
-    } catch {
-      // 登出接口异常不阻塞本地退出
+    } catch (error) {
+      if (!isTokenInvalidError(error)) {
+        void message.warning(<span role="status">已退出此设备。暂时无法确认服务端是否已注销会话。</span>, 6)
+      }
     }
     onClearAuth()
     onNavigateLogin()
@@ -501,7 +503,7 @@ function ChangePasswordModal({ open, onClose, onSuccess }: ChangePasswordModalPr
     >
       <form onSubmit={handleSubmit} noValidate className="account-form">
         {formError && (
-          <Alert type="error" showIcon role="alert" message={formError} />
+          <Alert type="error" showIcon role="alert" title={formError} />
         )}
         <div className="form-field">
           <label htmlFor="old-password-input" className="form-field__label">

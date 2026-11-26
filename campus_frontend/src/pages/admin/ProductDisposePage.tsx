@@ -56,7 +56,9 @@ export function ProductDisposePage() {
     {(message || error) && <p role="alert">{message || error} {error && <Button onClick={retry}>重试</Button>}</p>}{notice && <p role="status">{notice}</p>}
     {!privacyReadAllowed && <p role="alert">封面暂无法安全读取，请关闭此页面并使用无离线控制的新页面重试。</p>}
     <div className="admin-scroll-region admin-table-1200" role="region" aria-label="商品表格，可纵向与横向滚动" tabIndex={0}>
-      <Table<Item> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} pagination={false} columns={[
+      <Table<Item> rowKey="id" loading={fetching} dataSource={error || fetching ? [] : data?.items ?? []} pagination={false} locale={{
+        emptyText: error ? null : <span role="status">{moderation === 'pending_review' ? '没有符合条件的待复核商品' : '没有符合条件的商品，可调整筛选条件'}</span>,
+      }} columns={[
         { title: '封面', render: (_, row) => row.cover_image ? (privacyReadAllowed ? <img src={row.cover_image.url} alt={`${row.title}封面`} width={56} height={56} loading="lazy" decoding="async" /> : '封面不可安全读取') : '无封面' },
         { title: '标题', dataIndex: 'title' }, { title: '价格', render: (_, row) => `¥${row.price.toFixed(2)}` }, { title: '成色', render: (_, row) => CONDITION_TEXT[row.condition] },
         { title: '状态', render: (_, row) => PRODUCT_STATUS_TEXT[row.status] }, { title: '复核', render: (_, row) => <Tag>{MODERATION_STATUS_TEXT[row.moderation_status]}</Tag> }, { title: '卖家', render: (_, row) => row.seller.display_name }, { title: '学校', render: (_, row) => row.school.name },
