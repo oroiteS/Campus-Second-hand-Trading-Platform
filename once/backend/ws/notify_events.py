@@ -1,6 +1,9 @@
 from flask import request
+from flask_socketio import join_room
 from extensions import socketio
-from models import User, Notification, Conversation, Message
+from models import User, Notification
+
+_notify_users = {}
 
 
 def register(sio):
@@ -20,8 +23,12 @@ def register(sio):
         user = _current_user(auth)
         if user is None:
             return False
-        request.notify_user = user.id
-        sio.enter_room(request.sid, f"user_{user.id}", namespace="/ws/notify")
+        _notify_users[request.sid] = user.id
+        join_room(f"user_{user.id}")
         unread = Notification.query.filter_by(user_id=user.id, is_read=False).count()
         sio.emit("unread:update", {"unread_count": unread}, to=request.sid, namespace="/ws/notify")
         return True
+
+    @sio.on("disconnect", namespace="/ws/notify")
+    def notify_disconnect():
+        _notify_users.pop(request.sid, None)

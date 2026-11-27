@@ -6,7 +6,8 @@ let notifySocket = null
 export function getChatSocket() {
   if (!chatSocket) {
     chatSocket = io('/ws/chat', {
-      auth: { token: localStorage.getItem('access_token') || '' }
+      path: '/socket.io',
+      auth: (cb) => cb({ token: localStorage.getItem('access_token') || '' })
     })
   }
   return chatSocket
@@ -15,7 +16,8 @@ export function getChatSocket() {
 export function getNotifySocket() {
   if (!notifySocket) {
     notifySocket = io('/ws/notify', {
-      auth: { token: localStorage.getItem('access_token') || '' }
+      path: '/socket.io',
+      auth: (cb) => cb({ token: localStorage.getItem('access_token') || '' })
     })
   }
   return notifySocket

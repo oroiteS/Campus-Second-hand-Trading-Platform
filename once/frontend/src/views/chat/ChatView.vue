@@ -34,7 +34,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { conversationApi } from '../../api'
 import { useUserStore } from '../../stores/user'
@@ -86,21 +86,33 @@ async function send() {
   } catch (e) { /* message already shown */ }
 }
 
+const onMessageNew = (payload) => {
+  if (!payload?.message) return
+  if (String(payload.conversation_id) !== String(activeId.value)) return
+  if (messages.value.some(m => m.id === payload.message.id)) return
+  messages.value.push(payload.message)
+  nextTick(() => { if (msgList.value) msgList.value.scrollTop = msgList.value.scrollHeight })
+}
+
+const onConnect = () => {
+  if (activeId.value) socket.emit('join', { conversation_id: activeId.value })
+}
+
 onMounted(async () => {
   const data = await conversationApi.list()
   chatStore.setConversations(data.items)
-  socket.on('message:new', (payload) => {
-    messages.value.push(payload.message)
-    nextTick(() => { if (msgList.value) msgList.value.scrollTop = msgList.value.scrollHeight })
-  })
-  socket.on('connect', () => {
-    if (activeId.value) socket.emit('join', { conversation_id: activeId.value })
-  })
+  socket.on('message:new', onMessageNew)
+  socket.on('connect', onConnect)
   const convQuery = route.query.conv
   if (convQuery) {
     const found = chatStore.conversations.find(c => String(c.id) === String(convQuery))
     if (found) openConv(found)
   }
+})
+
+onUnmounted(() => {
+  socket.off('message:new', onMessageNew)
+  socket.off('connect', onConnect)
 })
 </script>
 

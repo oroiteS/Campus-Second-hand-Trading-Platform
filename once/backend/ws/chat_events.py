@@ -1,9 +1,11 @@
 from flask import request
-from flask_jwt_extended import verify_jwt_in_request, get_jwt_identity
+from flask_socketio import join_room
 from extensions import socketio, db
 from models import User, Conversation, Message
 from services.sensitive_word_service import sensitive
 from utils.times import utcnow
+
+_sid_users = {}
 
 
 def register(sio):
@@ -24,22 +26,28 @@ def register(sio):
         user = _current_user(auth.get("token") if isinstance(auth, dict) else None)
         if user is None or user.account_status == "禁用":
             return False
-        request.sid_user = user.id
+        _sid_users[request.sid] = user.id
         sio.emit("connected", {"user_id": user.id}, to=request.sid, namespace="/ws/chat")
+        return True
+
+    @sio.on("disconnect", namespace="/ws/chat")
+    def chat_disconnect():
+        _sid_users.pop(request.sid, None)
 
     @sio.on("join", namespace="/ws/chat")
     def chat_join(data):
-        conv_id = data.get("conversation_id")
-        user = getattr(request, "sid_user", None)
-        if user is None:
+        conv_id = (data or {}).get("conversation_id")
+        user_id = _sid_users.get(request.sid)
+        if user_id is None or conv_id is None:
             return
         conv = Conversation.query.get(conv_id)
-        if conv and user in (conv.user_a_id, conv.user_b_id):
-            sio.enter_room(request.sid, f"conv_{conv_id}", namespace="/ws/chat")
+        if conv and user_id in (conv.user_a_id, conv.user_b_id):
+            join_room(f"conv_{conv_id}")
 
     @sio.on("message:send", namespace="/ws/chat")
     def chat_send(data):
-        user = User.query.get(getattr(request, "sid_user", None))
+        user_id = _sid_users.get(request.sid)
+        user = User.query.get(user_id) if user_id is not None else None
         if user is None:
             return {"ok": False, "reason": "unauthorized"}
         conv_id = data.get("conversation_id")

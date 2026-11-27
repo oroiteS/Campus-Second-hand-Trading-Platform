@@ -50,7 +50,7 @@
 </template>
 
 <script setup>
-import { onMounted } from 'vue'
+import { onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useUserStore } from '../stores/user'
 import { useChatStore } from '../stores/chat'
@@ -63,25 +63,54 @@ const userStore = useUserStore()
 const chatStore = useChatStore()
 const notifyStore = useNotificationStore()
 
-onMounted(async () => {
-  if (userStore.isLoggedIn) {
+let notifySocket = null
+
+async function onUnreadUpdate(data) {
+  if (data?.unread_count !== undefined) {
+    notifyStore.setUnread(data.unread_count)
+  }
+  if (data?.conversation_id !== undefined && userStore.isLoggedIn) {
     try {
       const convs = await conversationApi.list()
       chatStore.setConversations(convs.items)
-      const notif = await notificationApi.list({ page: 1, size: 1 })
-      notifyStore.setUnread(notif.unread_count)
-      connectNotify()
     } catch (e) { /* ignore */ }
   }
-})
+}
 
 function connectNotify() {
-  const sock = getNotifySocket()
-  sock.off('unread:update')
-  sock.on('unread:update', (data) => {
-    if (data.unread_count !== undefined) notifyStore.setUnread(data.unread_count)
-  })
+  if (notifySocket) {
+    notifySocket.off('unread:update', onUnreadUpdate)
+  }
+  notifySocket = getNotifySocket()
+  notifySocket.on('unread:update', onUnreadUpdate)
 }
+
+async function initUserSession() {
+  if (!userStore.isLoggedIn) return
+  try {
+    const convs = await conversationApi.list()
+    chatStore.setConversations(convs.items)
+    const notif = await notificationApi.list({ page: 1, size: 1 })
+    notifyStore.setUnread(notif.unread_count)
+    connectNotify()
+  } catch (e) { /* ignore */ }
+}
+
+watch(() => userStore.isLoggedIn, (loggedIn) => {
+  if (loggedIn) {
+    initUserSession()
+  } else if (notifySocket) {
+    notifySocket.off('unread:update', onUnreadUpdate)
+    notifySocket = null
+  }
+}, { immediate: true })
+
+onUnmounted(() => {
+  if (notifySocket) {
+    notifySocket.off('unread:update', onUnreadUpdate)
+    notifySocket = null
+  }
+})
 
 function onCommand(cmd) {
   if (cmd === 'logout') {
