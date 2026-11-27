@@ -507,3 +507,34 @@ class TestHomeCacheInvalidation:
         assert behavior_service._failures == 0
         assert behavior_service._circuit_open() is False
         assert any("首页推荐缓存失效失败" in r.message for r in caplog.records)
+
+
+class TestFakeMongoPyMongoParity:
+    """R2-S1 & R2-02 桩契约：对齐 PyMongo 关键字参数、原生 _id 唯一及建索引查重。"""
+
+    def test_keyword_arguments_and_unique_index_checks(self, fake_mongo):
+        from src.common import mongo_client
+
+        col = fake_mongo["parity_check"]
+        res = col.insert_one(document={"_id": "k1", "user_id": 1, "v": 10})
+        assert res.inserted_id == "k1"
+
+        # 原生 _id 唯一性无需二级索引即可触发 DuplicateKeyError
+        with pytest.raises(mongo_client.DuplicateKeyError):
+            col.insert_one(document={"_id": "k1", "user_id": 2, "v": 20})
+
+        upd = col.update_one(filter={"_id": "k1"}, update={"$set": {"v": 11}})
+        assert upd.matched_count == 1
+        assert upd.modified_count == 1
+        assert col.find_one(filter={"_id": "k1"})["v"] == 11
+
+        # 无二级唯一索引时允许同 user_id 多文档，后续建唯一索引必须报错
+        col.insert_one(document={"_id": "k2", "user_id": 1, "v": 12})
+        with pytest.raises(mongo_client.DuplicateKeyError):
+            col.create_index("user_id", unique=True)
+
+        assert col.delete_one(filter={"_id": "k2"}).deleted_count == 1
+        col.create_index("user_id", unique=True)
+        with pytest.raises(mongo_client.DuplicateKeyError):
+            col.insert_one(document={"_id": "k3", "user_id": 1, "v": 13})
+        assert col.delete_many(filter={"user_id": 1}).deleted_count == 1

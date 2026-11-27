@@ -1181,3 +1181,343 @@ class TestProfileUpdateRefreshesHomeFeed:
         assert "degraded" not in refreshed
         assert refreshed["items"][0]["id"] == p_mix.id
         assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:3"
+
+    def test_r2_02_concurrent_initial_create_without_secondary_index_produces_single_profile(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        monkeypatch,
+    ):
+        """R2-02：二级 user_id 唯一索引未建时，依靠原生 _id 唯一性保证并发首建仅落 1 份文档。"""
+        import json
+        from datetime import datetime
+
+        from src.services import behavior_service, events_subscribers
+        from src.services.vector_service import CST
+
+        profiles = fake_mongo["user_profiles"]
+        assert profiles.indexes == []
+        assert profiles._unique_fields == [("_id",)]
+
+        dim = app.config["EMBEDDING_DIM"]
+        vec_a = [1.0] + [0.0] * (dim - 1)
+        vec_b = [0.0, 1.0] + [0.0] * (dim - 2)
+        w = behavior_service.ACTION_WEIGHTS["view"]
+        mix_raw = [w, 1.0 - w] + [0.0] * (dim - 2)
+        mix_norm = sum(c * c for c in mix_raw) ** 0.5
+        vec_mix = [c / mix_norm for c in mix_raw]
+
+        p_a, p_b, p_mix = world.pool[0], world.pool[1], world.pool[2]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_a, vec_a)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_b, vec_b)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_mix, vec_mix)
+
+        frozen_ts = datetime(2026, 4, 15, 12, 0, 0, tzinfo=CST)
+        monkeypatch.setattr(behavior_service, "now_cst", lambda: frozen_ts)
+
+        orig_insert_one = profiles.insert_one
+        interleaved = {"done": False}
+
+        def _interleaving_insert_one(document: dict, *args, **kwargs):
+            if not interleaved["done"]:
+                interleaved["done"] = True
+                behavior_service.record_view(world.viewer["id"], p_a)
+            return orig_insert_one(document, *args, **kwargs)
+
+        monkeypatch.setattr(profiles, "insert_one", _interleaving_insert_one)
+        behavior_service.record_view(world.viewer["id"], p_b)
+
+        user_docs = [
+            d for d in profiles.docs if d.get("user_id") == world.viewer["id"]
+        ]
+        assert len(user_docs) == 1
+        doc = user_docs[0]
+        assert doc["_id"] == f"user:{world.viewer['id']}"
+        assert doc["behavior_count"] == 2
+        assert doc["profile_rev"] == 2
+        assert doc["vector"] == pytest.approx(vec_mix, rel=1e-6, abs=1e-6)
+
+        # 后续索引补建恢复时，因无重复文档而一次成功
+        with app.app_context():
+            assert events_subscribers.ensure_indexes() is True
+        assert ("user_id",) in profiles._unique_fields
+
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        res = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert res["items"][0]["id"] == p_mix.id
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:2"
+
+    def test_r2_03_concurrent_same_product_views_dedup_atomically(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        monkeypatch,
+    ):
+        """R2-03：同商品双请求并发均判定首次时，流水留 2 条、画像经 dedup_claims 原子只计 1 次。"""
+        from datetime import datetime
+
+        from src.services import behavior_service
+        from src.services.vector_service import CST
+
+        dim = app.config["EMBEDDING_DIM"]
+        vec_a = [1.0] + [0.0] * (dim - 1)
+        vec_b = [0.0, 1.0] + [0.0] * (dim - 2)
+        p_a, p_b = world.pool[0], world.pool[1]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_a, vec_a)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_b, vec_b)
+
+        frozen_ts = datetime(2026, 4, 15, 12, 0, 0, tzinfo=CST)
+        monkeypatch.setattr(behavior_service, "now_cst", lambda: frozen_ts)
+
+        profiles = fake_mongo["user_profiles"]
+        behaviors = fake_mongo["user_behaviors"]
+
+        # 场景 A：无画像时，同商品 p_a 两路并发均先看到 latest=None
+        orig_insert_one = profiles.insert_one
+        raced_init = {"done": False}
+
+        def _race_same_init(document: dict, *args, **kwargs):
+            if not raced_init["done"]:
+                raced_init["done"] = True
+                # 另一路也绕开前置 find_one 完成写入（模拟两路并发都判定首次）
+                behavior_service.record_view(world.viewer["id"], p_a)
+            return orig_insert_one(document, *args, **kwargs)
+
+        # 为了让内层 record_view 也看到 latest=None，在外层插入流水前先挂钩 find_one
+        orig_beh_find_one = behaviors.find_one
+        allow_none = {"remaining": 2}
+
+        def _both_see_none(filter=None, *args, **kwargs):
+            if (
+                filter
+                and filter.get("product_id") == p_a.id
+                and "action" in filter
+                and allow_none["remaining"] > 0
+            ):
+                allow_none["remaining"] -= 1
+                return None
+            return orig_beh_find_one(filter, *args, **kwargs)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(behaviors, "find_one", _both_see_none)
+            ctx.setattr(profiles, "insert_one", _race_same_init)
+            behavior_service.record_view(world.viewer["id"], p_a)
+
+        assert len([d for d in behaviors.docs if d["product_id"] == p_a.id]) == 2
+        profile_after_a = profiles.find_one({"user_id": world.viewer["id"]})
+        assert profile_after_a["behavior_count"] == 1
+        assert profile_after_a["profile_rev"] == 1
+        assert profile_after_a["vector"] == pytest.approx(vec_a, rel=1e-6, abs=1e-6)
+
+        # 场景 B：已有画像时，同商品 p_b 两路并发均看到 latest=None，CAS 原子认领只推进一次
+        orig_update_one = profiles.update_one
+        raced_upd = {"done": False}
+        allow_none_b = {"remaining": 2}
+
+        def _both_see_none_b(filter=None, *args, **kwargs):
+            if (
+                filter
+                and filter.get("product_id") == p_b.id
+                and "action" in filter
+                and allow_none_b["remaining"] > 0
+            ):
+                allow_none_b["remaining"] -= 1
+                return None
+            return orig_beh_find_one(filter, *args, **kwargs)
+
+        def _race_same_update(filter, update, upsert=False, *args, **kwargs):
+            if not raced_upd["done"] and filter.get("profile_rev") == 1:
+                raced_upd["done"] = True
+                behavior_service.record_view(world.viewer["id"], p_b)
+            return orig_update_one(filter, update, upsert, *args, **kwargs)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(behaviors, "find_one", _both_see_none_b)
+            ctx.setattr(profiles, "update_one", _race_same_update)
+            behavior_service.record_view(world.viewer["id"], p_b)
+
+        assert len([d for d in behaviors.docs if d["product_id"] == p_b.id]) == 2
+        profile_after_b = profiles.find_one({"user_id": world.viewer["id"]})
+        assert profile_after_b["behavior_count"] == 2
+        assert profile_after_b["profile_rev"] == 2
+
+        # 场景 C：收藏 → 取消收藏（不改 rev/不清暖缓存）→ 再收藏仍可更新画像
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        behavior_service.record_favorite(world.viewer["id"], p_a, favorited=True)
+        assert profiles.find_one({"user_id": world.viewer["id"]})["profile_rev"] == 3
+        client.get(HOME_URL, headers=headers)
+        warm_before_unfav = fake_redis.store[cache_key]
+
+        behavior_service.record_favorite(world.viewer["id"], p_a, favorited=False)
+        assert profiles.find_one({"user_id": world.viewer["id"]})["profile_rev"] == 3
+        assert fake_redis.store[cache_key] == warm_before_unfav
+
+        behavior_service.record_favorite(world.viewer["id"], p_a, favorited=True)
+        assert profiles.find_one({"user_id": world.viewer["id"]})["profile_rev"] == 4
+        assert profiles.find_one({"user_id": world.viewer["id"]})["behavior_count"] == 4
+
+    def test_r2_01_high_contention_persists_pending_and_replays_idempotently(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        monkeypatch,
+    ):
+        """R2-01：连续 6 次竞争耗尽后落入 pending 队列，首页推荐与重试均能幂等折入不丢行为。"""
+        import json
+        from datetime import datetime
+
+        from src.services import behavior_service
+        from src.services.vector_service import CST
+
+        dim = app.config["EMBEDDING_DIM"]
+        products = world.pool[:8]
+        basis_vecs = []
+        for idx, prod in enumerate(products):
+            vec = [0.0] * dim
+            vec[idx] = 1.0
+            basis_vecs.append(vec)
+            self._seed_product_vector(fake_mongo, fake_chroma, prod, vec)
+
+        # 模拟顺序折入 0..6 再排空折入 7 后的目标融合向量，绑定到第 9 件商品做首页排名校验
+        w = behavior_service.ACTION_WEIGHTS["view"]
+        expected = list(basis_vecs[0])
+        for idx in range(1, 8):
+            blended = [
+                basis_vecs[idx][k] * (1.0 - w) + expected[k] * w for k in range(dim)
+            ]
+            norm = sum(c * c for c in blended) ** 0.5
+            expected = [c / norm for c in blended]
+        p_target_rank = world.pool[8]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_target_rank, expected)
+
+        frozen_ts = datetime(2026, 4, 15, 12, 0, 0, tzinfo=CST)
+        monkeypatch.setattr(behavior_service, "now_cst", lambda: frozen_ts)
+
+        # 1) 商品 0 首建画像 (rev:1)
+        behavior_service.record_view(world.viewer["id"], products[0])
+        profiles = fake_mongo["user_profiles"]
+        pending = fake_mongo["profile_pending_updates"]
+        assert profiles.find_one({"user_id": world.viewer["id"]})["profile_rev"] == 1
+
+        # 2) 商品 7 发起 6 次条件写，每次均被商品 1..6 的正常浏览抢先推进 rev
+        preemptors = list(products[1:7])
+        orig_update_one = profiles.update_one
+        in_preempt = {"active": False}
+
+        def _six_way_preempt_update_one(filter, update, upsert=False, *args, **kwargs):
+            if not in_preempt["active"] and preemptors:
+                in_preempt["active"] = True
+                try:
+                    behavior_service.record_view(world.viewer["id"], preemptors.pop(0))
+                finally:
+                    in_preempt["active"] = False
+            return orig_update_one(filter, update, upsert, *args, **kwargs)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(profiles, "update_one", _six_way_preempt_update_one)
+            behavior_service.record_view(world.viewer["id"], products[7])
+
+        # 8 件商品流水齐全，商品 7 进入 profile_pending_updates 而不丢失
+        assert len(fake_mongo["user_behaviors"].docs) == 8
+        assert profiles.find_one({"user_id": world.viewer["id"]})["behavior_count"] == 7
+        assert profiles.find_one({"user_id": world.viewer["id"]})["profile_rev"] == 7
+        assert len(pending.docs) == 1
+        assert pending.docs[0]["product_id"] == products[7].id
+
+        # 3) 访问首页推荐（不传 refresh=true）自动排空 pending，画像达到 8/8 并命中融合排名
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        home_data = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert "degraded" not in home_data
+        assert pending.docs == []
+        final_profile = profiles.find_one({"user_id": world.viewer["id"]})
+        assert final_profile["behavior_count"] == 8
+        assert final_profile["profile_rev"] == 8
+        assert final_profile["vector"][7] > 0.0
+        assert final_profile["vector"] == pytest.approx(expected, rel=1e-6, abs=1e-6)
+        assert home_data["items"][0]["id"] == p_target_rank.id
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:8"
+
+        # 4) 再次重试商品 7 与再次排空均幂等（不双计）
+        behavior_service.record_view(world.viewer["id"], products[7])
+        assert behavior_service.drain_pending_profile_updates(world.viewer["id"]) == 0
+        after_retry = profiles.find_one({"user_id": world.viewer["id"]})
+        assert after_retry["behavior_count"] == 8
+        assert after_retry["profile_rev"] == 8
+
+    def test_r2_01_retry_same_product_drains_pending_bypassing_behavior_log_dedup(
+        self,
+        app,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        monkeypatch,
+    ):
+        """R2-01 补充：6 次冲突落入 pending 后，直接重试同商品可绕开流水去重并一次折入。"""
+        from datetime import datetime
+
+        from src.services import behavior_service
+        from src.services.vector_service import CST
+
+        dim = app.config["EMBEDDING_DIM"]
+        products = world.pool[:8]
+        for idx, prod in enumerate(products):
+            vec = [0.0] * dim
+            vec[idx] = 1.0
+            self._seed_product_vector(fake_mongo, fake_chroma, prod, vec)
+
+        frozen_ts = datetime(2026, 4, 15, 12, 0, 0, tzinfo=CST)
+        monkeypatch.setattr(behavior_service, "now_cst", lambda: frozen_ts)
+
+        behavior_service.record_view(world.viewer["id"], products[0])
+        profiles = fake_mongo["user_profiles"]
+        pending = fake_mongo["profile_pending_updates"]
+
+        preemptors = list(products[1:7])
+        orig_update_one = profiles.update_one
+        in_preempt = {"active": False}
+
+        def _preempt(filter, update, upsert=False, *args, **kwargs):
+            if not in_preempt["active"] and preemptors:
+                in_preempt["active"] = True
+                try:
+                    behavior_service.record_view(world.viewer["id"], preemptors.pop(0))
+                finally:
+                    in_preempt["active"] = False
+            return orig_update_one(filter, update, upsert, *args, **kwargs)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(profiles, "update_one", _preempt)
+            behavior_service.record_view(world.viewer["id"], products[7])
+
+        assert len(pending.docs) == 1
+        assert profiles.find_one({"user_id": world.viewer["id"]})["profile_rev"] == 7
+
+        # 不先查首页，直接再次浏览同一商品 products[7] → 自动排空 pending 并精确推至 8/8
+        behavior_service.record_view(world.viewer["id"], products[7])
+        assert pending.docs == []
+        final_profile = profiles.find_one({"user_id": world.viewer["id"]})
+        assert final_profile["behavior_count"] == 8
+        assert final_profile["profile_rev"] == 8
+        assert final_profile["vector"][7] > 0.0

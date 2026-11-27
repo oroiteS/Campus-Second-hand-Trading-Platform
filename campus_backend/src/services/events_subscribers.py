@@ -62,6 +62,7 @@ def ensure_indexes() -> bool:
         database["product_vectors"].create_index("product_id", unique=True)
         database["user_behaviors"].create_index(["user_id", "created_at"])
         database["user_behaviors"].create_index("product_id")
+        database["profile_pending_updates"].create_index(["user_id", "created_at"])
     except Exception as exc:  # noqa: BLE001 - 索引失败不阻断应用启动
         _indexes_pending = True
         logger.warning("Mongo 索引初始化失败（待补偿线程补建）: %s", exc)

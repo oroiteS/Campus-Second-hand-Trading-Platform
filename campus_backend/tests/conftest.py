@@ -842,8 +842,10 @@ class FakeCursor:
 
 
 class FakeMongoCollection:
-    """内存集合桩：等值过滤 + $set/$inc 更新 + upsert（覆盖 b2be2 所用子集）。
+    """内存集合桩：等值/比较/存在性/$in 过滤 + $set/$inc 更新 + upsert。
 
+    与 PyMongo 4.19.0 公共参数名（``document`` / ``filter``）及 ``_id`` 原生
+    主键唯一约束对齐；不预置二级唯一索引，建唯一索引时校验存量重复键。
     ``find`` 返回 ``FakeCursor``（不可判真）；``find_one`` 支持 pymongo
     关键字 ``sort=``。两者均记录调用参数（``find_calls`` /
     ``find_one_calls``），供「有界查询」断言使用。
@@ -852,9 +854,17 @@ class FakeMongoCollection:
     def __init__(self, unique_fields: list[tuple[str, ...]] | None = None) -> None:
         self.docs: list[dict] = []
         self.indexes: list[tuple] = []
-        self._unique_fields: list[tuple[str, ...]] = list(unique_fields or ())
+        self._unique_fields: list[tuple[str, ...]] = [("_id",)]
+        for fields in unique_fields or ():
+            if fields not in self._unique_fields:
+                self._unique_fields.append(fields)
+        self._seq = 0
         self.find_calls: list[dict] = []
         self.find_one_calls: list[dict] = []
+
+    def _next_auto_id(self) -> str:
+        self._seq += 1
+        return f"auto_{self._seq}"
 
     @staticmethod
     def _is_operator_dict(value: object) -> bool:
@@ -869,7 +879,7 @@ class FakeMongoCollection:
         for key, value in filter_.items():
             actual = doc.get(key)
             if cls._is_operator_dict(value):
-                # 比较与存在性操作符子集（$gte/$gt/$lte/$lt/$exists）
+                # 比较、存在性与集合成员操作符子集（$gte/$gt/$lte/$lt/$exists/$in）
                 for op, operand in value.items():
                     if op == "$gte":
                         if not (actual is not None and actual >= operand):
@@ -885,6 +895,9 @@ class FakeMongoCollection:
                             return False
                     elif op == "$exists":
                         if (key in doc) != bool(operand):
+                            return False
+                    elif op == "$in":
+                        if actual not in operand:
                             return False
                     else:
                         raise NotImplementedError(
@@ -939,30 +952,40 @@ class FakeMongoCollection:
 
     def find_one(self, filter: dict | None = None, *args, **kwargs) -> dict | None:
         """``find_one(filter, sort=[("k", -1)])``：sort 为 pymongo 关键字参数。"""
+        import copy
+
         trace: dict = {"filter": filter, "sort": kwargs.get("sort"), "limit": None}
         self.find_one_calls.append(trace)
         cursor = FakeCursor(self._filtered(filter), trace)
         if kwargs.get("sort"):
             cursor.sort(kwargs["sort"])
         doc = next(iter(cursor), None)
-        return dict(doc) if doc is not None else None
+        return copy.deepcopy(doc) if doc is not None else None
 
     def find(self, filter: dict | None = None, *args, **kwargs) -> FakeCursor:
         trace: dict = {"filter": filter, "sort": None, "limit": None}
         self.find_calls.append(trace)
         return FakeCursor(self._filtered(filter), trace)
 
-    def insert_one(self, doc: dict):
-        copy_doc = dict(doc)
+    def insert_one(self, document: dict, *args, **kwargs):
+        import copy
+
+        copy_doc = copy.deepcopy(document)
+        if "_id" not in copy_doc:
+            copy_doc["_id"] = self._next_auto_id()
         self._check_unique(copy_doc)
         self.docs.append(copy_doc)
-        return SimpleNamespace(inserted_id=len(self.docs))
+        return SimpleNamespace(inserted_id=copy_doc["_id"])
 
-    def update_one(self, filter_: dict, update: dict, upsert: bool = False):
+    def update_one(
+        self, filter: dict, update: dict, upsert: bool = False, *args, **kwargs
+    ):
+        import copy
+
         for idx, doc in enumerate(self.docs):
-            if self._match(doc, filter_):
-                updated = dict(doc)
-                self._apply(updated, update)
+            if self._match(doc, filter):
+                updated = copy.deepcopy(doc)
+                self._apply(updated, copy.deepcopy(update))
                 self._check_unique(updated, exclude_index=idx)
                 modified = 1 if updated != doc else 0
                 self.docs[idx] = updated
@@ -971,58 +994,62 @@ class FakeMongoCollection:
                 )
         if upsert:
             doc = {
-                key: value
-                for key, value in filter_.items()
+                key: copy.deepcopy(value)
+                for key, value in filter.items()
                 if not self._is_operator_dict(value)
             }
-            self._apply(doc, update)
+            self._apply(doc, copy.deepcopy(update))
+            if "_id" not in doc:
+                doc["_id"] = self._next_auto_id()
             self._check_unique(doc)
             self.docs.append(doc)
             return SimpleNamespace(
-                matched_count=0, modified_count=0, upserted_id=len(self.docs)
+                matched_count=0, modified_count=0, upserted_id=doc["_id"]
             )
         return SimpleNamespace(matched_count=0, modified_count=0, upserted_id=None)
 
-    def delete_one(self, filter_: dict):
+    def delete_one(self, filter: dict, *args, **kwargs):
         for i, doc in enumerate(self.docs):
-            if self._match(doc, filter_):
+            if self._match(doc, filter):
                 del self.docs[i]
                 return SimpleNamespace(deleted_count=1)
         return SimpleNamespace(deleted_count=0)
 
-    def delete_many(self, filter_: dict | None = None):
+    def delete_many(self, filter: dict | None = None, *args, **kwargs):
         before = len(self.docs)
-        self.docs = [d for d in self.docs if not self._match(d, filter_)]
+        self.docs = [d for d in self.docs if not self._match(d, filter)]
         return SimpleNamespace(deleted_count=before - len(self.docs))
 
     def create_index(self, *keys, **kwargs):
-        """幂等记录签名供断言，并在 unique=True 时启用唯一键冲突检查。"""
-        self.indexes.append((keys, tuple(sorted(kwargs.items()))))
+        """幂等记录签名供断言，unique=True 时先校验存量重复键再启用唯一约束。"""
         if kwargs.get("unique"):
             fields = self._normalize_index_fields(keys)
-            if fields and fields not in self._unique_fields:
-                self._unique_fields.append(fields)
+            if fields:
+                from src.common import mongo_client
+
+                seen: set[tuple] = set()
+                for existing in self.docs:
+                    key_vals = tuple(existing.get(field) for field in fields)
+                    if key_vals in seen:
+                        raise mongo_client.DuplicateKeyError(
+                            f"E11000 duplicate key error building index {fields}={key_vals}"
+                        )
+                    seen.add(key_vals)
+                if fields not in self._unique_fields:
+                    self._unique_fields.append(fields)
+        self.indexes.append((keys, tuple(sorted(kwargs.items()))))
         return f"idx_{len(self.indexes)}"
 
 
 class FakeMongoDatabase:
-    """内存库桩：按集合名懒建集合（dict 与属性两种访问形态）。"""
-
-    _DEFAULT_UNIQUE_FIELDS: dict[str, list[tuple[str, ...]]] = {
-        "user_profiles": [("user_id",)],
-        "product_vectors": [("product_id",)],
-    }
+    """内存库桩：按集合名懒建集合（dict 与属性两种访问形态），不预置二级唯一索引。"""
 
     def __init__(self) -> None:
         self._collections: dict[str, FakeMongoCollection] = {}
         self.fail = False
 
     def __getitem__(self, name: str) -> FakeMongoCollection:
-        if name not in self._collections:
-            self._collections[name] = FakeMongoCollection(
-                unique_fields=self._DEFAULT_UNIQUE_FIELDS.get(name)
-            )
-        return self._collections[name]
+        return self._collections.setdefault(name, FakeMongoCollection())
 
     def __getattr__(self, name: str) -> FakeMongoCollection:
         # 仅在常规属性查找失败时进入（_collections 已在 __init__ 落 __dict__）
