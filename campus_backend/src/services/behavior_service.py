@@ -39,7 +39,9 @@ from datetime import datetime, timedelta
 
 from flask import current_app
 
-from src.common import embedding_client, mongo_client
+from src.common import embedding_client, mongo_client, redis_client
+from src.common.auth import scoped_key
+from src.common.redis_client import PRODUCT_DB_OFFSET
 from src.services.vector_service import CST, build_text, now_cst
 
 logger = logging.getLogger(__name__)
@@ -147,6 +149,15 @@ def _l2_normalize(vector: list[float]) -> list[float]:
     return [component / norm for component in vector]
 
 
+def _invalidate_home_cache(school_id: int, user_id: int) -> None:
+    """画像真实更新后主动失效首页推荐缓存；Redis 异常只记警告，不阻断也不计入 Mongo 熔断。"""
+    key = scoped_key("product:home", school_id, user_id)
+    try:
+        redis_client.get_redis(PRODUCT_DB_OFFSET).delete(key)
+    except Exception as exc:  # noqa: BLE001 - Redis 降级：不影响行为写入与 Mongo 熔断计数
+        logger.warning("首页推荐缓存失效失败 key=%s: %s", key, exc)
+
+
 def _update_profile(user_id: int, product, weight: float, action: str) -> None:
     """画像更新（调用方已完成去重判定）；向量不可得时静默跳过。
 
@@ -200,6 +211,7 @@ def _update_profile(user_id: int, product, weight: float, action: str) -> None:
         },
         upsert=True,
     )
+    _invalidate_home_cache(int(product.school_id), user_id)
 
 
 def _record(user_id: int, product, action: str, source: str, favorited: bool = True) -> None:

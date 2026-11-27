@@ -453,3 +453,57 @@ class TestMongoCircuitBreaker:
         behavior_service.record_view(viewer["id"], product)
         assert len(list(_behaviors(fake_mongo).find())) == 2  # 正常期无短路
         assert behavior_service._circuit_open() is False
+
+
+class TestHomeCacheInvalidation:
+    """画像真实更新时主动失效首页推荐缓存，未更新时不误清，Redis 异常不触发 Mongo 熔断。"""
+
+    def test_profile_update_deletes_home_cache_but_skipped_paths_preserve_it(
+        self, app, product, viewer, fake_mongo, fake_chroma, fake_embedding, fake_redis
+    ):
+        cache_key = f"product:home:{product.school_id}:{viewer['id']}"
+        fake_redis.setex(cache_key, 300, '{"model":"fake-embedding-model","items":[]}')
+
+        # 取消收藏不更新画像 → 保留缓存
+        behavior_service.record_favorite(viewer["id"], product, favorited=False)
+        assert cache_key in fake_redis.store
+
+        # 向量缺失且 embedding 不可用跳过画像更新 → 保留缓存
+        fake_embedding.fail = True
+        behavior_service.record_view(viewer["id"], product)
+        fake_embedding.fail = False
+        assert cache_key in fake_redis.store
+
+        # 有效点击真实更新画像 → 主动删除首页推荐缓存
+        behavior_service.record_favorite(viewer["id"], product, favorited=True)
+        assert cache_key not in fake_redis.store
+
+        # 24h 去重跳过画像更新 → 保留新写入的缓存
+        fake_redis.setex(cache_key, 300, '{"model":"fake-embedding-model","items":[]}')
+        behavior_service.record_favorite(viewer["id"], product, favorited=True)
+        assert cache_key in fake_redis.store
+
+    def test_redis_delete_error_does_not_fail_or_trip_mongo_breaker(
+        self,
+        app,
+        product,
+        viewer,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        monkeypatch,
+        caplog,
+    ):
+        monkeypatch.setattr(
+            fake_redis,
+            "delete",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(ConnectionError("redis timeout")),
+        )
+        with caplog.at_level("WARNING"):
+            behavior_service.record_purchase(viewer["id"], product)
+
+        assert _profiles(fake_mongo).find_one({"user_id": viewer["id"]}) is not None
+        assert behavior_service._failures == 0
+        assert behavior_service._circuit_open() is False
+        assert any("首页推荐缓存失效失败" in r.message for r in caplog.records)

@@ -81,23 +81,46 @@ def _read_cache(user) -> dict | None:
         return None
 
 
-def _write_cache(user, items: list[dict], model: str) -> None:
+def _write_cache(
+    user, items: list[dict], model: str, profile_version: str | None = None
+) -> None:
     try:
         redis_client.get_redis(PRODUCT_DB_OFFSET).setex(
-            _cache_key(user), CACHE_TTL_S,
-            json.dumps({"model": model, "items": items}, ensure_ascii=False),
+            _cache_key(user),
+            CACHE_TTL_S,
+            json.dumps(
+                {"model": model, "profile_version": profile_version, "items": items},
+                ensure_ascii=False,
+            ),
         )
     except Exception as exc:  # noqa: BLE001 - 缓存降级：可用性优先
         logger.warning("推荐缓存写入失败 key=%s: %s", _cache_key(user), exc)
 
 
-def _profile_vector(user_id: int) -> tuple[list[float], str | None] | None:
-    """读画像向量；无文档返回 None（冷启动），故障上抛（降级矩阵处理）。"""
+def _profile_version(profile: dict | None) -> str | None:
+    """提取画像版本签名（行为计数 + 更新时间），无画像或均缺省时返回 None 兼容冷启动与既有缓存。"""
+    if profile is None:
+        return None
+    behavior_count = profile.get("behavior_count")
+    updated_at = profile.get("updated_at")
+    if behavior_count is None and updated_at is None:
+        return None
+    updated_str = (
+        updated_at.isoformat()
+        if hasattr(updated_at, "isoformat")
+        else ("" if updated_at is None else str(updated_at))
+    )
+    count_str = "" if behavior_count is None else str(int(behavior_count))
+    return f"{count_str}:{updated_str}"
+
+
+def _profile_vector(user_id: int) -> tuple[list[float], str | None, str | None] | None:
+    """读画像向量与版本签名；无文档返回 None（冷启动），故障上抛（降级矩阵处理）。"""
     profiles = mongo_client.get_db()["user_profiles"]
     profile = call_with_deadline(lambda _: profiles.find_one({"user_id": user_id}), 3.0)
     if profile is None:
         return None
-    return list(profile["vector"]), profile.get("model")
+    return list(profile["vector"]), profile.get("model"), _profile_version(profile)
 
 
 def _recall_by_profile(user_vector: list[float], model: str) -> list[int]:
@@ -133,7 +156,7 @@ def _probe_chroma(user) -> dict | None:
 
 def _probe_profile_and_embedding(
     user,
-) -> tuple[tuple[list[float], str | None] | None, dict | None]:
+) -> tuple[tuple[list[float], str | None, str | None] | None, dict | None]:
     """按 Mongo → Embedding 顺序探测依赖；任一失败直接返回降级响应。"""
     try:
         profile = _profile_vector(user.id)
@@ -149,7 +172,7 @@ def _probe_profile_and_embedding(
 
 
 def _compute(user, cached: dict | None = None) -> dict:
-    """校验依赖和暖缓存，按需重算并刷新。"""
+    """校验依赖和暖缓存（含模型与画像版本），按需重算并刷新。"""
     profile, degraded = _probe_profile_and_embedding(user)
     if degraded is not None:
         return degraded
@@ -159,8 +182,9 @@ def _compute(user, cached: dict | None = None) -> dict:
         if degraded is not None:
             return degraded
     recalled = []
+    current_profile_version: str | None = None
     if profile is not None:
-        vector, profile_model = profile
+        vector, profile_model, current_profile_version = profile
         if not profile_model or profile_model != model:
             return _degraded_random(user, RECALL_DEGRADED_REASON)
         try:
@@ -173,7 +197,11 @@ def _compute(user, cached: dict | None = None) -> dict:
             return _degraded_random(user, RECALL_DEGRADED_REASON)
         recalled = [p for p in products if p.seller_id != user.id][:PROFILE_TARGET]
 
-    if cached is not None and cached.get("model") == model:
+    if (
+        cached is not None
+        and cached.get("model") == model
+        and cached.get("profile_version") == current_profile_version
+    ):
         items = cached["items"]
         cached_ids = [item["id"] for item in items]
         current = product_service.get_on_sale_by_ids(g.school_id, cached_ids, scope_all=False)
@@ -183,7 +211,7 @@ def _compute(user, cached: dict | None = None) -> dict:
     exclude_ids = list({*_own_on_sale_ids(user), *(p.id for p in recalled)})
     random_fill = _random_feed(exclude_ids, FEED_TOTAL - len(recalled))
     items = _serialize(recalled + random_fill)
-    _write_cache(user, items, model)
+    _write_cache(user, items, model, current_profile_version)
     return {"items": items}
 
 

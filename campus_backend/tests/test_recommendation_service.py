@@ -734,3 +734,214 @@ def test_home_warm_cache_rechecks_products_after_certification_revoked(
     assert revoked_ids.isdisjoint(item["id"] for item in data["items"])
     assert "degraded" not in data
     assert fake_redis.store[cache_key] != previous_cache
+
+
+class TestProfileUpdateRefreshesHomeFeed:
+    """画像更新联动首页推荐：主动缓存失效 + profile_version 兜底防漂移。"""
+
+    @staticmethod
+    def _seed_product_vector(
+        fake_mongo,
+        fake_chroma,
+        product,
+        vector: list[float],
+        *,
+        model: str = "fake-embedding-model",
+    ) -> None:
+        fake_mongo["product_vectors"].update_one(
+            {"product_id": int(product.id)},
+            {"$set": {"vector": list(vector), "dim": len(vector), "model": model}},
+            upsert=True,
+        )
+        fake_chroma.upsert(
+            ids=[str(product.id)],
+            embeddings=[list(vector)],
+            metadatas=[
+                {
+                    "school_id": int(product.school_id),
+                    "status": product.status,
+                    "model": model,
+                }
+            ],
+        )
+
+    @pytest.mark.parametrize("action", ["view", "favorite", "purchase"])
+    def test_valid_behavior_invalidates_warm_cache_and_refreshes_without_refresh_flag(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        action,
+    ):
+        import json
+
+        from src.services import behavior_service
+
+        dim = app.config["EMBEDDING_DIM"]
+        vec_a = [1.0] + [0.0] * (dim - 1)
+        vec_b = [0.0, 1.0] + [0.0] * (dim - 2)
+        weight = behavior_service.ACTION_WEIGHTS[action]
+        mix_raw = [weight, 1.0 - weight] + [0.0] * (dim - 2)
+        mix_norm = sum(c * c for c in mix_raw) ** 0.5
+        vec_mix = [c / mix_norm for c in mix_raw]
+
+        p_a, p_b, p_mix = world.pool[0], world.pool[1], world.pool[2]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_a, vec_a)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_b, vec_b)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_mix, vec_mix)
+
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+
+        # 1) 冷启动先建立暖缓存（profile_version = None）
+        cold_res = client.get(HOME_URL, headers=headers)
+        assert cold_res.status_code == 200
+        assert cache_key in fake_redis.store
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] is None
+
+        # 2) 有效行为（点击/收藏/购买）更新画像 → 主动清缓存 → 不带 refresh=true 立刻命中新画像
+        if action == "view":
+            behavior_service.record_view(world.viewer["id"], p_a)
+        elif action == "favorite":
+            behavior_service.record_favorite(world.viewer["id"], p_a, favorited=True)
+        else:
+            behavior_service.record_purchase(world.viewer["id"], p_a)
+        assert cache_key not in fake_redis.store
+
+        first_profile_res = client.get(HOME_URL, headers=headers)
+        first_data = first_profile_res.get_json()["data"]
+        assert "degraded" not in first_data
+        assert first_data["items"][0]["id"] == p_a.id
+        assert cache_key in fake_redis.store
+        v1 = json.loads(fake_redis.store[cache_key])["profile_version"]
+        assert v1 is not None and v1.startswith("1:")
+
+        # 3) 已有画像暖缓存后再发生有效行为 → 画像从 vec_a 漂移到 vec_mix → 缓存失效并立刻反映新排序
+        if action == "view":
+            behavior_service.record_view(world.viewer["id"], p_b)
+        elif action == "favorite":
+            behavior_service.record_favorite(world.viewer["id"], p_b, favorited=True)
+        else:
+            behavior_service.record_purchase(world.viewer["id"], p_b)
+        assert cache_key not in fake_redis.store
+
+        second_profile_res = client.get(HOME_URL, headers=headers)
+        second_data = second_profile_res.get_json()["data"]
+        assert "degraded" not in second_data
+        assert second_data["items"][0]["id"] == p_mix.id
+        v2 = json.loads(fake_redis.store[cache_key])["profile_version"]
+        assert v2 != v1 and v2.startswith("2:")
+
+    def test_dedup_unfavorite_and_missing_vector_keep_warm_cache(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        monkeypatch,
+    ):
+        from src.services import behavior_service, product_service
+
+        dim = app.config["EMBEDDING_DIM"]
+        vec_a = [1.0] + [0.0] * (dim - 1)
+        p_a, p_b, p_c = world.pool[0], world.pool[1], world.pool[2]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_a, vec_a)
+
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+
+        behavior_service.record_view(world.viewer["id"], p_a)
+        warm = client.get(HOME_URL, headers=headers).get_json()["data"]
+        cached_before = fake_redis.store[cache_key]
+
+        # 24h 去重跳过、取消收藏、商品向量缺失跳过均不得误清暖缓存
+        behavior_service.record_view(world.viewer["id"], p_a)
+        assert fake_redis.store[cache_key] == cached_before
+
+        behavior_service.record_favorite(world.viewer["id"], p_b, favorited=False)
+        assert fake_redis.store[cache_key] == cached_before
+
+        fake_embedding.fail = True
+        behavior_service.record_view(world.viewer["id"], p_c)
+        fake_embedding.fail = False
+        assert fake_redis.store[cache_key] == cached_before
+
+        # 再次访问首页仍命中暖缓存，不触发随机池重算
+        monkeypatch.setattr(
+            product_service,
+            "list_on_sale_random",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("暖缓存未被误清，不应重算")
+            ),
+        )
+        again = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert again == warm
+
+    def test_redis_invalidation_failure_falls_back_to_profile_version_check(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        monkeypatch,
+        caplog,
+    ):
+        import json
+
+        from src.services import behavior_service
+
+        dim = app.config["EMBEDDING_DIM"]
+        vec_a = [1.0] + [0.0] * (dim - 1)
+        vec_b = [0.0, 1.0] + [0.0] * (dim - 2)
+        mix_raw = [0.55, 0.45] + [0.0] * (dim - 2)
+        mix_norm = sum(c * c for c in mix_raw) ** 0.5
+        vec_mix = [c / mix_norm for c in mix_raw]
+
+        p_a, p_b, p_mix = world.pool[0], world.pool[1], world.pool[2]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_a, vec_a)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_b, vec_b)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_mix, vec_mix)
+
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+
+        behavior_service.record_view(world.viewer["id"], p_a)
+        first = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert first["items"][0]["id"] == p_a.id
+        stale_cache = fake_redis.store[cache_key]
+
+        # 模拟主动删缓存时 Redis 瞬时异常：行为写入与画像更新必须成功、不触发 Mongo 熔断
+        with monkeypatch.context() as ctx:
+            ctx.setattr(
+                fake_redis,
+                "delete",
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(ConnectionError("redis down")),
+            )
+            with caplog.at_level("WARNING"):
+                behavior_service.record_purchase(world.viewer["id"], p_b)
+
+        assert behavior_service._failures == 0
+        assert behavior_service._circuit_open() is False
+        assert any("首页推荐缓存失效失败" in record.message for record in caplog.records)
+        # 删缓存失败后旧暖缓存仍停留在 Redis 中
+        assert fake_redis.store[cache_key] == stale_cache
+
+        # 回到首页（不传 refresh=true）：经 profile_version 校验感知画像变化并重算刷新缓存
+        refreshed = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert "degraded" not in refreshed
+        assert refreshed["items"][0]["id"] == p_mix.id
+        assert fake_redis.store[cache_key] != stale_cache
+        assert json.loads(fake_redis.store[cache_key])["profile_version"].startswith("2:")
