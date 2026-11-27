@@ -333,23 +333,40 @@ ol {
   box-shadow: none;
 }
 
-/* ---- antd 分页器上下页与页码按钮：浅灰常态 + >=44px 触控区 ---- */
+/* ---- antd 分页器上下页、快跳与页码按钮：浅灰常态 + >=44px 触控区 + 窄屏换行防溢出 ---- */
+.ant-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: var(--space-2);
+  column-gap: var(--space-1);
+  max-width: 100%;
+}
+
 .ant-pagination .ant-pagination-prev,
 .ant-pagination .ant-pagination-next,
+.ant-pagination .ant-pagination-jump-prev,
+.ant-pagination .ant-pagination-jump-next,
 .ant-pagination .ant-pagination-item {
   min-width: var(--touch-target);
   min-height: var(--touch-target);
+  height: var(--touch-target);
   line-height: calc(var(--touch-target) - 2px);
+  margin-inline-end: 0;
   border-radius: var(--radius-md);
 }
 
 .ant-pagination .ant-pagination-prev,
-.ant-pagination .ant-pagination-next {
+.ant-pagination .ant-pagination-next,
+.ant-pagination .ant-pagination-jump-prev,
+.ant-pagination .ant-pagination-jump-next {
   background-color: var(--color-btn-bg);
 }
 
 .ant-pagination .ant-pagination-prev .ant-pagination-item-link,
-.ant-pagination .ant-pagination-next .ant-pagination-item-link {
+.ant-pagination .ant-pagination-next .ant-pagination-item-link,
+.ant-pagination .ant-pagination-jump-prev .ant-pagination-item-link,
+.ant-pagination .ant-pagination-jump-next .ant-pagination-item-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -361,24 +378,59 @@ ol {
   background-color: var(--color-btn-bg);
   border: 1px solid var(--color-btn-border);
   border-radius: var(--radius-md);
+  text-decoration: none;
   transition:
     color var(--transition-fast),
     background-color var(--transition-fast),
     border-color var(--transition-fast);
 }
 
+.ant-pagination .ant-pagination-jump-prev .ant-pagination-item-container,
+.ant-pagination .ant-pagination-jump-next .ant-pagination-item-container {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.ant-pagination .ant-pagination-jump-prev .ant-pagination-item-ellipsis,
+.ant-pagination .ant-pagination-jump-next .ant-pagination-item-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-btn-text);
+}
+
+.ant-pagination .ant-pagination-jump-prev .ant-pagination-item-link-icon,
+.ant-pagination .ant-pagination-jump-next .ant-pagination-item-link-icon {
+  color: var(--color-btn-primary-text);
+}
+
 .ant-pagination .ant-pagination-prev:not(.ant-pagination-disabled):hover .ant-pagination-item-link,
-.ant-pagination .ant-pagination-next:not(.ant-pagination-disabled):hover .ant-pagination-item-link {
+.ant-pagination .ant-pagination-next:not(.ant-pagination-disabled):hover .ant-pagination-item-link,
+.ant-pagination .ant-pagination-jump-prev:hover .ant-pagination-item-link,
+.ant-pagination .ant-pagination-jump-next:hover .ant-pagination-item-link {
   color: var(--color-btn-primary-text);
   background-color: var(--color-btn-hover);
   border-color: var(--color-btn-primary-hover-border);
 }
 
 .ant-pagination .ant-pagination-prev:not(.ant-pagination-disabled):active .ant-pagination-item-link,
-.ant-pagination .ant-pagination-next:not(.ant-pagination-disabled):active .ant-pagination-item-link {
+.ant-pagination .ant-pagination-next:not(.ant-pagination-disabled):active .ant-pagination-item-link,
+.ant-pagination .ant-pagination-jump-prev:active .ant-pagination-item-link,
+.ant-pagination .ant-pagination-jump-next:active .ant-pagination-item-link {
   color: var(--color-btn-primary-text);
   background-color: var(--color-btn-active);
   border-color: var(--color-btn-primary-active-border);
+}
+
+.ant-pagination .ant-pagination-jump-prev:focus-visible,
+.ant-pagination .ant-pagination-jump-next:focus-visible,
+.ant-pagination .ant-pagination-jump-prev .ant-pagination-item-link:focus-visible,
+.ant-pagination .ant-pagination-jump-next .ant-pagination-item-link:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
 }
 
 .ant-pagination .ant-pagination-disabled,
@@ -502,4 +554,336 @@ ol {
 .ant-switch[role='switch'] .ant-switch-handle {
   top: 50%;
   transform: translateY(-50%);
+}
+
+/* ---- antd 分段选择器（全局 >=44px 触控区，窄屏可换行） ---- */
+.ant-segmented .ant-segmented-group {
+  flex-wrap: wrap;
+}
+
+.ant-segmented .ant-segmented-item {
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+}
+
+.ant-segmented .ant-segmented-item-label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--touch-target);
+  line-height: var(--leading-normal);
+}
+
+/* ---- antd 输入框内密码显隐、清空图标与下拉清空按钮：浅灰三态 + 44×44px 独立命中区 ---- */
+.ant-input-affix-wrapper:has(.ant-input-password-icon),
+.ant-input-affix-wrapper:has(.ant-input-clear-icon) {
+  padding-block: 0;
+  padding-inline-end: 0;
+}
+
+.ant-input-affix-wrapper .ant-input-suffix {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-inline-start: var(--space-1);
+}
+
+.ant-input-affix-wrapper .ant-input-clear-icon.ant-input-clear-icon-hidden {
+  display: none;
+}
+
+.ant-input-affix-wrapper .ant-input-password-icon,
+.ant-input-affix-wrapper .ant-input-clear-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: var(--touch-target);
+  height: var(--touch-target);
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ant-input-affix-wrapper .ant-input-password-icon:hover,
+.ant-input-affix-wrapper .ant-input-clear-icon:hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-input-affix-wrapper .ant-input-password-icon:active,
+.ant-input-affix-wrapper .ant-input-clear-icon:active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
+.ant-input-affix-wrapper .ant-input-password-icon:focus-visible,
+.ant-input-affix-wrapper .ant-input-clear-icon:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: calc(-1 * var(--focus-offset));
+}
+
+.ant-select.ant-select-allow-clear:has(.ant-select-clear) .ant-select-content {
+  padding-inline-end: var(--touch-target);
+}
+
+.ant-select.ant-select-allow-clear:has(.ant-select-clear) .ant-select-suffix {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ant-select .ant-select-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inset-inline-end: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  margin-top: 0;
+  width: var(--touch-target);
+  height: var(--touch-target);
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  opacity: 1;
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ant-select .ant-select-clear:hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-select .ant-select-clear:active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
+.ant-select .ant-select-clear:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: calc(-1 * var(--focus-offset));
+}
+
+/* ---- antd InputNumber 步进按钮：常显水平并排 44×44px 浅灰按钮，互不重叠且不溢出 320px ---- */
+.ant-input-number.ant-input-number-mode-input {
+  width: auto;
+  min-width: 10rem;
+  max-width: 100%;
+  padding-inline-end: 0;
+  overflow: visible;
+}
+
+.ant-input-number.ant-input-number-mode-input .ant-input-number-input {
+  min-width: 3rem;
+  flex: 1 1 3.5rem;
+}
+
+.ant-input-number.ant-input-number-mode-input .ant-input-number-actions,
+.ant-input-number.ant-input-number-mode-input:hover .ant-input-number-actions,
+.ant-input-number.ant-input-number-mode-input.ant-input-number-focused .ant-input-number-actions {
+  position: static;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  flex: 0 0 auto;
+  width: auto;
+  height: auto;
+  gap: var(--space-1);
+  padding-inline: var(--space-1);
+  opacity: 1;
+  background: transparent;
+  overflow: visible;
+}
+
+.ant-input-number.ant-input-number-mode-input .ant-input-number-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: var(--touch-target);
+  height: var(--touch-target);
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ant-input-number.ant-input-number-mode-input
+  .ant-input-number-action:hover:not(.ant-input-number-action-up-disabled):not(.ant-input-number-action-down-disabled) {
+  height: var(--touch-target);
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-input-number.ant-input-number-mode-input
+  .ant-input-number-action:active:not(.ant-input-number-action-up-disabled):not(.ant-input-number-action-down-disabled) {
+  height: var(--touch-target);
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
+.ant-input-number.ant-input-number-mode-input .ant-input-number-action-up-disabled,
+.ant-input-number.ant-input-number-mode-input .ant-input-number-action-down-disabled {
+  color: var(--color-btn-disabled-text);
+  background-color: var(--color-btn-disabled-bg);
+  border-color: var(--color-btn-disabled-border);
+}
+
+/* ---- antd Rate 评分组件：中性白灰实心/空心双通道区分 + >=3:1 焦点环 + 44×44px 交互命中区 ---- */
+.ant-rate {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--color-text);
+}
+
+.ant-rate .ant-rate-star {
+  margin-inline-end: 0;
+}
+
+.ant-rate .ant-rate-star-zero .ant-rate-star-second,
+.ant-rate .ant-rate-star-half .ant-rate-star-second {
+  color: var(--color-control-border);
+}
+
+/* 未选星采用浅底实描边空心形态，与深炭灰实心选中星同时具备亮度（3.95:1）与形态双通道区分 */
+.ant-rate .ant-rate-star-zero .ant-rate-star-second svg path,
+.ant-rate .ant-rate-star-half .ant-rate-star-second svg path {
+  fill: var(--color-surface);
+  stroke: var(--color-control-border);
+  stroke-width: 68px;
+}
+
+.ant-rate .ant-rate-star-full .ant-rate-star-second,
+.ant-rate .ant-rate-star-half .ant-rate-star-first {
+  color: var(--color-text);
+}
+
+.ant-rate:not(.ant-rate-disabled) .ant-rate-star > div {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--touch-target);
+  height: var(--touch-target);
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ant-rate:not(.ant-rate-disabled) .ant-rate-star > div:hover {
+  transform: none;
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-rate:not(.ant-rate-disabled) .ant-rate-star-full > div {
+  background-color: var(--color-btn-primary-bg);
+  border-color: var(--color-btn-primary-border);
+}
+
+.ant-rate .ant-rate-star > div:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+  border-radius: var(--radius-md);
+  transform: none;
+}
+
+.ant-rate:not(.ant-rate-disabled) .ant-rate-star-first,
+.ant-rate:not(.ant-rate-disabled) .ant-rate-star-second {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ---- 表单操作行独立链接（ProductPublishPage / ProfilePage 共用）：>=44×44px 浅灰按钮形态 ---- */
+.account-form__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.account-form__actions > a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  padding: 0 var(--space-3);
+  font-weight: 500;
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  text-decoration: none;
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.account-form__actions > a:hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.account-form__actions > a:active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
+/* ---- antd Alert 内独立操作链接：>=44px 浅灰按钮形态 ---- */
+.ant-alert .ant-alert-action a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  padding: 0 var(--space-3);
+  font-weight: 500;
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  text-decoration: none;
+}
+
+.ant-alert .ant-alert-action a:hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
 }

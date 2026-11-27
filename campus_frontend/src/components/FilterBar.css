@@ -47,20 +47,11 @@
   color: var(--color-text-secondary);
 }
 
-.filter-bar__sort .ant-segmented-group {
-  flex-wrap: wrap;
-}
-
 .filter-bar__sort .filter-bar__sort-item {
-  min-width: var(--touch-target);
   max-width: 100%;
 }
 
 .filter-bar__sort .filter-bar__sort-label {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: var(--touch-target);
   white-space: normal;
 }
 

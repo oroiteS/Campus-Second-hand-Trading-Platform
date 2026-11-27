@@ -205,6 +205,15 @@ export function createAntdTheme(): ThemeConfig {
         hoverBorderColor: PALETTE.controlBorderHover,
         activeBorderColor: PALETTE.primary,
         activeShadow: inputActiveShadow,
+        handleVisible: true,
+        handleBg: PALETTE.btnBg,
+        handleActiveBg: PALETTE.btnActive,
+        handleBorderColor: PALETTE.btnBorder,
+        handleHoverColor: PALETTE.btnPrimaryText,
+      },
+      Rate: {
+        starColor: PALETTE.primaryActive,
+        starBg: PALETTE.controlBorder,
       },
       Select: {
         hoverBorderColor: PALETTE.controlBorderHover,
