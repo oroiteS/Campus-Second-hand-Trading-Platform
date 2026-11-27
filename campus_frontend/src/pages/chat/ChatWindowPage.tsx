@@ -587,7 +587,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
           title="404"
           subTitle={error ?? '会话不存在或无权访问'}
           extra={[
-            <Button key="retry" loading={loading} onClick={refreshHistory}>重新检查</Button>,
+            <Button key="retry" loading={loading} aria-busy={loading} onClick={refreshHistory}>重新检查</Button>,
             <Button key="back" type="primary" onClick={() => navigate('/chat', { replace: true })}>
               返回会话列表
             </Button>,
@@ -634,7 +634,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
           {items.length === 0 && <p role="status">{writable && connected ? '还没有聊天记录，可以先打个招呼' : '还没有聊天记录'}</p>}
           {page < pages && (
             <div className="chat-window__earlier">
-              <Button size="small" loading={loadingEarlier} onClick={loadEarlier}>
+              <Button size="small" loading={loadingEarlier} aria-busy={loadingEarlier} onClick={loadEarlier}>
                 加载更早消息
               </Button>
             </div>
@@ -696,7 +696,7 @@ function ChatWindow({ conversationId }: { conversationId: number }) {
                   hidden
                   onChange={handlePickImage}
                 />
-                <Button onClick={() => fileInputRef.current?.click()} loading={uploadBusy} disabled={!writable || !connected}>
+                <Button onClick={() => fileInputRef.current?.click()} loading={uploadBusy} aria-busy={uploadBusy} disabled={!writable || !connected}>
                   图片
                 </Button>
                 <Button

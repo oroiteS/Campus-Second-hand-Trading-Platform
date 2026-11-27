@@ -20,7 +20,13 @@
 
 .product-detail {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
+}
+
+.product-detail > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 @media (min-width: 1024px) {
@@ -31,10 +37,17 @@
 }
 
 .product-detail__gallery {
+  min-width: 0;
+  max-width: 100%;
   background-color: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   overflow: hidden;
+}
+
+.product-detail__gallery .ant-carousel {
+  width: 100%;
+  max-width: 100%;
 }
 
 .product-detail__gallery .ant-carousel .slick-slide img {
@@ -135,6 +148,7 @@
 /* 卖家卡为链接（b3 接通 /users/:id）：键盘焦点可见 */
 a.product-detail__seller {
   color: inherit;
+  text-decoration: none;
 }
 
 a.product-detail__seller:focus-visible {
@@ -213,6 +227,37 @@ a.product-detail__seller:focus-visible {
   border-radius: var(--radius-md);
 }
 
+.product-detail__owner-bar a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  padding: 0 var(--space-3);
+  font-weight: 500;
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  text-decoration: none;
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.product-detail__owner-bar a:hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.product-detail__owner-bar a:active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
 /* ---- 发布 / 编辑 ---- */
 
 .publish-alert {
@@ -258,7 +303,7 @@ a.product-detail__seller:focus-visible {
   padding: 0 var(--space-3);
   color: var(--color-text);
   background-color: var(--color-surface-subtle);
-  border: 1px solid var(--color-border-strong);
+  border: 1px solid var(--color-control-border);
   border-radius: var(--radius-md);
   transition:
     background-color var(--transition-fast),

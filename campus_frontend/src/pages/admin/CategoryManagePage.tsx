@@ -82,7 +82,7 @@ export default function CategoryManagePage() {
     <header><h1>分类管理</h1><Button type="primary" onClick={() => begin(null)}>新增分类</Button></header>
     <p>停用分类不影响已有商品引用；排序值越小越靠前。上下移会依次调整多个分类的排序值，不是原子操作；请避免多人同时排序。</p>
     {error && <Alert type="error" role="alert" title={error} showIcon closable={{ onClose: () => setError('') }} />}
-    {listError && <Alert type="error" role="alert" title={listError} showIcon action={<Button disabled={busy} loading={loading} onClick={() => void load()}>重试加载</Button>} />}
+    {listError && <Alert type="error" role="alert" title={listError} showIcon action={<Button disabled={busy} loading={loading} aria-busy={loading} onClick={() => void load()}>重试加载</Button>} />}
     <div className="admin-scroll-region" role="region" aria-label="分类表格，可纵向与横向滚动" tabIndex={0}><Table<Category> rowKey="id" loading={loading} dataSource={listError ? [] : items} pagination={false} locale={{ emptyText: loading || listError ? null : <span role="status">暂无分类，可新增分类</span> }} columns={[
       { title: '名称', dataIndex: 'name', rowScope: 'row' },
       { title: '排序值', dataIndex: 'sort_order' },

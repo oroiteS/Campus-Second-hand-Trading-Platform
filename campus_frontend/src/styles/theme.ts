@@ -2,8 +2,8 @@ import type { ThemeConfig } from 'antd'
 
 /**
  * antd 主题令牌镜像（TS 侧唯一色值来源）：
- * antd 需具体色值计算衍生变量，无法直接消费 CSS 自定义属性，
- * 因此在此严格镜像 src/styles/tokens.css 中的明亮白灰令牌。
+ * antd 与图表库需具体色值计算衍生变量，无法直接消费 CSS 自定义属性，
+ * 本对象每一项均与 src/styles/tokens.css 中的同名令牌 1:1 严格镜像，无单侧孤立值。
  * 同步义务：tokens.css 与本文件任一处色值改动时必须同步另一处。
  */
 const PALETTE = {
@@ -12,25 +12,24 @@ const PALETTE = {
   primaryHover: '#27272a',
   primaryActive: '#18181b',
   primaryBg: '#f3f4f6',
-  primaryBorder: '#d1d5db',
 
   /* 文本（同步 --color-text*） */
   text: '#18181b',
   textSecondary: '#52525b',
-  textTertiary: '#71717a',
-  textQuaternary: '#a1a1aa',
+  textDisabled: '#63636c',
+  textPlaceholder: '#63636c',
 
-  /* 表面与边框（同步 --color-surface* / --color-border*） */
-  bgBase: '#ffffff',
-  bgContainer: '#ffffff',
-  bgLayout: '#ffffff',
-  bgElevated: '#ffffff',
+  /* 表面与边界（同步 --color-page-bg / --color-surface* / --color-border* / --color-control-*） */
+  pageBg: '#ffffff',
+  surface: '#ffffff',
   surfaceSubtle: '#f7f7f8',
   surfaceVariant: '#f3f4f6',
   border: '#e5e7eb',
-  borderStrong: '#d1d5db',
+  controlBorder: '#767680',
+  controlBorderHover: '#52525b',
+  controlOutline: 'rgba(63, 63, 70, 0.14)',
 
-  /* 语义色（同步 --color-success / warning / error / info） */
+  /* 语义色（同步 --color-success / warning / error / info*） */
   success: '#15803d',
   successBg: '#f0fdf4',
   warning: '#b45309',
@@ -45,15 +44,15 @@ const PALETTE = {
   btnPrimaryBg: '#e5e7eb',
   btnPrimaryHover: '#d8dce2',
   btnPrimaryActive: '#cbd0d8',
-  btnPrimaryBorder: '#cfd4dc',
-  btnPrimaryHoverBorder: '#bfc6d0',
-  btnPrimaryActiveBorder: '#b0b8c4',
+  btnPrimaryBorder: '#71717a',
+  btnPrimaryHoverBorder: '#52525b',
+  btnPrimaryActiveBorder: '#3f3f46',
   btnPrimaryText: '#18181b',
 
   btnBg: '#f3f4f6',
   btnHover: '#e5e7eb',
   btnActive: '#d8dce2',
-  btnBorder: '#d8dce2',
+  btnBorder: '#767680',
   btnText: '#27272a',
 
   btnDangerText: '#b91c1c',
@@ -61,16 +60,28 @@ const PALETTE = {
   btnDisabledBorder: '#e5e7eb',
   btnDisabledText: '#9ca3af',
 
-  /* 中性聚焦描边（替代默认蓝光） */
-  controlOutline: 'rgba(63, 63, 70, 0.14)',
-  inputActiveShadow: '0 0 0 2px rgba(63, 63, 70, 0.12)',
-} as const
+  /* 统计图表非语义中性灰阶（同步 --color-chart-1..4） */
+  chart1: '#27272a',
+  chart2: '#52525b',
+  chart3: '#8c8c96',
+  chart4: '#767680',
+}
+
+/** 统计图表非语义系列中性灰阶（镜像 tokens.css --color-chart-1..4，避免业务页硬编码） */
+export const CHART_NEUTRAL_PALETTE: readonly string[] = [
+  PALETTE.chart1,
+  PALETTE.chart2,
+  PALETTE.chart3,
+  PALETTE.chart4,
+]
 
 /**
  * antd 主题配置：白色打底、浅灰点缀、全站按钮统一浅灰色系。
  * 尺寸与 tokens.css 保持同步：圆角 --radius-md（8）、字号 --text-base（16）、控件高度 --touch-target（44）。
  */
 export function createAntdTheme(): ThemeConfig {
+  const inputActiveShadow = `0 0 0 2px ${PALETTE.controlOutline}`
+
   return {
     token: {
       colorPrimary: PALETTE.primary,
@@ -78,7 +89,7 @@ export function createAntdTheme(): ThemeConfig {
       colorPrimaryActive: PALETTE.primaryActive,
       colorPrimaryBg: PALETTE.primaryBg,
       colorPrimaryBgHover: PALETTE.btnPrimaryBg,
-      colorPrimaryBorder: PALETTE.primaryBorder,
+      colorPrimaryBorder: PALETTE.controlBorder,
 
       colorLink: PALETTE.primary,
       colorLinkHover: PALETTE.primaryActive,
@@ -86,20 +97,21 @@ export function createAntdTheme(): ThemeConfig {
 
       colorText: PALETTE.text,
       colorTextSecondary: PALETTE.textSecondary,
-      colorTextTertiary: PALETTE.textTertiary,
-      colorTextQuaternary: PALETTE.textQuaternary,
+      colorTextTertiary: PALETTE.textDisabled,
+      colorTextQuaternary: PALETTE.textPlaceholder,
+      colorTextPlaceholder: PALETTE.textPlaceholder,
       colorTextDisabled: PALETTE.btnDisabledText,
 
-      colorBgBase: PALETTE.bgBase,
-      colorBgContainer: PALETTE.bgContainer,
-      colorBgLayout: PALETTE.bgLayout,
-      colorBgElevated: PALETTE.bgElevated,
+      colorBgBase: PALETTE.pageBg,
+      colorBgContainer: PALETTE.surface,
+      colorBgLayout: PALETTE.pageBg,
+      colorBgElevated: PALETTE.surface,
       colorBgContainerDisabled: PALETTE.btnDisabledBg,
       colorFillAlter: PALETTE.surfaceSubtle,
       colorFillTertiary: PALETTE.surfaceSubtle,
       colorFillSecondary: PALETTE.surfaceVariant,
 
-      colorBorder: PALETTE.borderStrong,
+      colorBorder: PALETTE.controlBorder,
       colorBorderSecondary: PALETTE.border,
 
       colorSuccess: PALETTE.success,
@@ -143,8 +155,11 @@ export function createAntdTheme(): ThemeConfig {
         ghostBg: PALETTE.btnBg,
         defaultGhostColor: PALETTE.btnText,
         defaultGhostBorderColor: PALETTE.btnBorder,
-        linkHoverBg: PALETTE.btnBg,
-        textHoverBg: PALETTE.btnBg,
+        linkHoverBg: PALETTE.btnHover,
+        textTextColor: PALETTE.btnText,
+        textTextHoverColor: PALETTE.btnPrimaryText,
+        textTextActiveColor: PALETTE.btnPrimaryText,
+        textHoverBg: PALETTE.btnHover,
 
         /* 危险与禁用态 */
         dangerColor: PALETTE.btnDangerText,
@@ -155,7 +170,7 @@ export function createAntdTheme(): ThemeConfig {
         fontWeight: 500,
       },
       Card: {
-        headerBg: PALETTE.bgContainer,
+        headerBg: PALETTE.surface,
         colorBorderSecondary: PALETTE.border,
       },
       Table: {
@@ -169,7 +184,7 @@ export function createAntdTheme(): ThemeConfig {
         itemColor: PALETTE.textSecondary,
         itemHoverColor: PALETTE.text,
         itemHoverBg: PALETTE.btnPrimaryBg,
-        itemSelectedBg: PALETTE.bgContainer,
+        itemSelectedBg: PALETTE.surface,
         itemSelectedColor: PALETTE.text,
       },
       Tabs: {
@@ -179,20 +194,20 @@ export function createAntdTheme(): ThemeConfig {
         itemSelectedColor: PALETTE.text,
       },
       Pagination: {
-        itemActiveBg: PALETTE.surfaceVariant,
+        itemActiveBg: PALETTE.btnPrimaryBg,
       },
       Input: {
-        hoverBorderColor: PALETTE.primary,
+        hoverBorderColor: PALETTE.controlBorderHover,
         activeBorderColor: PALETTE.primary,
-        activeShadow: PALETTE.inputActiveShadow,
+        activeShadow: inputActiveShadow,
       },
       InputNumber: {
-        hoverBorderColor: PALETTE.primary,
+        hoverBorderColor: PALETTE.controlBorderHover,
         activeBorderColor: PALETTE.primary,
-        activeShadow: PALETTE.inputActiveShadow,
+        activeShadow: inputActiveShadow,
       },
       Select: {
-        hoverBorderColor: PALETTE.primary,
+        hoverBorderColor: PALETTE.controlBorderHover,
         activeBorderColor: PALETTE.primary,
         activeOutlineColor: PALETTE.controlOutline,
         optionSelectedBg: PALETTE.surfaceVariant,
@@ -207,8 +222,8 @@ export function createAntdTheme(): ThemeConfig {
         colorPrimaryHover: PALETTE.primaryHover,
       },
       Modal: {
-        contentBg: PALETTE.bgContainer,
-        headerBg: PALETTE.bgContainer,
+        contentBg: PALETTE.surface,
+        headerBg: PALETTE.surface,
       },
     },
   }

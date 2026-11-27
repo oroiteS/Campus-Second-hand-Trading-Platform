@@ -61,14 +61,23 @@ p {
   margin: 0 0 var(--space-3);
 }
 
+/* 段内/正文链接保留持续可见下划线（WCAG 1.4.1 不仅靠颜色区分链接）；导航与按钮形态链接各自关闭 */
 a {
   color: var(--color-primary);
-  text-decoration: none;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  text-decoration-thickness: 1px;
   transition: color var(--transition-fast);
 }
 
 a:hover {
   color: var(--color-primary-hover);
+}
+
+/* 原生输入框 placeholder 对比度 >= 4.5:1（防止浏览器默认降透明） */
+::placeholder {
+  color: var(--color-text-placeholder);
+  opacity: 1;
 }
 
 ul,
@@ -109,19 +118,40 @@ ol {
   border: 0;
 }
 
-/* ---- 跳到主内容 ---- */
+/* ---- 跳到主内容（浅灰主按钮体系 + >=44px 触控高度，保留原生链接语义） ---- */
 .skip-link {
   position: fixed;
   top: var(--space-2);
   left: var(--space-2);
   z-index: 1000;
-  padding: var(--space-2) var(--space-4);
-  color: var(--color-on-primary);
-  background-color: var(--color-primary);
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-target);
+  padding: 0 var(--space-4);
+  font-weight: 600;
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-primary-bg);
+  border: 1px solid var(--color-btn-primary-border);
   border-radius: var(--radius-md);
+  text-decoration: none;
   box-shadow: var(--shadow-md);
   transform: translateY(calc(-100% - var(--space-4)));
-  transition: transform var(--transition-base);
+  transition:
+    transform var(--transition-base),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.skip-link:hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-primary-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.skip-link:active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-primary-active);
+  border-color: var(--color-btn-primary-active-border);
 }
 
 .skip-link:focus {
@@ -178,7 +208,27 @@ ol {
   font-size: var(--text-sm);
 }
 
-/* ---- antd 按钮统一浅灰色系（对齐 tokens.css 与 theme.ts，避免逐页硬编码） ---- */
+/* ---- antd Result 404/403/500 异常插图去紫蓝，统一中性灰阶 ---- */
+.ant-result-image {
+  filter: grayscale(1) saturate(0);
+}
+
+/* ---- antd 按钮统一浅灰色系 + 全局 >=44px 触控目标（含 small 与 body 弹层内按钮） ---- */
+.ant-btn {
+  min-height: var(--touch-target);
+  text-decoration: none;
+}
+
+.ant-btn.ant-btn-sm {
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  padding-inline: var(--space-3);
+}
+
+.ant-btn.ant-btn-icon-only {
+  min-width: var(--touch-target);
+}
+
 .ant-btn.ant-btn-color-primary.ant-btn-variant-solid {
   font-weight: 600;
   border-color: var(--color-btn-primary-border);
@@ -250,25 +300,206 @@ ol {
   border-color: var(--color-btn-danger-hover-border);
 }
 
-.ant-btn.ant-btn-variant-link {
+.ant-btn.ant-btn-variant-link,
+.ant-btn.ant-btn-variant-text {
   color: var(--color-btn-text);
   background-color: var(--color-btn-bg);
   border-color: var(--color-btn-border);
 }
 
-.ant-btn.ant-btn-variant-link:not(:disabled):not(.ant-btn-disabled):hover {
+.ant-btn.ant-btn-variant-link:not(:disabled):not(.ant-btn-disabled):hover,
+.ant-btn.ant-btn-variant-text:not(:disabled):not(.ant-btn-disabled):hover {
   color: var(--color-btn-primary-text);
   background-color: var(--color-btn-hover);
   border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-btn.ant-btn-variant-link:not(:disabled):not(.ant-btn-disabled):active,
+.ant-btn.ant-btn-variant-text:not(:disabled):not(.ant-btn-disabled):active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
 }
 
 .ant-btn.ant-btn-variant-solid:disabled,
 .ant-btn.ant-btn-variant-outlined:disabled,
 .ant-btn.ant-btn-variant-dashed:disabled,
 .ant-btn.ant-btn-variant-link:disabled,
+.ant-btn.ant-btn-variant-text:disabled,
 .ant-btn.ant-btn-disabled {
   color: var(--color-btn-disabled-text);
   background-color: var(--color-btn-disabled-bg);
   border-color: var(--color-btn-disabled-border);
   box-shadow: none;
+}
+
+/* ---- antd 分页器上下页与页码按钮：浅灰常态 + >=44px 触控区 ---- */
+.ant-pagination .ant-pagination-prev,
+.ant-pagination .ant-pagination-next,
+.ant-pagination .ant-pagination-item {
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  line-height: calc(var(--touch-target) - 2px);
+  border-radius: var(--radius-md);
+}
+
+.ant-pagination .ant-pagination-prev,
+.ant-pagination .ant-pagination-next {
+  background-color: var(--color-btn-bg);
+}
+
+.ant-pagination .ant-pagination-prev .ant-pagination-item-link,
+.ant-pagination .ant-pagination-next .ant-pagination-item-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ant-pagination .ant-pagination-prev:not(.ant-pagination-disabled):hover .ant-pagination-item-link,
+.ant-pagination .ant-pagination-next:not(.ant-pagination-disabled):hover .ant-pagination-item-link {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-pagination .ant-pagination-prev:not(.ant-pagination-disabled):active .ant-pagination-item-link,
+.ant-pagination .ant-pagination-next:not(.ant-pagination-disabled):active .ant-pagination-item-link {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
+.ant-pagination .ant-pagination-disabled,
+.ant-pagination .ant-pagination-disabled .ant-pagination-item-link {
+  color: var(--color-btn-disabled-text);
+  background-color: var(--color-btn-disabled-bg);
+  border-color: var(--color-btn-disabled-border);
+}
+
+.ant-pagination .ant-pagination-item {
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+}
+
+.ant-pagination .ant-pagination-item a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 100%;
+  min-height: 100%;
+  color: var(--color-btn-text);
+  text-decoration: none;
+}
+
+.ant-pagination .ant-pagination-item:hover {
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-pagination .ant-pagination-item-active {
+  font-weight: 600;
+  background-color: var(--color-btn-primary-bg);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-pagination .ant-pagination-item-active a {
+  color: var(--color-btn-primary-text);
+}
+
+/* ---- antd Modal / Alert 关闭按钮：浅灰常态 + >=44px 触控区 ---- */
+.ant-modal .ant-modal-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--touch-target);
+  height: var(--touch-target);
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.ant-modal .ant-modal-close:hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-modal .ant-modal-close:active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
+.ant-alert .ant-alert-close-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+}
+
+.ant-alert .ant-alert-close-icon:hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+/* ---- antd 全局 Switch（含传送至 body 的 Modal 内裸开关）：>=44×44px 触控区 + >=3:1 轨道对比度 ---- */
+.ant-switch[role='switch'],
+.ant-switch[role='switch']:hover:not(.ant-switch-disabled) {
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  background: transparent;
+}
+
+.ant-switch[role='switch']::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin-block: auto;
+  height: var(--space-5);
+  border-radius: var(--radius-full);
+  background: var(--color-switch-off);
+  transition: background-color var(--transition-fast);
+  pointer-events: none;
+}
+
+.ant-switch[role='switch']:not(:disabled):hover::before {
+  background: var(--color-switch-off-hover);
+}
+
+.ant-switch[role='switch'][aria-checked='true']::before {
+  background: var(--color-primary);
+}
+
+.ant-switch[role='switch'][aria-checked='true']:not(:disabled):hover::before {
+  background: var(--color-primary-hover);
+}
+
+.ant-switch[role='switch'] .ant-switch-handle {
+  top: 50%;
+  transform: translateY(-50%);
 }

@@ -5,39 +5,47 @@
  *
  * 规则：
  * - 组件与页面一律使用 var(--*)，禁止硬编码色值与魔法间距。
- * - antd 主题经 ConfigProvider 对齐（见 src/styles/theme.ts，保持与本文件严格同步）。
+ * - antd 主题经 ConfigProvider 对齐（见 src/styles/theme.ts，与本文件 1:1 严格同步）。
  * - 断点（媒体查询无法消费自定义属性，约定为常量）：
  *   移动优先，320px 起可用；--bp-md: 768px；--bp-lg: 1024px。
- * - 不随系统暗色偏好切换，始终保持白色打底与浅灰层次（WCAG 2.1 AA 对比度校验全绿）。
+ * - 固定明亮浅灰主题（不跟随系统暗色切换）；正文/提示字/按钮字色在对应白与浅灰表面
+ *   均已验算 >= 4.5:1，交互控件边框/开关轨道/焦点环均已验算 >= 3:1。
  */
 :root {
   /* ---- 色彩 · 中性品牌与交互强调（替代高饱和紫蓝） ---- */
-  --color-primary: #3f3f46; /* 深炭灰，白底对比度 10.44:1（AAA） */
-  --color-primary-hover: #27272a; /* 白底对比度 14.69:1 */
+  --color-primary: #3f3f46; /* 深炭灰，白底对比度 10.44:1 */
+  --color-primary-hover: #27272a; /* 白底对比度 14.89:1 */
   --color-primary-active: #18181b; /* 白底对比度 17.72:1 */
   --color-on-primary: #ffffff;
   --color-primary-bg: #f3f4f6;
+
+  /* ---- 色彩 · 交互控件边界与开关轨道（对白/浅灰/按钮底均 >= 3:1） ---- */
+  --color-control-border: #767680; /* 对白 4.49:1、对 #f7f7f8 4.20:1、对 #f3f4f6 4.08:1、对 #e5e7eb 3.63:1 */
+  --color-control-border-hover: #52525b; /* 对白 7.73:1、对 #d8dce2 5.61:1 */
+  --color-control-outline: rgba(63, 63, 70, 0.14); /* 中性聚焦描边（同步 theme.ts） */
+  --color-switch-off: #71717a; /* 未选开关轨道，对白滑块/白底 4.83:1、对 #f3f4f6 4.39:1 */
+  --color-switch-off-hover: #52525b;
 
   /* ---- 色彩 · 全站浅灰按钮体系（主 / 次 / 危险 / 禁用） ---- */
   --color-btn-primary-bg: #e5e7eb; /* 主操作浅灰底，与 #18181b 对比度 14.31:1 */
   --color-btn-primary-hover: #d8dce2; /* hover 对比度 12.87:1 */
   --color-btn-primary-active: #cbd0d8; /* active 对比度 11.43:1 */
-  --color-btn-primary-border: #cfd4dc;
-  --color-btn-primary-hover-border: #bfc6d0;
-  --color-btn-primary-active-border: #b0b8c4;
+  --color-btn-primary-border: #71717a; /* 主按钮清晰灰边，对白 4.83:1、对 #e5e7eb 3.90:1 */
+  --color-btn-primary-hover-border: #52525b;
+  --color-btn-primary-active-border: #3f3f46;
   --color-btn-primary-text: #18181b;
 
   --color-btn-bg: #f3f4f6; /* 次操作更浅灰底，与 #27272a 对比度 13.53:1 */
-  --color-btn-hover: #e5e7eb; /* hover 对比度 12.03:1 */
+  --color-btn-hover: #e5e7eb; /* hover 与 #18181b 对比度 14.31:1 */
   --color-btn-active: #d8dce2;
-  --color-btn-border: #d8dce2;
+  --color-btn-border: #767680; /* 次按钮清晰灰边，对白 4.49:1、对 #f3f4f6 4.08:1 */
   --color-btn-text: #27272a;
 
   --color-btn-danger-bg: #f3f4f6; /* 危险按钮浅灰底 + 柔和深红文字，对比度 5.88:1 */
   --color-btn-danger-hover: #e8e3e4; /* hover 对比度 5.10:1 */
   --color-btn-danger-active: #dfd7d8;
-  --color-btn-danger-border: #ddb6b8;
-  --color-btn-danger-hover-border: #cf999c;
+  --color-btn-danger-border: #b54545; /* 柔和深红边界，对白 5.38:1、对 #f3f4f6 4.89:1、对 #e5e7eb 4.35:1 */
+  --color-btn-danger-hover-border: #991b1b;
   --color-btn-danger-text: #b91c1c;
   --color-btn-danger-primary-text: #991b1b; /* 主确认危险按钮文字，对 #e5e7eb 对比度 6.71:1 */
 
@@ -47,17 +55,18 @@
 
   /* ---- 色彩 · 文本 ---- */
   --color-text: #18181b; /* 白底对比度 17.72:1 */
-  --color-text-secondary: #52525b; /* 白底对比度 7.73:1，浅灰底 >= 7.0:1 */
-  --color-text-disabled: #71717a; /* 弱化/时间戳文字，白底对比度 4.83:1（AA） */
+  --color-text-secondary: #52525b; /* 白底 7.73:1、#f7f7f8 7.22:1、#f3f4f6 7.02:1 */
+  --color-text-disabled: #63636c; /* 时间戳/划线价等弱化文本，白底 5.95:1、#f3f4f6 5.40:1 */
+  --color-text-placeholder: #63636c; /* 输入提示字，白底 5.95:1、#f7f7f8 5.55:1、#f3f4f6 5.40:1 */
   --color-on-brand: #ffffff;
 
-  /* ---- 色彩 · 表面与边框（纯白打底 + 浅灰点缀） ---- */
+  /* ---- 色彩 · 表面与装饰性分割线（纯白打底 + 浅灰点缀） ---- */
   --color-page-bg: #ffffff;
   --color-surface: #ffffff;
   --color-surface-subtle: #f7f7f8; /* 极浅灰次级表面：筛选条、表头、侧栏、聊天画布、页脚 */
   --color-surface-variant: #f3f4f6; /* 浅灰点缀：封面底、标签、hover 态、资料辅助块 */
-  --color-border: #e5e7eb;
-  --color-border-strong: #d1d5db;
+  --color-border: #e5e7eb; /* 卡片/表格/区域装饰分割线 */
+  --color-border-strong: #d1d5db; /* 卡片悬停强调边 */
 
   /* ---- 色彩 · 语义（克制清晰，与白灰基调协调） ---- */
   --color-success: #15803d; /* success-bg 对比度 4.79:1 */
@@ -68,6 +77,13 @@
   --color-error-bg: #fef2f2;
   --color-info: #334155; /* 低饱和中性板岩灰，info-bg 对比度 9.45:1 */
   --color-info-bg: #f1f5f9;
+  --color-info-border: #cbd5e1; /* info 标签装饰边框（同步 theme.ts） */
+
+  /* ---- 色彩 · 数据统计中性灰阶系列（白底均 >= 3.3:1，清晰区分非语义序列） ---- */
+  --color-chart-1: #27272a; /* 白底 14.89:1 */
+  --color-chart-2: #52525b; /* 白底 7.73:1 */
+  --color-chart-3: #8c8c96; /* 白底 3.32:1 */
+  --color-chart-4: #767680; /* 白底 4.49:1 */
 
   /* ---- 色彩 · 商品卡价格强调（白底对比度 5.18:1，AA） ---- */
   --color-price: #c2410c;
@@ -114,6 +130,7 @@
   --shadow-sm: 0 1px 2px rgba(24, 24, 27, 0.04);
   --shadow-md: 0 4px 12px rgba(24, 24, 27, 0.06);
   --shadow-lg: 0 10px 24px rgba(24, 24, 27, 0.08);
+  --shadow-input-active: 0 0 0 2px var(--color-control-outline);
 
   /* ---- 过渡时长 ---- */
   --transition-fast: 150ms ease;

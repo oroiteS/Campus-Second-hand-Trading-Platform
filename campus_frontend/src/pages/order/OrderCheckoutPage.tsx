@@ -371,7 +371,7 @@ function CheckoutForm({ product }: { product: ProductDetail }) {
           >
             提交订单{confirmed ? `（${formatPrice(confirmed.price)}）` : ''}
           </Button>
-          <Button onClick={() => void refreshPrice()} disabled={submitting || refreshing || unknown || blocked} loading={refreshing}>刷新价格</Button>
+          <Button onClick={() => void refreshPrice()} disabled={submitting || refreshing || unknown || blocked} loading={refreshing} aria-busy={refreshing}>刷新价格</Button>
           <Link to={`/products/${product.id}`}>返回商品详情</Link>
         </div>
       </form>

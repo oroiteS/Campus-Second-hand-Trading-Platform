@@ -143,9 +143,10 @@ export function ImageUploader({
           type="file"
           accept="image/jpeg,image/png,image/webp"
           className="image-uploader__input"
+          tabIndex={-1}
+          aria-hidden="true"
           onChange={handleFileChange}
           disabled={lockAll || atLimit}
-          aria-label="选择商品图片文件（jpg/png/webp，不超过 5MB）"
         />
       </div>
 

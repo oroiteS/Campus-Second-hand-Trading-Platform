@@ -354,7 +354,7 @@ function ProductDetail({ productId }: { productId: number }) {
                   {canManage && (
                     <>
                       <Link to={`/products/${detail.id}/edit`}>编辑</Link>
-                      <Button size="small" onClick={handleToggleStatus} loading={statusBusy}>
+                      <Button size="small" onClick={handleToggleStatus} loading={statusBusy} aria-busy={statusBusy}>
                         {detail.status === 'on_sale' ? '下架' : '重新上架'}
                       </Button>
                     </>
