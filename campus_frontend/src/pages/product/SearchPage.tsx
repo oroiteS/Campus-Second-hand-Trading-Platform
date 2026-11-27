@@ -1,5 +1,5 @@
 import { Pagination } from 'antd'
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   Navigate,
   useLocation,
@@ -370,6 +370,7 @@ interface SearchFormProps {
 function SearchForm({ initialQ, onSearch }: SearchFormProps) {
   const [draft, setDraft] = useState(initialQ)
   const [error, setError] = useState<string | null>(null)
+  const inputRef = useRef<HTMLInputElement | null>(null)
 
   function handleSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault()
@@ -391,6 +392,7 @@ function SearchForm({ initialQ, onSearch }: SearchFormProps) {
       </label>
       <div className="search-page__input-row">
         <input
+          ref={inputRef}
           id="search-page-input"
           type="search"
           value={draft}
@@ -402,7 +404,25 @@ function SearchForm({ initialQ, onSearch }: SearchFormProps) {
           aria-invalid={error ? true : undefined}
           aria-describedby={error ? 'search-page-error' : 'search-page-hint'}
         />
-        <button type="submit" aria-describedby={error ? 'search-page-error' : undefined}>
+        {draft !== '' && (
+          <button
+            type="button"
+            className="search-page__clear"
+            aria-label="清空搜索词"
+            onClick={() => {
+              setDraft('')
+              setError(null)
+              inputRef.current?.focus()
+            }}
+          >
+            <span aria-hidden="true">×</span>
+          </button>
+        )}
+        <button
+          type="submit"
+          className="search-page__submit"
+          aria-describedby={error ? 'search-page-error' : undefined}
+        >
           搜索
         </button>
       </div>

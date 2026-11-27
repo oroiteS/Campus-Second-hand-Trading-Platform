@@ -321,6 +321,13 @@ a.product-detail__seller:focus-visible {
     border-color var(--transition-fast);
 }
 
+.search-page__form input[type='search']::-webkit-search-cancel-button,
+.search-page__form input[type='search']::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
 .search-page__form input[type='search']:focus {
   background-color: var(--color-surface);
   border-color: var(--color-primary);
@@ -331,7 +338,46 @@ a.product-detail__seller:focus-visible {
   outline-offset: var(--focus-offset);
 }
 
-.search-page__form button {
+.search-page__clear {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--touch-target);
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  padding: 0;
+  font-size: var(--text-lg);
+  line-height: 1;
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.search-page__clear:hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.search-page__clear:active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
+.search-page__clear:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
+.search-page__submit {
   flex: 0 0 auto;
   min-height: var(--touch-target);
   padding: 0 var(--space-4);
@@ -347,17 +393,22 @@ a.product-detail__seller:focus-visible {
     border-color var(--transition-fast);
 }
 
-.search-page__form button:hover:not(:disabled) {
+.search-page__submit:hover:not(:disabled) {
   background-color: var(--color-btn-primary-hover);
   border-color: var(--color-btn-primary-hover-border);
 }
 
-.search-page__form button:active:not(:disabled) {
+.search-page__submit:active:not(:disabled) {
   background-color: var(--color-btn-primary-active);
   border-color: var(--color-btn-primary-active-border);
 }
 
-.search-page__form button:disabled {
+.search-page__submit:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
+.search-page__submit:disabled {
   color: var(--color-btn-disabled-text);
   background-color: var(--color-btn-disabled-bg);
   border-color: var(--color-btn-disabled-border);

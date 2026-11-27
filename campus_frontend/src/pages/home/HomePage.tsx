@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { getHomeFeed } from '../../api/recommendations'
 import { DegradedBanner } from '../../components/DegradedBanner'
@@ -28,6 +28,7 @@ export function HomePage() {
 
   const [searchDraft, setSearchDraft] = useState('')
   const [searchError, setSearchError] = useState<string | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
 
   // 首次加载：初始 loading 已为 true，effect 内仅异步落盘（不同步 setState）
   useEffect(() => {
@@ -112,21 +113,38 @@ export function HomePage() {
           <label htmlFor="home-search-input" className="visually-hidden">
             搜索商品
           </label>
-          <input
-            id="home-search-input"
-            type="search"
-            value={searchDraft}
-            onChange={(e) => {
-              setSearchDraft(e.target.value)
-              setSearchError(null)
-            }}
-            placeholder="搜索想要的宝贝，如：机械键盘"
-            aria-invalid={searchError ? true : undefined}
-            aria-describedby={searchError ? 'home-search-error' : undefined}
-          />
-          <button type="submit" disabled={loading}>
-            搜索
-          </button>
+          <div className="home-entry__input-row">
+            <input
+              ref={searchInputRef}
+              id="home-search-input"
+              type="search"
+              value={searchDraft}
+              onChange={(e) => {
+                setSearchDraft(e.target.value)
+                setSearchError(null)
+              }}
+              placeholder="搜索想要的宝贝，如：机械键盘"
+              aria-invalid={searchError ? true : undefined}
+              aria-describedby={searchError ? 'home-search-error' : undefined}
+            />
+            {searchDraft !== '' && (
+              <button
+                type="button"
+                className="home-entry__clear"
+                aria-label="清空搜索词"
+                onClick={() => {
+                  setSearchDraft('')
+                  setSearchError(null)
+                  searchInputRef.current?.focus()
+                }}
+              >
+                <span aria-hidden="true">×</span>
+              </button>
+            )}
+            <button type="submit" className="home-entry__submit" disabled={loading}>
+              搜索
+            </button>
+          </div>
           {searchError && (
             <p id="home-search-error" className="form-field__error" role="alert">
               {searchError}
