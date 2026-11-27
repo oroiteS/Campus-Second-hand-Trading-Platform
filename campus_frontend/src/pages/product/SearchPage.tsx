@@ -389,21 +389,23 @@ function SearchForm({ initialQ, onSearch }: SearchFormProps) {
       <label htmlFor="search-page-input" className="visually-hidden">
         搜索商品
       </label>
-      <input
-        id="search-page-input"
-        type="search"
-        value={draft}
-        onChange={(e) => {
-          setDraft(e.target.value)
-          setError(null)
-        }}
-        placeholder="搜索想要的宝贝，如：机械键盘"
-        aria-invalid={error ? true : undefined}
-        aria-describedby={error ? 'search-page-error' : 'search-page-hint'}
-      />
-      <button type="submit" aria-describedby={error ? 'search-page-error' : undefined}>
-        搜索
-      </button>
+      <div className="search-page__input-row">
+        <input
+          id="search-page-input"
+          type="search"
+          value={draft}
+          onChange={(e) => {
+            setDraft(e.target.value)
+            setError(null)
+          }}
+          placeholder="搜索想要的宝贝，如：机械键盘"
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? 'search-page-error' : 'search-page-hint'}
+        />
+        <button type="submit" aria-describedby={error ? 'search-page-error' : undefined}>
+          搜索
+        </button>
+      </div>
       <p id="search-page-hint" className="form-field__hint">
         1–100 个字符；支持语义匹配，描述相关也能召回。
       </p>

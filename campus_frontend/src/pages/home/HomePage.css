@@ -78,12 +78,23 @@
 @media (min-width: 768px) {
   .home-entry__search {
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
   }
 
+  .home-entry__search input[type='search'] {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
   .home-entry__search button {
     flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .home-entry__search .form-field__error {
+    flex-basis: 100%;
   }
 }
 
