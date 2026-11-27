@@ -121,3 +121,6 @@ qwen3_embedding_0_6b/
 
 # agent 工具记忆目录（终审 D-S-3）
 .workbuddy/
+
+# b5 浏览器走查临时材料（本机截图/评语，不随批次留档）
+docs/b5 审查清单/
