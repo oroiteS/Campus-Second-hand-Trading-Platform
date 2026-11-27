@@ -1,49 +1,79 @@
 /**
  * 设计令牌（唯一色彩/间距/字号/圆角/阴影/过渡来源）
  *
+ * 视觉体系：固定极简明亮风格（纯白打底、浅灰点缀、全站按钮统一浅灰色系）。
+ *
  * 规则：
  * - 组件与页面一律使用 var(--*)，禁止硬编码色值与魔法间距。
- * - antd 主题经 ConfigProvider 对齐（见 src/styles/theme.ts，保持与本文件同步）。
+ * - antd 主题经 ConfigProvider 对齐（见 src/styles/theme.ts，保持与本文件严格同步）。
  * - 断点（媒体查询无法消费自定义属性，约定为常量）：
  *   移动优先，320px 起可用；--bp-md: 768px；--bp-lg: 1024px。
- * - 暗色模式经 prefers-color-scheme 覆盖同名令牌。
+ * - 不随系统暗色偏好切换，始终保持白色打底与浅灰层次（WCAG 2.1 AA 对比度校验全绿）。
  */
 :root {
-  /* ---- 色彩 · 品牌 ---- */
-  --color-primary: #2f54eb; /* 品牌靛蓝，对白底对比度 5.85:1 */
-  --color-primary-hover: #1d39c4;
-  --color-primary-active: #10239e;
+  /* ---- 色彩 · 中性品牌与交互强调（替代高饱和紫蓝） ---- */
+  --color-primary: #3f3f46; /* 深炭灰，白底对比度 10.44:1（AAA） */
+  --color-primary-hover: #27272a; /* 白底对比度 14.69:1 */
+  --color-primary-active: #18181b; /* 白底对比度 17.72:1 */
   --color-on-primary: #ffffff;
-  --color-primary-bg: #f0f5ff;
+  --color-primary-bg: #f3f4f6;
+
+  /* ---- 色彩 · 全站浅灰按钮体系（主 / 次 / 危险 / 禁用） ---- */
+  --color-btn-primary-bg: #e5e7eb; /* 主操作浅灰底，与 #18181b 对比度 14.31:1 */
+  --color-btn-primary-hover: #d8dce2; /* hover 对比度 12.87:1 */
+  --color-btn-primary-active: #cbd0d8; /* active 对比度 11.43:1 */
+  --color-btn-primary-border: #cfd4dc;
+  --color-btn-primary-hover-border: #bfc6d0;
+  --color-btn-primary-active-border: #b0b8c4;
+  --color-btn-primary-text: #18181b;
+
+  --color-btn-bg: #f3f4f6; /* 次操作更浅灰底，与 #27272a 对比度 13.53:1 */
+  --color-btn-hover: #e5e7eb; /* hover 对比度 12.03:1 */
+  --color-btn-active: #d8dce2;
+  --color-btn-border: #d8dce2;
+  --color-btn-text: #27272a;
+
+  --color-btn-danger-bg: #f3f4f6; /* 危险按钮浅灰底 + 柔和深红文字，对比度 5.88:1 */
+  --color-btn-danger-hover: #e8e3e4; /* hover 对比度 5.10:1 */
+  --color-btn-danger-active: #dfd7d8;
+  --color-btn-danger-border: #ddb6b8;
+  --color-btn-danger-hover-border: #cf999c;
+  --color-btn-danger-text: #b91c1c;
+  --color-btn-danger-primary-text: #991b1b; /* 主确认危险按钮文字，对 #e5e7eb 对比度 6.71:1 */
+
+  --color-btn-disabled-bg: #f7f7f8;
+  --color-btn-disabled-border: #e5e7eb;
+  --color-btn-disabled-text: #9ca3af;
 
   /* ---- 色彩 · 文本 ---- */
-  --color-text: #1f2937;
-  --color-text-secondary: #4b5563;
-  --color-text-disabled: #9ca3af;
+  --color-text: #18181b; /* 白底对比度 17.72:1 */
+  --color-text-secondary: #52525b; /* 白底对比度 7.73:1，浅灰底 >= 7.0:1 */
+  --color-text-disabled: #71717a; /* 弱化/时间戳文字，白底对比度 4.83:1（AA） */
   --color-on-brand: #ffffff;
 
-  /* ---- 色彩 · 表面与边框 ---- */
+  /* ---- 色彩 · 表面与边框（纯白打底 + 浅灰点缀） ---- */
+  --color-page-bg: #ffffff;
   --color-surface: #ffffff;
-  --color-surface-variant: #f5f6f8;
-  --color-page-bg: #f0f2f5;
+  --color-surface-subtle: #f7f7f8; /* 极浅灰次级表面：筛选条、表头、侧栏、聊天画布、页脚 */
+  --color-surface-variant: #f3f4f6; /* 浅灰点缀：封面底、标签、hover 态、资料辅助块 */
   --color-border: #e5e7eb;
   --color-border-strong: #d1d5db;
 
-  /* ---- 色彩 · 语义 ---- */
-  --color-success: #15803d;
+  /* ---- 色彩 · 语义（克制清晰，与白灰基调协调） ---- */
+  --color-success: #15803d; /* success-bg 对比度 4.79:1 */
   --color-success-bg: #f0fdf4;
-  --color-warning: #b45309;
+  --color-warning: #b45309; /* warning-bg 对比度 4.84:1 */
   --color-warning-bg: #fffbeb;
-  --color-error: #b91c1c;
+  --color-error: #b91c1c; /* error-bg 对比度 5.91:1 */
   --color-error-bg: #fef2f2;
-  --color-info: #1d4ed8;
-  --color-info-bg: #eff6ff;
+  --color-info: #334155; /* 低饱和中性板岩灰，info-bg 对比度 9.45:1 */
+  --color-info-bg: #f1f5f9;
 
-  /* ---- 色彩 · 商品卡价格强调（白底对比 5.5:1，AA） ---- */
+  /* ---- 色彩 · 商品卡价格强调（白底对比度 5.18:1，AA） ---- */
   --color-price: #c2410c;
 
-  /* ---- 焦点环 ---- */
-  --color-focus: #2f54eb;
+  /* ---- 焦点环（白底 10.44:1、浅灰按钮底 8.44:1，远超 3:1） ---- */
+  --color-focus: #3f3f46;
   --focus-outline: 2px solid var(--color-focus);
   --focus-offset: 2px;
 
@@ -80,10 +110,10 @@
   --radius-lg: 0.75rem; /* 12px */
   --radius-full: 9999px;
 
-  /* ---- 阴影 ---- */
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
-  --shadow-md: 0 4px 6px rgba(15, 23, 42, 0.08);
-  --shadow-lg: 0 10px 15px rgba(15, 23, 42, 0.1);
+  /* ---- 阴影（柔和中性灰投影） ---- */
+  --shadow-sm: 0 1px 2px rgba(24, 24, 27, 0.04);
+  --shadow-md: 0 4px 12px rgba(24, 24, 27, 0.06);
+  --shadow-lg: 0 10px 24px rgba(24, 24, 27, 0.08);
 
   /* ---- 过渡时长 ---- */
   --transition-fast: 150ms ease;
@@ -94,42 +124,4 @@
   --container-max: 75rem; /* 1200px 内容最大宽度 */
   --touch-target: 2.75rem; /* 44px 触控目标最小尺寸 */
   --cover-ratio: 4 / 3; /* 商品封面统一比例（aspect-ratio 令牌） */
-}
-
-/* ---- 暗色模式（令牌同名覆盖） ---- */
-@media (prefers-color-scheme: dark) {
-  :root {
-    --color-primary: #7c8ff5;
-    --color-primary-hover: #96a4f7;
-    --color-primary-active: #6273f0;
-    --color-on-primary: #101632;
-    --color-primary-bg: #1b2140;
-
-    --color-text: #f3f4f6;
-    --color-text-secondary: #cbd2dd;
-    --color-text-disabled: #6b7280;
-
-    --color-surface: #1a1d26;
-    --color-surface-variant: #232734;
-    --color-page-bg: #14161d;
-    --color-border: #333849;
-    --color-border-strong: #464d63;
-
-    --color-success: #6ee7a0;
-    --color-success-bg: #10241a;
-    --color-warning: #fbbf6b;
-    --color-warning-bg: #2a1f0e;
-    --color-error: #f79c9c;
-    --color-error-bg: #2c1416;
-    --color-info: #93b4fb;
-    --color-info-bg: #14203c;
-
-    --color-focus: #96a4f7;
-
-    --color-price: #fb923c;
-
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
-    --shadow-md: 0 4px 6px rgba(0, 0, 0, 0.45);
-    --shadow-lg: 0 10px 15px rgba(0, 0, 0, 0.5);
-  }
 }

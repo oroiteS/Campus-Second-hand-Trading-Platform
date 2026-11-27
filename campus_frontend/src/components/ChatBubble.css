@@ -21,8 +21,9 @@
 
 .chat-bubble__body {
   padding: var(--space-2) var(--space-3);
-  background-color: var(--color-surface-variant);
+  background-color: var(--color-surface);
   color: var(--color-text);
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   border-top-left-radius: var(--radius-sm);
   overflow-wrap: anywhere;
@@ -30,8 +31,9 @@
 }
 
 .chat-bubble--mine .chat-bubble__body {
-  background-color: var(--color-primary);
-  color: var(--color-on-primary);
+  background-color: var(--color-btn-primary-bg);
+  color: var(--color-text);
+  border-color: var(--color-btn-primary-border);
   border-top-left-radius: var(--radius-lg);
   border-top-right-radius: var(--radius-sm);
 }
@@ -107,5 +109,5 @@
 }
 
 .chat-bubble__state--read {
-  color: var(--color-primary);
+  color: var(--color-text-secondary);
 }

@@ -66,13 +66,14 @@
 }
 
 .user-layout__nav a:hover {
-  color: var(--color-primary);
-  background-color: var(--color-surface-variant);
+  color: var(--color-text);
+  background-color: var(--color-surface-subtle);
 }
 
 .user-layout__nav a.active {
-  color: var(--color-primary);
+  color: var(--color-text);
   font-weight: 600;
+  background-color: var(--color-surface-variant);
 }
 
 /* 「消息」导航未读角标（b4）：品牌色圆角标，与文字基线对齐 */
@@ -113,15 +114,26 @@
   align-items: center;
   min-height: var(--touch-target);
   padding: var(--space-1) var(--space-4);
-  color: var(--color-on-primary);
-  background-color: var(--color-primary);
+  font-weight: 600;
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-primary-bg);
+  border: 1px solid var(--color-btn-primary-border);
   border-radius: var(--radius-md);
-  transition: background-color var(--transition-fast);
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
 }
 
 .user-layout__login:hover {
-  color: var(--color-on-primary);
-  background-color: var(--color-primary-hover);
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-primary-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.user-layout__login:active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-primary-active);
+  border-color: var(--color-btn-primary-active-border);
 }
 
 .user-layout__main {
@@ -133,7 +145,7 @@
   color: var(--color-text-secondary);
   font-size: var(--text-sm);
   text-align: center;
-  background-color: var(--color-surface);
+  background-color: var(--color-surface-subtle);
   border-top: 1px solid var(--color-border);
 }
 

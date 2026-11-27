@@ -91,10 +91,13 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   color: inherit;
-  transition: box-shadow var(--transition-base);
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-base);
 }
 
 .order-card:hover {
+  border-color: var(--color-border-strong);
   box-shadow: var(--shadow-md);
 }
 
@@ -373,9 +376,11 @@
   justify-content: center;
   width: 4rem;
   height: 4rem;
-  color: var(--color-on-primary);
+  color: var(--color-text);
   font-size: var(--text-2xl);
-  background-color: var(--color-primary);
+  font-weight: 600;
+  background-color: var(--color-btn-primary-bg);
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-full);
 }
 

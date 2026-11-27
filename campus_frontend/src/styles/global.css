@@ -13,7 +13,7 @@
 
 html {
   font-size: 16px;
-  color-scheme: light dark;
+  color-scheme: light;
 }
 
 body {
@@ -176,4 +176,99 @@ ol {
   margin: 0;
   color: var(--color-success);
   font-size: var(--text-sm);
+}
+
+/* ---- antd 按钮统一浅灰色系（对齐 tokens.css 与 theme.ts，避免逐页硬编码） ---- */
+.ant-btn.ant-btn-color-primary.ant-btn-variant-solid {
+  font-weight: 600;
+  border-color: var(--color-btn-primary-border);
+}
+
+.ant-btn.ant-btn-color-primary.ant-btn-variant-solid:not(:disabled):not(.ant-btn-disabled):hover {
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-btn.ant-btn-color-primary.ant-btn-variant-solid:not(:disabled):not(.ant-btn-disabled):active {
+  border-color: var(--color-btn-primary-active-border);
+}
+
+.ant-btn.ant-btn-color-primary.ant-btn-background-ghost {
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border-color: var(--color-btn-border);
+}
+
+.ant-btn.ant-btn-color-primary.ant-btn-background-ghost:not(:disabled):not(.ant-btn-disabled):hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-btn.ant-btn-color-primary.ant-btn-background-ghost:not(:disabled):not(.ant-btn-disabled):active {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
+.ant-btn.ant-btn-color-dangerous.ant-btn-variant-outlined,
+.ant-btn.ant-btn-color-dangerous.ant-btn-variant-dashed {
+  color: var(--color-btn-danger-text);
+  background-color: var(--color-btn-danger-bg);
+  border-color: var(--color-btn-danger-border);
+}
+
+.ant-btn.ant-btn-color-dangerous.ant-btn-variant-outlined:not(:disabled):not(.ant-btn-disabled):hover,
+.ant-btn.ant-btn-color-dangerous.ant-btn-variant-dashed:not(:disabled):not(.ant-btn-disabled):hover {
+  color: var(--color-btn-danger-text);
+  background-color: var(--color-btn-danger-hover);
+  border-color: var(--color-btn-danger-hover-border);
+}
+
+.ant-btn.ant-btn-color-dangerous.ant-btn-variant-outlined:not(:disabled):not(.ant-btn-disabled):active,
+.ant-btn.ant-btn-color-dangerous.ant-btn-variant-dashed:not(:disabled):not(.ant-btn-disabled):active {
+  color: var(--color-btn-danger-primary-text);
+  background-color: var(--color-btn-danger-active);
+  border-color: var(--color-btn-danger-hover-border);
+}
+
+.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid {
+  font-weight: 600;
+  color: var(--color-btn-danger-primary-text);
+  background-color: var(--color-btn-primary-bg);
+  border-color: var(--color-btn-danger-border);
+}
+
+.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):not(.ant-btn-disabled):hover {
+  color: var(--color-btn-danger-primary-text);
+  background-color: var(--color-btn-danger-hover);
+  border-color: var(--color-btn-danger-hover-border);
+}
+
+.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):not(.ant-btn-disabled):active {
+  color: var(--color-btn-danger-primary-text);
+  background-color: var(--color-btn-danger-active);
+  border-color: var(--color-btn-danger-hover-border);
+}
+
+.ant-btn.ant-btn-variant-link {
+  color: var(--color-btn-text);
+  background-color: var(--color-btn-bg);
+  border-color: var(--color-btn-border);
+}
+
+.ant-btn.ant-btn-variant-link:not(:disabled):not(.ant-btn-disabled):hover {
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.ant-btn.ant-btn-variant-solid:disabled,
+.ant-btn.ant-btn-variant-outlined:disabled,
+.ant-btn.ant-btn-variant-dashed:disabled,
+.ant-btn.ant-btn-variant-link:disabled,
+.ant-btn.ant-btn-disabled {
+  color: var(--color-btn-disabled-text);
+  background-color: var(--color-btn-disabled-bg);
+  border-color: var(--color-btn-disabled-border);
+  box-shadow: none;
 }

@@ -175,9 +175,11 @@ a.product-detail__seller:focus-visible {
   justify-content: center;
   width: 3rem;
   height: 3rem;
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-full);
-  color: var(--color-on-primary);
-  background-color: var(--color-primary);
+  font-weight: 600;
+  color: var(--color-text);
+  background-color: var(--color-btn-primary-bg);
 }
 
 .product-detail__section {
@@ -206,7 +208,8 @@ a.product-detail__seller:focus-visible {
   gap: var(--space-2);
   align-items: center;
   padding: var(--space-3);
-  border: 1px dashed var(--color-primary);
+  background-color: var(--color-surface-subtle);
+  border: 1px dashed var(--color-border-strong);
   border-radius: var(--radius-md);
 }
 
@@ -254,9 +257,17 @@ a.product-detail__seller:focus-visible {
   min-height: var(--touch-target);
   padding: 0 var(--space-3);
   color: var(--color-text);
-  background-color: var(--color-surface);
+  background-color: var(--color-surface-subtle);
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-md);
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.search-page__form input[type='search']:focus {
+  background-color: var(--color-surface);
+  border-color: var(--color-primary);
 }
 
 .search-page__form input[type='search']:focus-visible {
@@ -268,16 +279,32 @@ a.product-detail__seller:focus-visible {
   align-self: flex-start;
   min-height: var(--touch-target);
   padding: 0 var(--space-4);
-  color: var(--color-on-primary);
-  background-color: var(--color-primary);
-  border: none;
+  font-weight: 600;
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-btn-primary-bg);
+  border: 1px solid var(--color-btn-primary-border);
   border-radius: var(--radius-md);
   cursor: pointer;
-  transition: background-color var(--transition-fast);
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
 }
 
 .search-page__form button:hover:not(:disabled) {
-  background-color: var(--color-primary-hover);
+  background-color: var(--color-btn-primary-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.search-page__form button:active:not(:disabled) {
+  background-color: var(--color-btn-primary-active);
+  border-color: var(--color-btn-primary-active-border);
+}
+
+.search-page__form button:disabled {
+  color: var(--color-btn-disabled-text);
+  background-color: var(--color-btn-disabled-bg);
+  border-color: var(--color-btn-disabled-border);
+  cursor: not-allowed;
 }
 
 /* ---- 我的商品 / 收藏 ---- */
