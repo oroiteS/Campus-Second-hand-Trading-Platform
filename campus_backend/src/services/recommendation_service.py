@@ -98,9 +98,12 @@ def _write_cache(
 
 
 def _profile_version(profile: dict | None) -> str | None:
-    """提取画像版本签名（行为计数 + 更新时间），无画像或均缺省时返回 None 兼容冷启动与既有缓存。"""
+    """提取画像版本签名：优先单调递增的 profile_rev，兼容存量无该字段画像与冷启动。"""
     if profile is None:
         return None
+    profile_rev = profile.get("profile_rev")
+    if isinstance(profile_rev, int) and not isinstance(profile_rev, bool):
+        return f"rev:{profile_rev}"
     behavior_count = profile.get("behavior_count")
     updated_at = profile.get("updated_at")
     if behavior_count is None and updated_at is None:

@@ -50,6 +50,8 @@ logger = logging.getLogger(__name__)
 ACTION_WEIGHTS = {"view": 0.82, "favorite": 0.70, "purchase": 0.55}
 # 画像去重窗口（小时）：同 (user, product, action) 窗口内只更新一次画像
 DEDUP_HOURS = 24
+# 并发画像更新乐观锁最大重试次数（同毫秒并发建档/更新防丢更新）
+PROFILE_UPDATE_MAX_RETRIES = 6
 
 # 熔断参数（S-4）：连续失败达阈值后冷却 N 秒，期间行为写入直接跳过；
 # 冷却期满自动半开（放行一次真实尝试，失败续期、成功关闭）。
@@ -158,9 +160,44 @@ def _invalidate_home_cache(school_id: int, user_id: int) -> None:
         logger.warning("首页推荐缓存失效失败 key=%s: %s", key, exc)
 
 
+def _compute_next_profile(
+    user_id: int,
+    profile: dict | None,
+    product_vector: list[float],
+    model: str,
+    dim: int,
+    weight: float,
+) -> tuple[list[float], int]:
+    """根据当前画像快照计算下次写入向量与累计行为数。"""
+    if profile is None:
+        return product_vector, 1
+    old = list(profile["vector"])
+    old_model = profile.get("model")
+    if len(old) != dim or len(product_vector) != dim or old_model != model:
+        logger.error(
+            "画像与当前向量口径不一致，丢弃旧画像 user_id=%s old_dim=%s "
+            "new_dim=%s dim=%s old_model=%s current_model=%s",
+            user_id,
+            len(old),
+            len(product_vector),
+            dim,
+            old_model,
+            model,
+        )
+        return product_vector, 1
+    blended = [
+        product_component * (1 - weight) + old_component * weight
+        for product_component, old_component in zip(product_vector, old, strict=True)
+    ]
+    return blended, int(profile.get("behavior_count", 0)) + 1
+
+
 def _update_profile(user_id: int, product, weight: float, action: str) -> None:
     """画像更新（调用方已完成去重判定）；向量不可得时静默跳过。
 
+    采用单调递增 ``profile_rev`` 乐观并发控制：首次建档经 ``insert_one``
+    捕获唯一键冲突重试，已有画像经条件 ``update_one`` 校验 ``profile_rev``
+    （兼容缺少 ``profile_rev`` 的存量文档），避免同毫秒并发丢更新与版本号撞车。
     旧画像与新商品向量必须同维且同模型：否则整条丢弃（``new = product_vec``、
     计数归 1）并记 error 日志——混维写库会让 Chroma 查询永久报维度错误。
     """
@@ -170,48 +207,64 @@ def _update_profile(user_id: int, product, weight: float, action: str) -> None:
     product_vector, model = result
     dim = current_app.config["EMBEDDING_DIM"]
     profiles = _collections()[1]
-    profile = profiles.find_one({"user_id": user_id})
-    if profile is None:
-        new_vector = product_vector  # 无画像：new = product_vec（w=0 特例）
-        behavior_count = 1
-    else:
-        old = list(profile["vector"])
-        old_model = profile.get("model")
-        if len(old) != dim or len(product_vector) != dim or old_model != model:
-            logger.error(
-                "画像与当前向量口径不一致，丢弃旧画像 user_id=%s old_dim=%s "
-                "new_dim=%s dim=%s old_model=%s current_model=%s",
-                user_id,
-                len(old),
-                len(product_vector),
-                dim,
-                old_model,
-                model,
-            )
-            new_vector = product_vector
-            behavior_count = 1
-        else:
-            new_vector = [
-                product_component * (1 - weight) + old_component * weight
-                for product_component, old_component in zip(
-                    product_vector, old, strict=True
+    for _attempt in range(PROFILE_UPDATE_MAX_RETRIES):
+        profile = profiles.find_one({"user_id": user_id})
+        new_vector, behavior_count = _compute_next_profile(
+            user_id, profile, product_vector, model, dim, weight
+        )
+        normalized = _l2_normalize(new_vector)
+        if profile is None:
+            try:
+                profiles.insert_one(
+                    {
+                        "user_id": user_id,
+                        "vector": normalized,
+                        "dim": len(new_vector),  # 与真实长度一致，不写配置值
+                        "model": model,
+                        "behavior_count": behavior_count,
+                        "profile_rev": 1,
+                        "updated_at": now_cst(),
+                    }
                 )
-            ]
-            behavior_count = int(profile.get("behavior_count", 0)) + 1
-    profiles.update_one(
-        {"user_id": user_id},
-        {
-            "$set": {
-                "vector": _l2_normalize(new_vector),
-                "dim": len(new_vector),  # 与真实长度一致，不写配置值
-                "model": model,
-                "behavior_count": behavior_count,
-                "updated_at": now_cst(),
-            }
-        },
-        upsert=True,
+            except mongo_client.DuplicateKeyError:
+                continue
+            _invalidate_home_cache(int(product.school_id), user_id)
+            return
+
+        raw_rev = profile.get("profile_rev")
+        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool):
+            filter_doc: dict = {"user_id": user_id, "profile_rev": raw_rev}
+            next_rev = raw_rev + 1
+        elif "profile_rev" not in profile:
+            filter_doc = {"user_id": user_id, "profile_rev": {"$exists": False}}
+            next_rev = max(behavior_count, 1)
+        else:
+            filter_doc = {"user_id": user_id, "profile_rev": raw_rev}
+            next_rev = max(behavior_count, 1)
+
+        update_result = profiles.update_one(
+            filter_doc,
+            {
+                "$set": {
+                    "vector": normalized,
+                    "dim": len(new_vector),  # 与真实长度一致，不写配置值
+                    "model": model,
+                    "behavior_count": behavior_count,
+                    "profile_rev": next_rev,
+                    "updated_at": now_cst(),
+                }
+            },
+        )
+        if update_result.modified_count > 0:
+            _invalidate_home_cache(int(product.school_id), user_id)
+            return
+
+    logger.warning(
+        "画像并发更新冲突超过最大重试次数，放弃本次更新 user_id=%s product_id=%s action=%s",
+        user_id,
+        product.id,
+        action,
     )
-    _invalidate_home_cache(int(product.school_id), user_id)
 
 
 def _record(user_id: int, product, action: str, source: str, favorited: bool = True) -> None:

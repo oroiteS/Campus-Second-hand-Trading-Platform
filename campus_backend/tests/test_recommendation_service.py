@@ -819,7 +819,7 @@ class TestProfileUpdateRefreshesHomeFeed:
         assert first_data["items"][0]["id"] == p_a.id
         assert cache_key in fake_redis.store
         v1 = json.loads(fake_redis.store[cache_key])["profile_version"]
-        assert v1 is not None and v1.startswith("1:")
+        assert v1 == "rev:1"
 
         # 3) 已有画像暖缓存后再发生有效行为 → 画像从 vec_a 漂移到 vec_mix → 缓存失效并立刻反映新排序
         if action == "view":
@@ -835,7 +835,7 @@ class TestProfileUpdateRefreshesHomeFeed:
         assert "degraded" not in second_data
         assert second_data["items"][0]["id"] == p_mix.id
         v2 = json.loads(fake_redis.store[cache_key])["profile_version"]
-        assert v2 != v1 and v2.startswith("2:")
+        assert v2 != v1 and v2 == "rev:2"
 
     def test_dedup_unfavorite_and_missing_vector_keep_warm_cache(
         self,
@@ -944,4 +944,240 @@ class TestProfileUpdateRefreshesHomeFeed:
         assert "degraded" not in refreshed
         assert refreshed["items"][0]["id"] == p_mix.id
         assert fake_redis.store[cache_key] != stale_cache
-        assert json.loads(fake_redis.store[cache_key])["profile_version"].startswith("2:")
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:2"
+
+    def test_concurrent_initial_views_same_ms_blend_without_lost_update_and_refresh_home(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        monkeypatch,
+    ):
+        """两路同毫秒并发首建画像（均先读 None）且后写入 DEL 失败时，不得丢更新且首页立刻刷新。"""
+        import json
+        from datetime import datetime
+
+        from src.services import behavior_service
+        from src.services.vector_service import CST
+
+        dim = app.config["EMBEDDING_DIM"]
+        vec_a = [1.0] + [0.0] * (dim - 1)
+        vec_b = [0.0, 1.0] + [0.0] * (dim - 2)
+        w = behavior_service.ACTION_WEIGHTS["view"]
+        mix_raw = [w, 1.0 - w] + [0.0] * (dim - 2)
+        mix_norm = sum(c * c for c in mix_raw) ** 0.5
+        vec_mix = [c / mix_norm for c in mix_raw]
+
+        p_a, p_b, p_mix = world.pool[0], world.pool[1], world.pool[2]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_a, vec_a)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_b, vec_b)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_mix, vec_mix)
+
+        frozen_ts = datetime(2026, 4, 15, 12, 0, 0, tzinfo=CST)
+        monkeypatch.setattr(behavior_service, "now_cst", lambda: frozen_ts)
+
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        profiles = fake_mongo["user_profiles"]
+        orig_insert_one = profiles.insert_one
+        orig_redis_delete = fake_redis.delete
+        interleaved = {"done": False}
+        fail_b_delete = {"active": False}
+
+        def _guarded_delete(key: str):
+            if fail_b_delete["active"]:
+                raise ConnectionError("redis del failed for B")
+            return orig_redis_delete(key)
+
+        def _interleaving_insert_one(doc: dict):
+            # B 刚读到 None 准备 insert_one 前，让 A 完成建档并把首页缓存预热为 A 的 rev:1
+            if not interleaved["done"]:
+                interleaved["done"] = True
+                behavior_service.record_view(world.viewer["id"], p_a)
+                warm_a = client.get(HOME_URL, headers=headers).get_json()["data"]
+                assert warm_a["items"][0]["id"] == p_a.id
+                assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:1"
+                # 随后让 B 的 DEL 失败，保留 A 的暖缓存以验证 profile_rev 兜底
+                fail_b_delete["active"] = True
+            return orig_insert_one(doc)
+
+        monkeypatch.setattr(fake_redis, "delete", _guarded_delete)
+        monkeypatch.setattr(profiles, "insert_one", _interleaving_insert_one)
+
+        behavior_service.record_view(world.viewer["id"], p_b)
+        fail_b_delete["active"] = False
+
+        profile = profiles.find_one({"user_id": world.viewer["id"]})
+        assert profile is not None
+        assert profile["behavior_count"] == 2
+        assert profile["profile_rev"] == 2
+        assert profile["vector"] == pytest.approx(vec_mix, rel=1e-6, abs=1e-6)
+        # B 的 DEL 失败后，Redis 仍驻留 A 的旧暖缓存（rev:1）
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:1"
+
+        # 不带 refresh=true 的普通首页请求立刻感知 rev:1 != rev:2 并返回融合后的排序
+        refreshed = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert "degraded" not in refreshed
+        assert refreshed["items"][0]["id"] == p_mix.id
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:2"
+
+    def test_concurrent_existing_profile_updates_same_ms_cas_retry_preserves_both(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        monkeypatch,
+    ):
+        """已有画像同毫秒并发更新：条件 update_one 返回 modified_count=0 后重试，不丢任意一路。"""
+        import json
+        from datetime import datetime
+
+        from src.services import behavior_service
+        from src.services.vector_service import CST
+
+        dim = app.config["EMBEDDING_DIM"]
+        vec_a = [1.0] + [0.0] * (dim - 1)
+        vec_b = [0.0, 1.0] + [0.0] * (dim - 2)
+        vec_c = [0.0, 0.0, 1.0] + [0.0] * (dim - 3)
+
+        w_view = behavior_service.ACTION_WEIGHTS["view"]
+        w_fav = behavior_service.ACTION_WEIGHTS["favorite"]
+        ab_raw = [w_view, 1.0 - w_view] + [0.0] * (dim - 2)
+        ab_norm = sum(c * c for c in ab_raw) ** 0.5
+        vec_ab = [c / ab_norm for c in ab_raw]
+        abc_raw = [
+            vec_ab[0] * w_fav,
+            vec_ab[1] * w_fav,
+            1.0 - w_fav,
+        ] + [0.0] * (dim - 3)
+        abc_norm = sum(c * c for c in abc_raw) ** 0.5
+        vec_abc = [c / abc_norm for c in abc_raw]
+
+        p_a, p_b, p_c, p_abc = world.pool[0], world.pool[1], world.pool[2], world.pool[3]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_a, vec_a)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_b, vec_b)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_c, vec_c)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_abc, vec_abc)
+
+        frozen_ts = datetime(2026, 4, 15, 12, 0, 0, tzinfo=CST)
+        monkeypatch.setattr(behavior_service, "now_cst", lambda: frozen_ts)
+
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+
+        behavior_service.record_view(world.viewer["id"], p_a)
+        profiles = fake_mongo["user_profiles"]
+        assert profiles.find_one({"user_id": world.viewer["id"]})["profile_rev"] == 1
+
+        orig_update_one = profiles.update_one
+        interleaved = {"done": False}
+        cas_misses = {"count": 0}
+
+        def _interleaving_update_one(filter_: dict, update: dict, upsert: bool = False):
+            # C 读取 rev=1 后准备条件更新前，让 B 先抢占 rev=1 -> rev=2
+            if not interleaved["done"] and filter_.get("profile_rev") == 1:
+                interleaved["done"] = True
+                behavior_service.record_view(world.viewer["id"], p_b)
+                warm_ab = client.get(HOME_URL, headers=headers).get_json()["data"]
+                assert "degraded" not in warm_ab
+                assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:2"
+            res = orig_update_one(filter_, update, upsert=upsert)
+            if res.modified_count == 0:
+                cas_misses["count"] += 1
+            return res
+
+        monkeypatch.setattr(profiles, "update_one", _interleaving_update_one)
+        behavior_service.record_favorite(world.viewer["id"], p_c, favorited=True)
+
+        assert cas_misses["count"] == 1
+        profile = profiles.find_one({"user_id": world.viewer["id"]})
+        assert profile["behavior_count"] == 3
+        assert profile["profile_rev"] == 3
+        assert profile["vector"] == pytest.approx(vec_abc, rel=1e-6, abs=1e-6)
+
+        refreshed = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert "degraded" not in refreshed
+        assert refreshed["items"][0]["id"] == p_abc.id
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:3"
+
+    def test_legacy_profile_without_profile_rev_upgrades_and_refreshes_home(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        monkeypatch,
+    ):
+        """存量无 profile_rev 的画像经 $exists: False 升级并刷新同毫秒暖缓存。"""
+        import json
+        from datetime import datetime
+
+        from src.services import behavior_service
+        from src.services.vector_service import CST
+
+        dim = app.config["EMBEDDING_DIM"]
+        vec_a = [1.0] + [0.0] * (dim - 1)
+        vec_b = [0.0, 1.0] + [0.0] * (dim - 2)
+        w = behavior_service.ACTION_WEIGHTS["view"]
+        mix_raw = [w, 1.0 - w] + [0.0] * (dim - 2)
+        mix_norm = sum(c * c for c in mix_raw) ** 0.5
+        vec_mix = [c / mix_norm for c in mix_raw]
+
+        p_a, p_b, p_mix = world.pool[0], world.pool[1], world.pool[2]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_a, vec_a)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_b, vec_b)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_mix, vec_mix)
+
+        frozen_ts = datetime(2026, 4, 15, 12, 0, 0, tzinfo=CST)
+        monkeypatch.setattr(behavior_service, "now_cst", lambda: frozen_ts)
+
+        fake_mongo["user_profiles"].insert_one(
+            {
+                "user_id": world.viewer["id"],
+                "vector": vec_a,
+                "dim": dim,
+                "model": "fake-embedding-model",
+                "behavior_count": 2,
+                "updated_at": frozen_ts,
+            }
+        )
+
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        warm = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert warm["items"][0]["id"] == p_a.id
+        legacy_version = json.loads(fake_redis.store[cache_key])["profile_version"]
+        assert legacy_version == f"2:{frozen_ts.isoformat()}"
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(
+                fake_redis,
+                "delete",
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(ConnectionError("redis down")),
+            )
+            behavior_service.record_view(world.viewer["id"], p_b)
+
+        upgraded = fake_mongo["user_profiles"].find_one({"user_id": world.viewer["id"]})
+        assert upgraded["behavior_count"] == 3
+        assert upgraded["profile_rev"] == 3
+        assert fake_redis.store[cache_key] is not None
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == legacy_version
+
+        refreshed = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert "degraded" not in refreshed
+        assert refreshed["items"][0]["id"] == p_mix.id
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:3"

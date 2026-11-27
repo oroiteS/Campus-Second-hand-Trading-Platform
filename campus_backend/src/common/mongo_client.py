@@ -12,6 +12,9 @@ from __future__ import annotations
 from flask import current_app
 from pymongo import MongoClient
 from pymongo.database import Database
+from pymongo.errors import DuplicateKeyError
+
+__all__ = ["DuplicateKeyError", "get_db"]
 
 # Mongo 服务端选择超时（毫秒）：本机容器应毫秒级应答，2s 足够且防挂死
 _SERVER_SELECTION_TIMEOUT_MS = 2000
