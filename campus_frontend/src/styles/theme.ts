@@ -1,46 +1,27 @@
 import type { ThemeConfig } from 'antd'
 
 /**
- * antd 主题令牌镜像（TS 侧唯一色值来源）：
- * antd 与图表库需具体色值计算衍生变量，无法直接消费 CSS 自定义属性，
- * 本对象每一项均与 src/styles/tokens.css 中的同名令牌 1:1 严格镜像，无单侧孤立值。
- * 同步义务：tokens.css 与本文件任一处色值改动时必须同步另一处。
+ * 颜色令牌 TS 侧完整镜像（唯一色值来源）：
+ * antd 与图表库需具体色值计算衍生变量，无法直接消费 CSS 自定义属性。
+ * 本对象 56 个键与 src/styles/tokens.css 的全部 56 个 `--color-*` 令牌按 camelCase ↔ kebab-case
+ * 保持严格 1:1 双向同名同值（零单侧孤立键）。
+ * 同步义务：tokens.css 与本文件任一处色值增删改时必须同步另一处。
  */
-const PALETTE = {
-  /* 中性强调色（同步 --color-primary*） */
+export const COLOR_TOKENS = {
+  /* 中性品牌与交互强调（同步 --color-primary*） */
   primary: '#3f3f46',
   primaryHover: '#27272a',
   primaryActive: '#18181b',
   primaryBg: '#f3f4f6',
 
-  /* 文本（同步 --color-text*） */
-  text: '#18181b',
-  textSecondary: '#52525b',
-  textDisabled: '#63636c',
-  textPlaceholder: '#63636c',
-
-  /* 表面与边界（同步 --color-page-bg / --color-surface* / --color-border* / --color-control-*） */
-  pageBg: '#ffffff',
-  surface: '#ffffff',
-  surfaceSubtle: '#f7f7f8',
-  surfaceVariant: '#f3f4f6',
-  border: '#e5e7eb',
+  /* 交互控件边界与开关轨道（同步 --color-control-* / --color-switch-*） */
   controlBorder: '#767680',
   controlBorderHover: '#52525b',
   controlOutline: 'rgba(63, 63, 70, 0.14)',
+  switchOff: '#71717a',
+  switchOffHover: '#52525b',
 
-  /* 语义色（同步 --color-success / warning / error / info*） */
-  success: '#15803d',
-  successBg: '#f0fdf4',
-  warning: '#b45309',
-  warningBg: '#fffbeb',
-  error: '#b91c1c',
-  errorBg: '#fef2f2',
-  info: '#334155',
-  infoBg: '#f1f5f9',
-  infoBorder: '#cbd5e1',
-
-  /* 浅灰按钮体系（同步 --color-btn-*） */
+  /* 全站浅灰按钮体系（同步 --color-btn-*） */
   btnPrimaryBg: '#e5e7eb',
   btnPrimaryHover: '#d8dce2',
   btnPrimaryActive: '#cbd0d8',
@@ -55,24 +36,60 @@ const PALETTE = {
   btnBorder: '#767680',
   btnText: '#27272a',
 
+  btnDangerBg: '#f3f4f6',
+  btnDangerHover: '#e8e3e4',
+  btnDangerActive: '#dfd7d8',
+  btnDangerBorder: '#b54545',
+  btnDangerHoverBorder: '#991b1b',
   btnDangerText: '#b91c1c',
+  btnDangerPrimaryText: '#991b1b',
+
   btnDisabledBg: '#f7f7f8',
   btnDisabledBorder: '#e5e7eb',
   btnDisabledText: '#9ca3af',
+
+  /* 文本（同步 --color-text*） */
+  text: '#18181b',
+  textSecondary: '#52525b',
+  textDisabled: '#63636c',
+  textPlaceholder: '#63636c',
+
+  /* 表面与装饰性分割线（同步 --color-page-bg / --color-surface* / --color-border*） */
+  pageBg: '#ffffff',
+  surface: '#ffffff',
+  surfaceSubtle: '#f7f7f8',
+  surfaceVariant: '#f3f4f6',
+  border: '#e5e7eb',
+  borderStrong: '#d1d5db',
+
+  /* 语义色（同步 --color-success* / warning* / error* / info*） */
+  success: '#15803d',
+  successBg: '#f0fdf4',
+  warning: '#b45309',
+  warningBg: '#fffbeb',
+  error: '#b91c1c',
+  errorBg: '#fef2f2',
+  info: '#334155',
+  infoBg: '#f1f5f9',
+  infoBorder: '#cbd5e1',
 
   /* 统计图表非语义中性灰阶（同步 --color-chart-1..4） */
   chart1: '#27272a',
   chart2: '#52525b',
   chart3: '#8c8c96',
   chart4: '#767680',
+
+  /* 价格与焦点环（同步 --color-price / --color-focus） */
+  price: '#c2410c',
+  focus: '#3f3f46',
 }
 
 /** 统计图表非语义系列中性灰阶（镜像 tokens.css --color-chart-1..4，避免业务页硬编码） */
 export const CHART_NEUTRAL_PALETTE: readonly string[] = [
-  PALETTE.chart1,
-  PALETTE.chart2,
-  PALETTE.chart3,
-  PALETTE.chart4,
+  COLOR_TOKENS.chart1,
+  COLOR_TOKENS.chart2,
+  COLOR_TOKENS.chart3,
+  COLOR_TOKENS.chart4,
 ]
 
 /**
@@ -80,51 +97,51 @@ export const CHART_NEUTRAL_PALETTE: readonly string[] = [
  * 尺寸与 tokens.css 保持同步：圆角 --radius-md（8）、字号 --text-base（16）、控件高度 --touch-target（44）。
  */
 export function createAntdTheme(): ThemeConfig {
-  const inputActiveShadow = `0 0 0 2px ${PALETTE.controlOutline}`
+  const inputActiveShadow = `0 0 0 2px ${COLOR_TOKENS.controlOutline}`
 
   return {
     token: {
-      colorPrimary: PALETTE.primary,
-      colorPrimaryHover: PALETTE.primaryHover,
-      colorPrimaryActive: PALETTE.primaryActive,
-      colorPrimaryBg: PALETTE.primaryBg,
-      colorPrimaryBgHover: PALETTE.btnPrimaryBg,
-      colorPrimaryBorder: PALETTE.controlBorder,
+      colorPrimary: COLOR_TOKENS.primary,
+      colorPrimaryHover: COLOR_TOKENS.primaryHover,
+      colorPrimaryActive: COLOR_TOKENS.primaryActive,
+      colorPrimaryBg: COLOR_TOKENS.primaryBg,
+      colorPrimaryBgHover: COLOR_TOKENS.btnPrimaryBg,
+      colorPrimaryBorder: COLOR_TOKENS.controlBorder,
 
-      colorLink: PALETTE.primary,
-      colorLinkHover: PALETTE.primaryActive,
-      colorLinkActive: PALETTE.primaryActive,
+      colorLink: COLOR_TOKENS.primary,
+      colorLinkHover: COLOR_TOKENS.primaryActive,
+      colorLinkActive: COLOR_TOKENS.primaryActive,
 
-      colorText: PALETTE.text,
-      colorTextSecondary: PALETTE.textSecondary,
-      colorTextTertiary: PALETTE.textDisabled,
-      colorTextQuaternary: PALETTE.textPlaceholder,
-      colorTextPlaceholder: PALETTE.textPlaceholder,
-      colorTextDisabled: PALETTE.btnDisabledText,
+      colorText: COLOR_TOKENS.text,
+      colorTextSecondary: COLOR_TOKENS.textSecondary,
+      colorTextTertiary: COLOR_TOKENS.textDisabled,
+      colorTextQuaternary: COLOR_TOKENS.textPlaceholder,
+      colorTextPlaceholder: COLOR_TOKENS.textPlaceholder,
+      colorTextDisabled: COLOR_TOKENS.btnDisabledText,
 
-      colorBgBase: PALETTE.pageBg,
-      colorBgContainer: PALETTE.surface,
-      colorBgLayout: PALETTE.pageBg,
-      colorBgElevated: PALETTE.surface,
-      colorBgContainerDisabled: PALETTE.btnDisabledBg,
-      colorFillAlter: PALETTE.surfaceSubtle,
-      colorFillTertiary: PALETTE.surfaceSubtle,
-      colorFillSecondary: PALETTE.surfaceVariant,
+      colorBgBase: COLOR_TOKENS.pageBg,
+      colorBgContainer: COLOR_TOKENS.surface,
+      colorBgLayout: COLOR_TOKENS.pageBg,
+      colorBgElevated: COLOR_TOKENS.surface,
+      colorBgContainerDisabled: COLOR_TOKENS.btnDisabledBg,
+      colorFillAlter: COLOR_TOKENS.surfaceSubtle,
+      colorFillTertiary: COLOR_TOKENS.surfaceSubtle,
+      colorFillSecondary: COLOR_TOKENS.surfaceVariant,
 
-      colorBorder: PALETTE.controlBorder,
-      colorBorderSecondary: PALETTE.border,
+      colorBorder: COLOR_TOKENS.controlBorder,
+      colorBorderSecondary: COLOR_TOKENS.border,
 
-      colorSuccess: PALETTE.success,
-      colorSuccessBg: PALETTE.successBg,
-      colorWarning: PALETTE.warning,
-      colorWarningBg: PALETTE.warningBg,
-      colorError: PALETTE.error,
-      colorErrorBg: PALETTE.errorBg,
-      colorInfo: PALETTE.info,
-      colorInfoBg: PALETTE.infoBg,
-      colorInfoBorder: PALETTE.infoBorder,
+      colorSuccess: COLOR_TOKENS.success,
+      colorSuccessBg: COLOR_TOKENS.successBg,
+      colorWarning: COLOR_TOKENS.warning,
+      colorWarningBg: COLOR_TOKENS.warningBg,
+      colorError: COLOR_TOKENS.error,
+      colorErrorBg: COLOR_TOKENS.errorBg,
+      colorInfo: COLOR_TOKENS.info,
+      colorInfoBg: COLOR_TOKENS.infoBg,
+      colorInfoBorder: COLOR_TOKENS.infoBorder,
 
-      controlOutline: PALETTE.controlOutline,
+      controlOutline: COLOR_TOKENS.controlOutline,
       controlOutlineWidth: 2,
       borderRadius: 8,
       fontSize: 16,
@@ -133,106 +150,106 @@ export function createAntdTheme(): ThemeConfig {
     components: {
       Button: {
         /* 仅作用域于 Button：主按钮（type="primary"）采用浅灰底 + 深炭灰字 */
-        colorPrimary: PALETTE.btnPrimaryBg,
-        colorPrimaryHover: PALETTE.btnPrimaryHover,
-        colorPrimaryActive: PALETTE.btnPrimaryActive,
-        primaryColor: PALETTE.btnPrimaryText,
+        colorPrimary: COLOR_TOKENS.btnPrimaryBg,
+        colorPrimaryHover: COLOR_TOKENS.btnPrimaryHover,
+        colorPrimaryActive: COLOR_TOKENS.btnPrimaryActive,
+        primaryColor: COLOR_TOKENS.btnPrimaryText,
         primaryShadow: 'none',
 
         /* 次按钮（default / dashed）采用更浅灰底 + 深炭灰字 */
-        defaultBg: PALETTE.btnBg,
-        defaultHoverBg: PALETTE.btnHover,
-        defaultActiveBg: PALETTE.btnActive,
-        defaultColor: PALETTE.btnText,
-        defaultHoverColor: PALETTE.btnPrimaryText,
-        defaultActiveColor: PALETTE.btnPrimaryText,
-        defaultBorderColor: PALETTE.btnBorder,
-        defaultHoverBorderColor: PALETTE.btnPrimaryHoverBorder,
-        defaultActiveBorderColor: PALETTE.btnPrimaryActiveBorder,
+        defaultBg: COLOR_TOKENS.btnBg,
+        defaultHoverBg: COLOR_TOKENS.btnHover,
+        defaultActiveBg: COLOR_TOKENS.btnActive,
+        defaultColor: COLOR_TOKENS.btnText,
+        defaultHoverColor: COLOR_TOKENS.btnPrimaryText,
+        defaultActiveColor: COLOR_TOKENS.btnPrimaryText,
+        defaultBorderColor: COLOR_TOKENS.btnBorder,
+        defaultHoverBorderColor: COLOR_TOKENS.btnPrimaryHoverBorder,
+        defaultActiveBorderColor: COLOR_TOKENS.btnPrimaryActiveBorder,
         defaultShadow: 'none',
 
         /* 幽灵与文字/链接按钮 */
-        ghostBg: PALETTE.btnBg,
-        defaultGhostColor: PALETTE.btnText,
-        defaultGhostBorderColor: PALETTE.btnBorder,
-        linkHoverBg: PALETTE.btnHover,
-        textTextColor: PALETTE.btnText,
-        textTextHoverColor: PALETTE.btnPrimaryText,
-        textTextActiveColor: PALETTE.btnPrimaryText,
-        textHoverBg: PALETTE.btnHover,
+        ghostBg: COLOR_TOKENS.btnBg,
+        defaultGhostColor: COLOR_TOKENS.btnText,
+        defaultGhostBorderColor: COLOR_TOKENS.btnBorder,
+        linkHoverBg: COLOR_TOKENS.btnHover,
+        textTextColor: COLOR_TOKENS.btnText,
+        textTextHoverColor: COLOR_TOKENS.btnPrimaryText,
+        textTextActiveColor: COLOR_TOKENS.btnPrimaryText,
+        textHoverBg: COLOR_TOKENS.btnHover,
 
         /* 危险与禁用态 */
-        dangerColor: PALETTE.btnDangerText,
+        dangerColor: COLOR_TOKENS.btnDangerText,
         dangerShadow: 'none',
-        defaultBgDisabled: PALETTE.btnDisabledBg,
-        dashedBgDisabled: PALETTE.btnDisabledBg,
-        borderColorDisabled: PALETTE.btnDisabledBorder,
+        defaultBgDisabled: COLOR_TOKENS.btnDisabledBg,
+        dashedBgDisabled: COLOR_TOKENS.btnDisabledBg,
+        borderColorDisabled: COLOR_TOKENS.btnDisabledBorder,
         fontWeight: 500,
       },
       Card: {
-        headerBg: PALETTE.surface,
-        colorBorderSecondary: PALETTE.border,
+        headerBg: COLOR_TOKENS.surface,
+        colorBorderSecondary: COLOR_TOKENS.border,
       },
       Table: {
-        headerBg: PALETTE.surfaceSubtle,
-        headerColor: PALETTE.textSecondary,
-        rowHoverBg: PALETTE.surfaceSubtle,
-        borderColor: PALETTE.border,
+        headerBg: COLOR_TOKENS.surfaceSubtle,
+        headerColor: COLOR_TOKENS.textSecondary,
+        rowHoverBg: COLOR_TOKENS.surfaceSubtle,
+        borderColor: COLOR_TOKENS.border,
       },
       Segmented: {
-        trackBg: PALETTE.surfaceVariant,
-        itemColor: PALETTE.textSecondary,
-        itemHoverColor: PALETTE.text,
-        itemHoverBg: PALETTE.btnPrimaryBg,
-        itemSelectedBg: PALETTE.surface,
-        itemSelectedColor: PALETTE.text,
+        trackBg: COLOR_TOKENS.surfaceVariant,
+        itemColor: COLOR_TOKENS.textSecondary,
+        itemHoverColor: COLOR_TOKENS.text,
+        itemHoverBg: COLOR_TOKENS.btnPrimaryBg,
+        itemSelectedBg: COLOR_TOKENS.surface,
+        itemSelectedColor: COLOR_TOKENS.text,
       },
       Tabs: {
-        inkBarColor: PALETTE.primary,
-        itemColor: PALETTE.textSecondary,
-        itemHoverColor: PALETTE.text,
-        itemSelectedColor: PALETTE.text,
+        inkBarColor: COLOR_TOKENS.primary,
+        itemColor: COLOR_TOKENS.textSecondary,
+        itemHoverColor: COLOR_TOKENS.text,
+        itemSelectedColor: COLOR_TOKENS.text,
       },
       Pagination: {
-        itemActiveBg: PALETTE.btnPrimaryBg,
+        itemActiveBg: COLOR_TOKENS.btnPrimaryBg,
       },
       Input: {
-        hoverBorderColor: PALETTE.controlBorderHover,
-        activeBorderColor: PALETTE.primary,
+        hoverBorderColor: COLOR_TOKENS.controlBorderHover,
+        activeBorderColor: COLOR_TOKENS.primary,
         activeShadow: inputActiveShadow,
       },
       InputNumber: {
-        hoverBorderColor: PALETTE.controlBorderHover,
-        activeBorderColor: PALETTE.primary,
+        hoverBorderColor: COLOR_TOKENS.controlBorderHover,
+        activeBorderColor: COLOR_TOKENS.primary,
         activeShadow: inputActiveShadow,
         handleVisible: true,
-        handleBg: PALETTE.btnBg,
-        handleActiveBg: PALETTE.btnActive,
-        handleBorderColor: PALETTE.btnBorder,
-        handleHoverColor: PALETTE.btnPrimaryText,
+        handleBg: COLOR_TOKENS.btnBg,
+        handleActiveBg: COLOR_TOKENS.btnActive,
+        handleBorderColor: COLOR_TOKENS.btnBorder,
+        handleHoverColor: COLOR_TOKENS.btnPrimaryText,
       },
       Rate: {
-        starColor: PALETTE.primaryActive,
-        starBg: PALETTE.controlBorder,
+        starColor: COLOR_TOKENS.primaryActive,
+        starBg: COLOR_TOKENS.controlBorder,
       },
       Select: {
-        hoverBorderColor: PALETTE.controlBorderHover,
-        activeBorderColor: PALETTE.primary,
-        activeOutlineColor: PALETTE.controlOutline,
-        optionSelectedBg: PALETTE.surfaceVariant,
-        optionActiveBg: PALETTE.surfaceSubtle,
+        hoverBorderColor: COLOR_TOKENS.controlBorderHover,
+        activeBorderColor: COLOR_TOKENS.primary,
+        activeOutlineColor: COLOR_TOKENS.controlOutline,
+        optionSelectedBg: COLOR_TOKENS.surfaceVariant,
+        optionActiveBg: COLOR_TOKENS.surfaceSubtle,
       },
       Tag: {
-        defaultBg: PALETTE.surfaceVariant,
-        defaultColor: PALETTE.textSecondary,
+        defaultBg: COLOR_TOKENS.surfaceVariant,
+        defaultColor: COLOR_TOKENS.textSecondary,
       },
       Switch: {
-        colorPrimary: PALETTE.primary,
-        colorPrimaryHover: PALETTE.primaryHover,
+        colorPrimary: COLOR_TOKENS.primary,
+        colorPrimaryHover: COLOR_TOKENS.primaryHover,
       },
       Modal: {
-        contentBg: PALETTE.surface,
-        headerBg: PALETTE.surface,
+        contentBg: COLOR_TOKENS.surface,
+        headerBg: COLOR_TOKENS.surface,
       },
     },
   }

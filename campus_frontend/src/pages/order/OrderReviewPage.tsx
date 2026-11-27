@@ -1,5 +1,5 @@
-import { Button, Input, Rate, Result } from 'antd'
-import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent } from 'react'
+import { Button, Input, Result } from 'antd'
+import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { getOrder, reviewOrder } from '../../api/orders'
 import { ApiError } from '../../api/http'
@@ -15,6 +15,7 @@ import { validateReviewContentOptional } from '../../utils/validators'
 import './order.css'
 
 const CONTENT_MAX = 500
+const RATING_STARS = [1, 2, 3, 4, 5]
 
 function needsReviewValidationNotice(fields: Record<string, string>): boolean {
   const keys = Object.keys(fields)
@@ -25,7 +26,7 @@ function needsReviewValidationNotice(fields: Record<string, string>): boolean {
 
 /**
  * 订单评价页（/orders/:id/review）：
- * - antd Rate 1–5 必填（键盘可达）+ content ≤500 计数；成功跳订单详情；
+ * - W3C Radio Group 语义五星单选组 1–5 必填（键盘方向键可达、仅当前分值唯一 checked）+ content ≤500 计数；成功跳订单详情；
  * - 4001（评价期已过）与 9003（重复评价/状态不允许）分别文案；非买家 → 404 语义。
  */
 export function OrderReviewPage() {
@@ -111,6 +112,31 @@ function OrderReview({ orderId }: { orderId: number }) {
   const [contentError, setContentError] = useState<string | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const starRefs = useRef<Array<HTMLButtonElement | null>>([])
+
+  function selectRating(next: number, moveFocus = false): void {
+    setRating(next)
+    setRatingError(null)
+    if (moveFocus) {
+      starRefs.current[next - 1]?.focus()
+    }
+  }
+
+  function handleStarKeyDown(star: number, event: KeyboardEvent<HTMLButtonElement>): void {
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      event.preventDefault()
+      selectRating(star === 5 ? 1 : star + 1, true)
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      selectRating(star === 1 ? 5 : star - 1, true)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      selectRating(1, true)
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      selectRating(5, true)
+    }
+  }
   const submitLock = useRef(false)
   const [scope] = useState(() => createReviewRequestScope(() => useAuthStore.getState().identityVersion))
 
@@ -256,16 +282,46 @@ function OrderReview({ orderId }: { orderId: number }) {
                 <span className="form-field__label" id="review-rating-label">
                   评分（必填）
                 </span>
-                <Rate
+                <div
+                  className="rating-group"
+                  role="radiogroup"
                   aria-labelledby="review-rating-label"
+                  aria-required="true"
                   aria-invalid={ratingError ? true : undefined}
                   aria-describedby={ratingError ? 'review-rating-error' : undefined}
-                  value={rating}
-                  onChange={(value) => {
-                    setRating(value)
-                    setRatingError(null)
-                  }}
-                />
+                >
+                  {RATING_STARS.map((star) => {
+                    const checked = rating === star
+                    const filled = star <= rating
+                    const tabIndex = (rating === 0 ? star === 1 : checked) ? 0 : -1
+                    return (
+                      <button
+                        key={star}
+                        ref={(el) => {
+                          starRefs.current[star - 1] = el
+                        }}
+                        type="button"
+                        role="radio"
+                        aria-checked={checked}
+                        aria-label={`${star} 星`}
+                        tabIndex={tabIndex}
+                        className={`rating-group__star${filled ? ' rating-group__star--active' : ''}`}
+                        onClick={() => selectRating(star)}
+                        onKeyDown={(event) => handleStarKeyDown(star, event)}
+                      >
+                        <svg
+                          viewBox="0 0 24 24"
+                          width="22"
+                          height="22"
+                          aria-hidden="true"
+                          focusable="false"
+                        >
+                          <path d="M12 2.5l2.92 5.92 6.53.95-4.72 4.6 1.11 6.51L12 17.4l-5.84 3.08 1.11-6.51-4.72-4.6 6.53-.95L12 2.5z" />
+                        </svg>
+                      </button>
+                    )
+                  })}
+                </div>
                 {ratingError && (
                   <p id="review-rating-error" className="form-field__error" role="alert">
                     {ratingError}

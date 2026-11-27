@@ -1,7 +1,19 @@
 .school-manage {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
   min-width: 0;
+}
+
+.school-manage > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.school-manage .ant-card,
+.school-manage .ant-card-body {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .school-manage > header {
@@ -23,12 +35,22 @@
   color: var(--color-text-secondary);
 }
 
+.school-manage__import-actions {
+  max-width: 100%;
+}
+
+.school-manage__import-actions > .ant-space-item {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .school-manage__import-actions a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: var(--touch-target);
   min-height: var(--touch-target);
+  max-width: 100%;
   padding: 0 var(--space-3);
   font-weight: 500;
   color: var(--color-btn-text);
@@ -59,6 +81,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+  min-width: 0;
   min-height: var(--touch-target);
   max-width: 100%;
   padding: var(--space-1) var(--space-3);
@@ -70,6 +93,8 @@
 }
 
 .school-manage input[type='file'] {
+  width: 100%;
+  min-width: 0;
   min-height: var(--touch-target);
   max-width: 100%;
   color: var(--color-text-secondary);

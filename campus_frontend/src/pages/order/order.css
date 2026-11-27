@@ -355,6 +355,66 @@
   border-radius: var(--radius-md);
 }
 
+/* 订单评分单选组（W3C Radio Group Pattern：仅当前分值 checked，视觉累计填充实心/空心星） */
+.rating-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.rating-group__star {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--touch-target);
+  height: var(--touch-target);
+  min-width: var(--touch-target);
+  min-height: var(--touch-target);
+  padding: 0;
+  color: var(--color-control-border);
+  background-color: var(--color-btn-bg);
+  border: 1px solid var(--color-btn-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.rating-group__star svg path {
+  fill: var(--color-surface);
+  stroke: var(--color-control-border);
+  stroke-width: 1.75;
+  stroke-linejoin: round;
+}
+
+.rating-group__star:hover {
+  background-color: var(--color-btn-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.rating-group__star--active {
+  color: var(--color-text);
+  background-color: var(--color-btn-primary-bg);
+  border-color: var(--color-btn-primary-border);
+}
+
+.rating-group__star--active:hover {
+  background-color: var(--color-btn-primary-hover);
+  border-color: var(--color-btn-primary-hover-border);
+}
+
+.rating-group__star--active svg path {
+  fill: var(--color-text);
+  stroke: var(--color-text);
+}
+
+.rating-group__star:focus-visible {
+  outline: var(--focus-outline);
+  outline-offset: var(--focus-offset);
+}
+
 /* ---- 用户主页 ---- */
 
 .user-profile {

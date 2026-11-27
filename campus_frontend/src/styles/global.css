@@ -556,14 +556,20 @@ ol {
   transform: translateY(-50%);
 }
 
-/* ---- antd 分段选择器（全局 >=44px 触控区，窄屏可换行） ---- */
+/* ---- antd 分段选择器（全局 >=44px 触控区 + >=3:1 持久选中描边/下划线标记，窄屏可换行） ---- */
+.ant-segmented {
+  border: 1px solid var(--color-border);
+}
+
 .ant-segmented .ant-segmented-group {
   flex-wrap: wrap;
+  gap: var(--space-1);
 }
 
 .ant-segmented .ant-segmented-item {
   min-width: var(--touch-target);
   min-height: var(--touch-target);
+  border-radius: var(--radius-md);
 }
 
 .ant-segmented .ant-segmented-item-label {
@@ -572,6 +578,24 @@ ol {
   justify-content: center;
   min-height: var(--touch-target);
   line-height: var(--leading-normal);
+}
+
+/* 选中项：持久深灰内描边（对白 7.73:1、对浅灰轨道 7.02:1）+ 底部深炭灰指示条（对白 10.44:1）+ 600 字重 */
+.ant-segmented .ant-segmented-item-selected {
+  position: relative;
+  font-weight: 600;
+  color: var(--color-btn-primary-text);
+  background-color: var(--color-surface);
+  box-shadow:
+    inset 0 0 0 1.5px var(--color-control-border-hover),
+    inset 0 -3px 0 0 var(--color-primary);
+}
+
+.ant-segmented .ant-segmented-thumb {
+  background-color: var(--color-surface);
+  box-shadow:
+    inset 0 0 0 1.5px var(--color-control-border-hover),
+    inset 0 -3px 0 0 var(--color-primary);
 }
 
 /* ---- antd 输入框内密码显隐、清空图标与下拉清空按钮：浅灰三态 + 44×44px 独立命中区 ---- */
