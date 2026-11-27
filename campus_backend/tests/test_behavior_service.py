@@ -73,7 +73,9 @@ class TestRecordView:
             call for call in behaviors.find_one_calls if "action" in (call["filter"] or {})
         ]
         assert dedup_calls, "去重查询应发生"
-        assert all(call["sort"] == [("created_at", -1)] for call in dedup_calls)
+        assert all(
+            call["sort"] == [("created_at", -1), ("_id", -1)] for call in dedup_calls
+        )
 
     def test_first_view_creates_profile_equal_to_product_vector(
         self, app, product, viewer, fake_mongo, fake_chroma, fake_embedding

@@ -38,6 +38,7 @@ from itertools import count
 from types import SimpleNamespace
 
 import pytest
+from bson import ObjectId
 from chromadb.api.types import ReadLevel, validate_ids, validate_where
 from redis.exceptions import ResponseError, WatchError
 
@@ -868,13 +869,8 @@ class FakeMongoCollection:
         for fields in unique_fields or ():
             if fields not in self._unique_fields:
                 self._unique_fields.append(fields)
-        self._seq = 0
         self.find_calls: list[dict] = []
         self.find_one_calls: list[dict] = []
-
-    def _next_auto_id(self) -> str:
-        self._seq += 1
-        return f"auto_{self._seq}"
 
     @staticmethod
     def _is_operator_dict(value: object) -> bool:
@@ -984,7 +980,7 @@ class FakeMongoCollection:
 
         copy_doc = copy.deepcopy(document)
         if "_id" not in copy_doc:
-            copy_doc["_id"] = self._next_auto_id()
+            copy_doc["_id"] = ObjectId()
         self._check_unique(copy_doc)
         self.docs.append(copy_doc)
         return SimpleNamespace(inserted_id=copy_doc["_id"])
@@ -1012,7 +1008,7 @@ class FakeMongoCollection:
             }
             self._apply(doc, copy.deepcopy(update))
             if "_id" not in doc:
-                doc["_id"] = self._next_auto_id()
+                doc["_id"] = ObjectId()
             self._check_unique(doc)
             self.docs.append(doc)
             return SimpleNamespace(

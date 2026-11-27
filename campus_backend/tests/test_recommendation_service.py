@@ -1033,7 +1033,6 @@ class TestProfileUpdateRefreshesHomeFeed:
     ):
         """同商品多线程并发浏览仅计 1 次；并发取消两件收藏互不覆盖、不清缓存、再收藏均生效。"""
         import threading
-        import time
         from types import SimpleNamespace
 
         from src.services import behavior_service
@@ -1084,8 +1083,7 @@ class TestProfileUpdateRefreshesHomeFeed:
         client.get(HOME_URL, headers=headers)
         warm_cache = fake_redis.store[cache_key]
 
-        # 留出 >1ms 时间差，模拟真实用户先收藏后并发取消两件商品
-        time.sleep(0.005)
+        # 无需 sleep：同毫秒内并发取消两件商品收藏
         unfav_barrier = threading.Barrier(2)
 
         def _unfav(item) -> None:
@@ -1111,12 +1109,118 @@ class TestProfileUpdateRefreshesHomeFeed:
         assert fake_redis.store[cache_key] == warm_cache
 
         # 3) 随后重新收藏 A 与 B 均正常更新画像（rev:3 -> 4 -> 5）
-        time.sleep(0.005)
         behavior_service.record_favorite(world.viewer["id"], item_a, favorited=True)
         behavior_service.record_favorite(world.viewer["id"], item_b, favorited=True)
         final_profile = profiles.find_one({"user_id": world.viewer["id"]})
         assert final_profile["behavior_count"] == 5
         assert final_profile["profile_rev"] == 5
+
+    def test_same_bson_ms_favorite_unfavorite_refavorite_and_dual_products(
+        self,
+        app,
+        client,
+        world,
+        fake_mongo,
+        fake_chroma,
+        fake_embedding,
+        fake_redis,
+        make_auth_header,
+        monkeypatch,
+    ):
+        """同 BSON 毫秒无 sleep：经真实 BSON 编解码与 ObjectId 次键，取消后再收藏必推至 rev:4。"""
+        import json
+        import threading
+        from datetime import datetime
+        from types import SimpleNamespace
+
+        import bson
+        from bson import ObjectId
+
+        from src.services import behavior_service
+        from src.services.vector_service import CST
+
+        dim = app.config["EMBEDDING_DIM"]
+        vec_a = [1.0] + [0.0] * (dim - 1)
+        vec_b = [0.0, 1.0] + [0.0] * (dim - 2)
+        p_a, p_b = world.pool[0], world.pool[1]
+        self._seed_product_vector(fake_mongo, fake_chroma, p_a, vec_a)
+        self._seed_product_vector(fake_mongo, fake_chroma, p_b, vec_b)
+        item_a = SimpleNamespace(id=p_a.id, school_id=p_a.school_id)
+        item_b = SimpleNamespace(id=p_b.id, school_id=p_b.school_id)
+
+        # 冻结到同一 BSON 毫秒，并对每条写入流水做真实 BSON 编解码（naive UTC + ObjectId）
+        frozen_ts = datetime(2026, 4, 15, 12, 0, 0, tzinfo=CST)
+        monkeypatch.setattr(behavior_service, "now_cst", lambda: frozen_ts)
+
+        behaviors = fake_mongo["user_behaviors"]
+        profiles = fake_mongo["user_profiles"]
+        orig_insert_one = behaviors.insert_one
+
+        def _bson_roundtrip_insert(document: dict, *args, **kwargs):
+            res = orig_insert_one(document, *args, **kwargs)
+            assert isinstance(res.inserted_id, ObjectId)
+            behaviors.docs[-1] = bson.decode(bson.encode(behaviors.docs[-1]))
+            return res
+
+        monkeypatch.setattr(behaviors, "insert_one", _bson_roundtrip_insert)
+
+        # 1) 收藏 A、B → rev:2，预热首页缓存
+        behavior_service.record_favorite(world.viewer["id"], item_a, favorited=True)
+        behavior_service.record_favorite(world.viewer["id"], item_b, favorited=True)
+        assert profiles.find_one({"user_id": world.viewer["id"]})["profile_rev"] == 2
+
+        headers = make_auth_header(world.viewer["id"])
+        cache_key = f"product:home:{world.school_id}:{world.viewer['id']}"
+        client.get(HOME_URL, headers=headers)
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:2"
+        warm_rev2 = fake_redis.store[cache_key]
+
+        # 2) 同 BSON 毫秒并发取消 A、B：不改 rev、不清暖缓存
+        errors: list[BaseException] = []
+        unfav_barrier = threading.Barrier(2)
+
+        def _run_fav(item, favorited: bool, barrier: threading.Barrier) -> None:
+            try:
+                with app.app_context():
+                    barrier.wait(timeout=5.0)
+                    behavior_service.record_favorite(
+                        world.viewer["id"], item, favorited=favorited
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_run_fav, args=(item_a, False, unfav_barrier))
+        t2 = threading.Thread(target=_run_fav, args=(item_b, False, unfav_barrier))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert errors == []
+        assert profiles.find_one({"user_id": world.viewer["id"]})["profile_rev"] == 2
+        assert fake_redis.store[cache_key] == warm_rev2
+
+        # 3) 同 BSON 毫秒并发再收藏 A、B：依靠 _id 降序次键识别取消方向，推至 rev:4 并清旧缓存
+        refav_barrier = threading.Barrier(2)
+        r1 = threading.Thread(target=_run_fav, args=(item_a, True, refav_barrier))
+        r2 = threading.Thread(target=_run_fav, args=(item_b, True, refav_barrier))
+        r1.start()
+        r2.start()
+        r1.join(timeout=10.0)
+        r2.join(timeout=10.0)
+        assert errors == []
+
+        assert len(behaviors.docs) == 6
+        assert len({d["created_at"] for d in behaviors.docs}) == 1
+        assert all(isinstance(d["_id"], ObjectId) for d in behaviors.docs)
+        final_profile = profiles.find_one({"user_id": world.viewer["id"]})
+        assert final_profile["behavior_count"] == 4
+        assert final_profile["profile_rev"] == 4
+        assert cache_key not in fake_redis.store
+
+        # 普通首页请求立刻刷新至 rev:4
+        refreshed = client.get(HOME_URL, headers=headers).get_json()["data"]
+        assert "degraded" not in refreshed
+        assert json.loads(fake_redis.store[cache_key])["profile_version"] == "rev:4"
 
     def test_bson_roundtrip_naive_utc_24h_dedup_boundaries(
         self,

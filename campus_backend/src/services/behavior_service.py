@@ -118,11 +118,6 @@ def _reset_circuit_for_tests() -> None:
     _note_success()
 
 
-def _collections():
-    database = mongo_client.get_db()
-    return database["user_behaviors"], database["user_profiles"]
-
-
 def _product_vector(product) -> tuple[list[float], str] | None:
     """取商品向量和生成模型：Mongo 优先，缺失时探测后现场补算。
 
@@ -226,7 +221,7 @@ def _next_profile_rev(profile: dict) -> int:
 
 
 def _update_profile(
-    user_id: int, product, weight: float, action: str, *, database=None
+    user_id: int, product, weight: float, *, database=None
 ) -> None:
     """画像更新（调用方已持 per-user 锁并完成 24h 去重判定）；向量不可得时静默跳过。
 
@@ -332,7 +327,7 @@ def _write_behavior(
                     "action": action,
                     "created_at": {"$gte": cutoff_utc},
                 },
-                sort=[("created_at", -1)],
+                sort=[("created_at", -1), ("_id", -1)],
             )
             if latest is not None:
                 latest_ts = latest.get("created_at")
@@ -365,7 +360,7 @@ def _write_behavior(
             return
         if not favorited:
             return  # 取消收藏：仅流水，不更新画像
-        _update_profile(user_id, product, weight, action, database=database)
+        _update_profile(user_id, product, weight, database=database)
 
 
 def record_view(user_id: int, product) -> None:
