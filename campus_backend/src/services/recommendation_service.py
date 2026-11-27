@@ -19,15 +19,16 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import UTC, datetime
 
-from flask import current_app, g
+from flask import g
 
 from src.common import chroma_client, embedding_client, mongo_client, redis_client
 from src.common.auth import scoped_key
 from src.common.deadline import call_with_deadline, request_budget
 from src.common.redis_client import PRODUCT_DB_OFFSET
 from src.model import Product, db
-from src.services import behavior_service, product_service
+from src.services import product_service
 from src.services.degradation import (
     EMBEDDING_UNAVAILABLE_REASON,
     PROFILE_STORE_UNAVAILABLE_REASON,
@@ -97,6 +98,20 @@ def _write_cache(
         logger.warning("推荐缓存写入失败 key=%s: %s", _cache_key(user), exc)
 
 
+def _format_updated_at(updated_at: object) -> str:
+    """将 BSON naive UTC 或带时区 datetime 归一化为稳定 UTC ISO 串。"""
+    if isinstance(updated_at, datetime):
+        utc_dt = (
+            updated_at.replace(tzinfo=UTC)
+            if updated_at.tzinfo is None
+            else updated_at.astimezone(UTC)
+        )
+        return utc_dt.isoformat()
+    if updated_at is None:
+        return ""
+    return str(updated_at)
+
+
 def _profile_version(profile: dict | None) -> str | None:
     """提取画像版本签名：优先单调递增的 profile_rev，兼容存量无该字段画像与冷启动。"""
     if profile is None:
@@ -108,13 +123,8 @@ def _profile_version(profile: dict | None) -> str | None:
     updated_at = profile.get("updated_at")
     if behavior_count is None and updated_at is None:
         return None
-    updated_str = (
-        updated_at.isoformat()
-        if hasattr(updated_at, "isoformat")
-        else ("" if updated_at is None else str(updated_at))
-    )
     count_str = "" if behavior_count is None else str(int(behavior_count))
-    return f"{count_str}:{updated_str}"
+    return f"cnt:{count_str}:{_format_updated_at(updated_at)}"
 
 
 def _profile_vector(user_id: int) -> tuple[list[float], str | None, str | None] | None:
@@ -157,26 +167,11 @@ def _probe_chroma(user) -> dict | None:
     return None
 
 
-def _drain_pending_in_context(app, user_id: int) -> int:
-    with app.app_context():
-        return behavior_service.drain_pending_profile_updates(user_id)
-
-
 def _probe_profile_and_embedding(
     user,
 ) -> tuple[tuple[list[float], str | None, str | None] | None, dict | None]:
     """按 Mongo → Embedding 顺序探测依赖；任一失败直接返回降级响应。"""
     try:
-        pending_col = mongo_client.get_db()["profile_pending_updates"]
-        has_pending = (
-            call_with_deadline(lambda _: pending_col.find_one({"user_id": user.id}), 3.0)
-            is not None
-        )
-        if has_pending:
-            app = current_app._get_current_object()
-            call_with_deadline(
-                lambda _: _drain_pending_in_context(app, user.id), 3.0
-            )
         profile = _profile_vector(user.id)
     except Exception as exc:  # noqa: BLE001 - Mongo 不可用
         logger.warning(

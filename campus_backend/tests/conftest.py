@@ -32,6 +32,7 @@ import fnmatch
 import hashlib
 import io
 import math
+from datetime import UTC, datetime
 from decimal import Decimal
 from itertools import count
 from types import SimpleNamespace
@@ -799,6 +800,15 @@ def png_upload():
 # ============================================================
 
 
+def _normalize_dt(value):
+    """与真实 PyMongo/BSON 对齐：无时区 datetime 视作 UTC，统一按 UTC 瞬间比较。"""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+    return value
+
+
 class FakeCursor:
     """``pymongo.Cursor`` 语义最小桩：只可迭代 + 链式 ``sort``/``limit``。
 
@@ -814,7 +824,7 @@ class FakeCursor:
 
     @staticmethod
     def _sort_key(doc: dict, name: str):
-        value = doc.get(name)
+        value = _normalize_dt(doc.get(name))
         # None 排序位用同型哨兵，避免 tuple 比较落到 ``None < None``
         return (value is None, 0 if value is None else value)
 
@@ -880,18 +890,20 @@ class FakeMongoCollection:
             actual = doc.get(key)
             if cls._is_operator_dict(value):
                 # 比较、存在性与集合成员操作符子集（$gte/$gt/$lte/$lt/$exists/$in）
+                norm_actual = _normalize_dt(actual)
                 for op, operand in value.items():
+                    norm_operand = _normalize_dt(operand)
                     if op == "$gte":
-                        if not (actual is not None and actual >= operand):
+                        if not (norm_actual is not None and norm_actual >= norm_operand):
                             return False
                     elif op == "$gt":
-                        if not (actual is not None and actual > operand):
+                        if not (norm_actual is not None and norm_actual > norm_operand):
                             return False
                     elif op == "$lte":
-                        if not (actual is not None and actual <= operand):
+                        if not (norm_actual is not None and norm_actual <= norm_operand):
                             return False
                     elif op == "$lt":
-                        if not (actual is not None and actual < operand):
+                        if not (norm_actual is not None and norm_actual < norm_operand):
                             return False
                     elif op == "$exists":
                         if (key in doc) != bool(operand):
@@ -904,7 +916,7 @@ class FakeMongoCollection:
                             f"FakeMongoCollection 不支持过滤操作符: {op}"
                         )
                 continue
-            if actual != value:
+            if _normalize_dt(actual) != _normalize_dt(value):
                 return False
         return True
 
@@ -1020,10 +1032,13 @@ class FakeMongoCollection:
         self.docs = [d for d in self.docs if not self._match(d, filter)]
         return SimpleNamespace(deleted_count=before - len(self.docs))
 
-    def create_index(self, *keys, **kwargs):
-        """幂等记录签名供断言，unique=True 时先校验存量重复键再启用唯一约束。"""
-        if kwargs.get("unique"):
-            fields = self._normalize_index_fields(keys)
+    def create_index(self, keys, *args, unique: bool = False, **kwargs):
+        """幂等记录签名供断言，兼容位置与 keys= 关键字参数，unique=True 时先查重。"""
+        recorded_keys = (keys, *args)
+        recorded_kwargs = dict(kwargs)
+        if unique:
+            recorded_kwargs["unique"] = True
+            fields = self._normalize_index_fields(recorded_keys)
             if fields:
                 from src.common import mongo_client
 
@@ -1037,7 +1052,7 @@ class FakeMongoCollection:
                     seen.add(key_vals)
                 if fields not in self._unique_fields:
                     self._unique_fields.append(fields)
-        self.indexes.append((keys, tuple(sorted(kwargs.items()))))
+        self.indexes.append((recorded_keys, tuple(sorted(recorded_kwargs.items()))))
         return f"idx_{len(self.indexes)}"
 
 

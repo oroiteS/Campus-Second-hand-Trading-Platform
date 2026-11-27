@@ -510,7 +510,7 @@ class TestHomeCacheInvalidation:
 
 
 class TestFakeMongoPyMongoParity:
-    """R2-S1 & R2-02 桩契约：对齐 PyMongo 关键字参数、原生 _id 唯一及建索引查重。"""
+    """对齐 PyMongo 关键字参数（document/filter/keys）、_id 唯一及建索引查重。"""
 
     def test_keyword_arguments_and_unique_index_checks(self, fake_mongo):
         from src.common import mongo_client
@@ -528,13 +528,15 @@ class TestFakeMongoPyMongoParity:
         assert upd.modified_count == 1
         assert col.find_one(filter={"_id": "k1"})["v"] == 11
 
-        # 无二级唯一索引时允许同 user_id 多文档，后续建唯一索引必须报错
+        # 无二级唯一索引时允许同 user_id 多文档，后续位置/关键字建唯一索引均必须报错
         col.insert_one(document={"_id": "k2", "user_id": 1, "v": 12})
         with pytest.raises(mongo_client.DuplicateKeyError):
             col.create_index("user_id", unique=True)
+        with pytest.raises(mongo_client.DuplicateKeyError):
+            col.create_index(keys="user_id", unique=True)
 
         assert col.delete_one(filter={"_id": "k2"}).deleted_count == 1
-        col.create_index("user_id", unique=True)
+        col.create_index(keys="user_id", unique=True)
         with pytest.raises(mongo_client.DuplicateKeyError):
             col.insert_one(document={"_id": "k3", "user_id": 1, "v": 13})
         assert col.delete_many(filter={"user_id": 1}).deleted_count == 1

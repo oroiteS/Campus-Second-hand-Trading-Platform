@@ -34,9 +34,9 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from flask import current_app
 
@@ -51,10 +51,9 @@ logger = logging.getLogger(__name__)
 ACTION_WEIGHTS = {"view": 0.82, "favorite": 0.70, "purchase": 0.55}
 # 画像去重窗口（小时）：同 (user, product, action) 窗口内只更新一次画像
 DEDUP_HOURS = 24
-# 并发画像更新乐观锁最大重试次数（同毫秒并发建档/更新防丢更新）
-PROFILE_UPDATE_MAX_RETRIES = 6
-# 排空待处理更新时的最大 CAS 重试次数（有界且留足并发余量）
-DRAIN_UPDATE_MAX_RETRIES = 12
+# 单实例进程内 per-user 固定分片锁（零内存泄漏、O(1)、不同用户并行、同用户严格串行）
+_USER_LOCK_STRIPES = 256
+_USER_LOCKS = tuple(threading.Lock() for _ in range(_USER_LOCK_STRIPES))
 
 # 熔断参数（S-4）：连续失败达阈值后冷却 N 秒，期间行为写入直接跳过；
 # 冷却期满自动半开（放行一次真实尝试，失败续期、成功关闭）。
@@ -63,6 +62,23 @@ BREAKER_COOLDOWN_S = 30.0
 
 _failures = 0
 _open_until = 0.0
+
+
+def _user_lock(user_id: int) -> threading.Lock:
+    """按 user_id 映射到固定槽位锁，串行化同一用户的去重判定与画像更新。"""
+    return _USER_LOCKS[hash(int(user_id)) % _USER_LOCK_STRIPES]
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """将 MongoDB/BSON 读回的 naive UTC 或带时区 datetime 统一归一化为 UTC。"""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _as_cst(dt: datetime) -> datetime:
+    """将 naive UTC 或任意带时区 datetime 统一转换为 CST。"""
+    return _as_utc(dt).astimezone(CST)
 
 
 def _circuit_open() -> bool:
@@ -163,151 +179,9 @@ def _invalidate_home_cache(school_id: int, user_id: int) -> None:
         logger.warning("首页推荐缓存失效失败 key=%s: %s", key, exc)
 
 
-@dataclass(frozen=True)
-class _ProfileUpdateItem:
-    """单笔待折入用户画像的行为更新载荷（实时或 pending 重放同构）。"""
-
-    school_id: int
-    product_id: int
-    action: str
-    weight: float
-    product_vector: list[float]
-    model: str
-    occurred_at: datetime
-    behavior_id: object | None = None
-    pending_id: object | None = None
-    check_behavior_expiry: bool = False
-    legacy_dedup_hit: bool = False
-
-
 def _profile_doc_id(user_id: int) -> str:
-    """确定性画像文档主键：依赖 Mongo 原生 _id 唯一性，不依赖二级索引是否已建。"""
+    """确定性画像文档主键：依赖 MongoDB 原生 _id 唯一性，不依赖二级索引是否已建。"""
     return f"user:{user_id}"
-
-
-def _claim_key(action: str, product_id: int) -> str:
-    return f"{action}:{product_id}"
-
-
-def _parse_timestamp(raw: object) -> datetime | None:
-    if isinstance(raw, datetime):
-        return raw if raw.tzinfo is not None else raw.replace(tzinfo=CST)
-    if isinstance(raw, str) and raw:
-        try:
-            parsed = datetime.fromisoformat(raw)
-        except ValueError:
-            return None
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=CST)
-    return None
-
-
-def _parse_claim_time(entry: object) -> datetime | None:
-    raw = entry.get("at") if isinstance(entry, dict) else entry
-    return _parse_timestamp(raw)
-
-
-def _prune_claims(claims: object, cutoff: datetime) -> dict[str, dict]:
-    """清理超过 24h 的旧认领键，保持单文档紧凑。"""
-    if not isinstance(claims, dict):
-        return {}
-    pruned: dict[str, dict] = {}
-    for key, entry in claims.items():
-        ts = _parse_claim_time(entry)
-        if ts is None or ts < cutoff:
-            continue
-        if isinstance(entry, dict):
-            pruned[key] = dict(entry)
-        else:
-            pruned[key] = {"at": ts.isoformat()}
-    return pruned
-
-
-def _is_claimed(
-    claims: dict[str, dict],
-    item: _ProfileUpdateItem,
-    cutoff: datetime,
-    behaviors,
-) -> bool:
-    """判定 (action, product_id) 在 24h 窗口内是否已被原子认领。"""
-    entry = claims.get(_claim_key(item.action, item.product_id))
-    if entry is None:
-        return False
-    ts = _parse_claim_time(entry)
-    if ts is None or ts < cutoff:
-        return False
-    if item.check_behavior_expiry and isinstance(entry, dict):
-        owner_id = entry.get("behavior_id")
-        if owner_id is not None:
-            owner = behaviors.find_one({"_id": owner_id})
-            if owner is not None:
-                owner_ts = _parse_timestamp(owner.get("created_at"))
-                if owner_ts is not None and owner_ts < cutoff:
-                    return False
-    return True
-
-
-def _profile_cas_filter(
-    user_id: int, profile: dict
-) -> tuple[dict, int | None]:
-    """构造条件更新过滤条件，同时兼容确定性 _id 与存量 ObjectId 文档。"""
-    base_filter: dict = {"user_id": user_id}
-    if "_id" in profile:
-        base_filter["_id"] = profile["_id"]
-    raw_rev = profile.get("profile_rev")
-    if isinstance(raw_rev, int) and not isinstance(raw_rev, bool):
-        return {**base_filter, "profile_rev": raw_rev}, raw_rev
-    if "profile_rev" not in profile:
-        return {**base_filter, "profile_rev": {"$exists": False}}, None
-    return {**base_filter, "profile_rev": raw_rev}, None
-
-
-def _pending_item_from_doc(doc: dict) -> _ProfileUpdateItem | None:
-    try:
-        vector = list(doc["product_vector"])
-        model = str(doc["model"])
-        school_id = int(doc["school_id"])
-        product_id = int(doc["product_id"])
-        action = str(doc["action"])
-        weight = float(doc["weight"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    occurred_at = _parse_timestamp(doc.get("created_at")) or now_cst()
-    return _ProfileUpdateItem(
-        school_id=school_id,
-        product_id=product_id,
-        action=action,
-        weight=weight,
-        product_vector=vector,
-        model=model,
-        occurred_at=occurred_at,
-        behavior_id=doc.get("behavior_id"),
-        pending_id=doc.get("_id"),
-        check_behavior_expiry=False,
-    )
-
-
-def _persist_pending_update(pending_col, user_id: int, item: _ProfileUpdateItem) -> None:
-    """高冲突重试耗尽后落库待重放行为；确定性 _id 保证单事件幂等不重复。"""
-    pending_id = (
-        f"pending:{user_id}:{item.action}:{item.product_id}:{item.behavior_id}"
-    )
-    try:
-        pending_col.insert_one(
-            {
-                "_id": pending_id,
-                "user_id": user_id,
-                "school_id": item.school_id,
-                "product_id": item.product_id,
-                "action": item.action,
-                "weight": item.weight,
-                "product_vector": list(item.product_vector),
-                "model": item.model,
-                "behavior_id": item.behavior_id,
-                "created_at": item.occurred_at,
-            }
-        )
-    except mongo_client.DuplicateKeyError:
-        return
 
 
 def _compute_next_profile(
@@ -342,256 +216,75 @@ def _compute_next_profile(
     return blended, int(profile.get("behavior_count", 0)) + 1
 
 
-def _apply_profile_updates(
-    user_id: int,
-    live_item: _ProfileUpdateItem | None = None,
-    *,
-    max_retries: int = PROFILE_UPDATE_MAX_RETRIES,
-    database=None,
-) -> int:
-    """将待处理队列与本次有效行为在单文档 CAS 中原子折入画像与 dedup_claims。
-
-    - 首建采用确定性主键 ``_id = "user:<user_id>"``，无需依赖二级索引即可防重；
-    - 更新锚定 ``_id`` 与单调递增 ``profile_rev``，兼容存量 ObjectId 文档；
-    - 24h 认领表 ``dedup_claims`` 与向量/计数/修订号同一次 CAS 提交，消除并发双计；
-    - 有界重试仍耗尽时，将本次有效行为写入 ``profile_pending_updates`` 供后续幂等重放。
-    """
-    db = database if database is not None else mongo_client.get_db()
-    behaviors = db["user_behaviors"]
-    profiles = db["user_profiles"]
-    pending_col = db["profile_pending_updates"]
-
-    # 仅排空路径快速短路：无 pending 时不触碰 user_profiles
-    if live_item is None and pending_col.find_one({"user_id": user_id}) is None:
-        return 0
-
-    dim = current_app.config["EMBEDDING_DIM"]
-
-    for _attempt in range(max_retries):
-        pending_docs = list(
-            pending_col.find({"user_id": user_id}).sort("created_at", 1)
-        )
-        batch: list[_ProfileUpdateItem] = []
-        malformed_pending_ids: list = []
-        for doc in pending_docs:
-            parsed = _pending_item_from_doc(doc)
-            if parsed is None or len(parsed.product_vector) != dim:
-                if "_id" in doc:
-                    malformed_pending_ids.append(doc["_id"])
-                continue
-            batch.append(parsed)
-        if live_item is not None:
-            batch.append(live_item)
-
-        if not batch:
-            if malformed_pending_ids:
-                pending_col.delete_many({"_id": {"$in": malformed_pending_ids}})
-            return 0
-
-        profile = profiles.find_one({"user_id": user_id})
-        now = now_cst()
-        cutoff = now - timedelta(hours=DEDUP_HOURS)
-        working_profile = profile
-        claims = _prune_claims(
-            profile.get("dedup_claims") if profile is not None else None, cutoff
-        )
-        applied_count = 0
-        applied_schools: set[int] = set()
-        consumed_pending_ids: list = list(malformed_pending_ids)
-
-        has_claim_table = profile is not None and isinstance(
-            profile.get("dedup_claims"), dict
-        )
-        for item in batch:
-            legacy_skip = (
-                item.pending_id is None
-                and item.legacy_dedup_hit
-                and profile is not None
-                and not has_claim_table
-            )
-            if legacy_skip or _is_claimed(claims, item, cutoff, behaviors):
-                if item.pending_id is not None:
-                    consumed_pending_ids.append(item.pending_id)
-                continue
-            new_vector, behavior_count = _compute_next_profile(
-                user_id,
-                working_profile,
-                item.product_vector,
-                item.model,
-                dim,
-                item.weight,
-            )
-            normalized = _l2_normalize(new_vector)
-            working_profile = {
-                "vector": normalized,
-                "model": item.model,
-                "behavior_count": behavior_count,
-            }
-            if item.occurred_at >= cutoff:
-                claims[_claim_key(item.action, item.product_id)] = {
-                    "at": item.occurred_at.isoformat(),
-                    "behavior_id": item.behavior_id,
-                }
-            applied_count += 1
-            applied_schools.add(item.school_id)
-            if item.pending_id is not None:
-                consumed_pending_ids.append(item.pending_id)
-
-        if applied_count == 0:
-            if consumed_pending_ids:
-                pending_col.delete_many({"_id": {"$in": consumed_pending_ids}})
-            return 0
-
-        if profile is None:
-            try:
-                profiles.insert_one(
-                    {
-                        "_id": _profile_doc_id(user_id),
-                        "user_id": user_id,
-                        "vector": working_profile["vector"],
-                        "dim": len(working_profile["vector"]),
-                        "model": working_profile["model"],
-                        "behavior_count": working_profile["behavior_count"],
-                        "profile_rev": applied_count,
-                        "dedup_claims": claims,
-                        "updated_at": now,
-                    }
-                )
-            except mongo_client.DuplicateKeyError:
-                continue
-        else:
-            filter_doc, raw_rev = _profile_cas_filter(user_id, profile)
-            next_rev = (
-                raw_rev + applied_count
-                if raw_rev is not None
-                else max(working_profile["behavior_count"], applied_count)
-            )
-            update_result = profiles.update_one(
-                filter_doc,
-                {
-                    "$set": {
-                        "vector": working_profile["vector"],
-                        "dim": len(working_profile["vector"]),
-                        "model": working_profile["model"],
-                        "behavior_count": working_profile["behavior_count"],
-                        "profile_rev": next_rev,
-                        "dedup_claims": claims,
-                        "updated_at": now,
-                    }
-                },
-            )
-            if update_result.modified_count == 0:
-                continue
-
-        if consumed_pending_ids:
-            pending_col.delete_many({"_id": {"$in": consumed_pending_ids}})
-        for sid in applied_schools:
-            _invalidate_home_cache(sid, user_id)
-        return applied_count
-
-    if live_item is not None:
-        _persist_pending_update(pending_col, user_id, live_item)
-        logger.warning(
-            "画像并发更新冲突超过最大重试次数，已暂存待重放 "
-            "user_id=%s product_id=%s action=%s",
-            user_id,
-            live_item.product_id,
-            live_item.action,
-        )
-    else:
-        logger.warning(
-            "待处理画像排空冲突超过最大重试次数，保留待后续重试 user_id=%s",
-            user_id,
-        )
-    return 0
-
-
-def drain_pending_profile_updates(user_id: int, *, database=None) -> int:
-    """幂等排空指定用户的待处理画像更新，返回实际折入条数。"""
-    return _apply_profile_updates(
-        user_id,
-        None,
-        max_retries=DRAIN_UPDATE_MAX_RETRIES,
-        database=database,
-    )
-
-
-def _clear_dedup_claim(user_id: int, claim_key: str, *, database=None) -> None:
-    """取消收藏时仅原子清除该商品收藏认领，不改动向量、计数、修订号或首页缓存。"""
-    db = database if database is not None else mongo_client.get_db()
-    profiles = db["user_profiles"]
-    for _attempt in range(PROFILE_UPDATE_MAX_RETRIES):
-        profile = profiles.find_one({"user_id": user_id})
-        if profile is None:
-            return
-        claims = profile.get("dedup_claims")
-        if not isinstance(claims, dict) or claim_key not in claims:
-            return
-        next_claims = {key: val for key, val in claims.items() if key != claim_key}
-        filter_doc, _raw_rev = _profile_cas_filter(user_id, profile)
-        update_result = profiles.update_one(
-            filter_doc,
-            {"$set": {"dedup_claims": next_claims}},
-        )
-        if update_result.modified_count > 0:
-            return
-
-
-def _should_fast_skip_dedup(
-    database,
-    user_id: int,
-    product_id: int,
-    action: str,
-    cutoff: datetime,
-) -> bool:
-    """已知近期存在正向流水时，若无 pending 且画像仍持有有效认领（或存量无认领表），直接短路。
-
-    这样既避免重复行为触发无谓的向量补算，又防止同毫秒 ``favorite(True)->False->True``
-    因 ``created_at`` 排序平手误伤已清除认领的再次收藏。
-    """
-    if database["profile_pending_updates"].find_one({"user_id": user_id}) is not None:
-        return False
-    profile = database["user_profiles"].find_one({"user_id": user_id})
-    if profile is None:
-        return False
-    raw_claims = profile.get("dedup_claims")
-    if not isinstance(raw_claims, dict):
-        return True
-    claims = _prune_claims(raw_claims, cutoff)
-    return _claim_key(action, product_id) in claims
+def _next_profile_rev(profile: dict) -> int:
+    """计算严格单调递增的 profile_rev，兼容缺少该字段的存量画像文档。"""
+    raw_rev = profile.get("profile_rev")
+    if isinstance(raw_rev, int) and not isinstance(raw_rev, bool):
+        return raw_rev + 1
+    old_count = int(profile.get("behavior_count") or 0)
+    return max(old_count, 0) + 1
 
 
 def _update_profile(
-    user_id: int,
-    product,
-    weight: float,
-    action: str,
-    *,
-    occurred_at: datetime | None = None,
-    behavior_id: object | None = None,
-    check_behavior_expiry: bool = False,
-    legacy_dedup_hit: bool = False,
-    database=None,
+    user_id: int, product, weight: float, action: str, *, database=None
 ) -> None:
-    """画像更新入口；向量不可得时静默跳过。"""
+    """画像更新（调用方已持 per-user 锁并完成 24h 去重判定）；向量不可得时静默跳过。
+
+    - 首建采用确定性主键 ``_id = "user:<user_id>"``，利用 MongoDB 原生 _id 唯一性防重；
+    - 已有画像（含存量 ObjectId 文档）按原 ``_id`` 就地更新并单调递增 ``profile_rev``；
+    - 仅在真正写回成功后，最佳努力删除首页推荐缓存（Redis 异常只记警告）。
+    """
     result = _product_vector(product)
     if result is None:
-        drain_pending_profile_updates(user_id, database=database)
         return
     product_vector, model = result
-    item = _ProfileUpdateItem(
-        school_id=int(product.school_id),
-        product_id=int(product.id),
-        action=action,
-        weight=weight,
-        product_vector=product_vector,
-        model=model,
-        occurred_at=occurred_at or now_cst(),
-        behavior_id=behavior_id,
-        check_behavior_expiry=check_behavior_expiry,
-        legacy_dedup_hit=legacy_dedup_hit,
+    dim = current_app.config["EMBEDDING_DIM"]
+    db = database if database is not None else mongo_client.get_db()
+    profiles = db["user_profiles"]
+
+    profile = profiles.find_one({"user_id": user_id})
+    if profile is None:
+        normalized = _l2_normalize(product_vector)
+        try:
+            profiles.insert_one(
+                {
+                    "_id": _profile_doc_id(user_id),
+                    "user_id": user_id,
+                    "vector": normalized,
+                    "dim": len(product_vector),  # 与真实长度一致，不写配置值
+                    "model": model,
+                    "behavior_count": 1,
+                    "profile_rev": 1,
+                    "updated_at": now_cst(),
+                }
+            )
+            _invalidate_home_cache(int(product.school_id), user_id)
+            return
+        except mongo_client.DuplicateKeyError:
+            # 兜底：若并发首建撞上原生 _id 唯一键，重读已建文档并走增量融合更新
+            profile = profiles.find_one({"user_id": user_id})
+            if profile is None:
+                return
+
+    new_vector, behavior_count = _compute_next_profile(
+        user_id, profile, product_vector, model, dim, weight
     )
-    _apply_profile_updates(user_id, item, database=database)
+    normalized = _l2_normalize(new_vector)
+    filter_doc = {"_id": profile["_id"]} if "_id" in profile else {"user_id": user_id}
+    profiles.update_one(
+        filter_doc,
+        {
+            "$set": {
+                "vector": normalized,
+                "dim": len(new_vector),  # 与真实长度一致，不写配置值
+                "model": model,
+                "behavior_count": behavior_count,
+                "profile_rev": _next_profile_rev(profile),
+                "updated_at": now_cst(),
+            }
+        },
+    )
+    _invalidate_home_cache(int(product.school_id), user_id)
 
 
 def _record(user_id: int, product, action: str, source: str, favorited: bool = True) -> None:
@@ -618,71 +311,61 @@ def _record(user_id: int, product, action: str, source: str, favorited: bool = T
 def _write_behavior(
     user_id: int, product, action: str, source: str, favorited: bool
 ) -> None:
-    """落流水 + 按需更新画像（异常上抛给 ``_record`` 的熔断兜底）。"""
+    """在 per-user 分片锁内串行执行：24h 去重查询 → 落流水 → 按需更新画像与清缓存。"""
     weight = ACTION_WEIGHTS[action]
-    database = mongo_client.get_db()
-    behaviors = database["user_behaviors"]
-    occurred_at = now_cst()
-    cutoff = occurred_at - timedelta(hours=DEDUP_HOURS)
-    dedup_hit = False
-    # 取消收藏不更新画像，也不参与去重判定（B-W-2：取消不是同一行为方向，
-    # 不得吃掉 24h 窗口）；其余按 (user, product, action) 最近一条的方向判定。
-    if favorited or action != "favorite":
-        # 有界查询：find_one + sort/limit(1) 只回最近一条；**不得**依赖
-        # 游标真值判定（pymongo.Cursor 无 __bool__/__len__，空游标恒为真，
-        # `if cursor:` + max() 会在首次行为时抛 ValueError 并吞掉流水）。
-        latest = behaviors.find_one(
-            {
-                "user_id": user_id,
-                "product_id": int(product.id),
-                "action": action,
-                "created_at": {"$gte": cutoff},
-            },
-            sort=[("created_at", -1)],
-        )
-        if latest is not None:
-            dedup_hit = latest.get("favorited", True)
-    record = {
-        "user_id": user_id,
-        "product_id": int(product.id),
-        "action": action,
-        "weight": weight,
-        "school_id": int(product.school_id),
-        "source": source,
-        "created_at": occurred_at,
-    }
-    if action == "favorite":
-        record["favorited"] = favorited  # 方向入流水：去重按最近方向判定
-    insert_result = behaviors.insert_one(record)
-    behavior_id = getattr(insert_result, "inserted_id", None)
-    if dedup_hit and _should_fast_skip_dedup(
-        database, user_id, int(product.id), action, cutoff
-    ):
-        logger.info(
-            "画像 24h 去重跳过（流水已记）user_id=%s product_id=%s action=%s",
-            user_id,
-            product.id,
-            action,
-        )
-        return
-    if not favorited:
-        # 取消收藏：先排空可能滞留的先前正向 pending，再清收藏认领以保留「取消后可再收藏」语义
-        drain_pending_profile_updates(user_id, database=database)
-        _clear_dedup_claim(
-            user_id, _claim_key("favorite", int(product.id)), database=database
-        )
-        return  # 取消收藏：仅流水，不更新画像
-    _update_profile(
-        user_id,
-        product,
-        weight,
-        action,
-        occurred_at=occurred_at,
-        behavior_id=behavior_id,
-        check_behavior_expiry=not dedup_hit,
-        legacy_dedup_hit=dedup_hit,
-        database=database,
-    )
+    with _user_lock(user_id):
+        database = mongo_client.get_db()
+        behaviors = database["user_behaviors"]
+        occurred_at = _as_cst(now_cst())
+        cutoff_utc = _as_utc(occurred_at) - timedelta(hours=DEDUP_HOURS)
+        dedup_hit = False
+        # 取消收藏不更新画像，也不参与去重判定（B-W-2：取消不是同一行为方向，
+        # 不得吃掉 24h 窗口）；其余按 (user, product, action) 最近一条的方向判定。
+        if favorited or action != "favorite":
+            # 有界查询：find_one + sort/limit(1) 只回最近一条；**不得**依赖
+            # 游标真值判定（pymongo.Cursor 无 __bool__/__len__，空游标恒为真，
+            # `if cursor:` + max() 会在首次行为时抛 ValueError 并吞掉流水）。
+            latest = behaviors.find_one(
+                {
+                    "user_id": user_id,
+                    "product_id": int(product.id),
+                    "action": action,
+                    "created_at": {"$gte": cutoff_utc},
+                },
+                sort=[("created_at", -1)],
+            )
+            if latest is not None:
+                latest_ts = latest.get("created_at")
+                within_window = (
+                    True
+                    if not isinstance(latest_ts, datetime)
+                    else _as_utc(latest_ts) >= cutoff_utc
+                )
+                if within_window:
+                    dedup_hit = latest.get("favorited", True)
+        record = {
+            "user_id": user_id,
+            "product_id": int(product.id),
+            "action": action,
+            "weight": weight,
+            "school_id": int(product.school_id),
+            "source": source,
+            "created_at": occurred_at,
+        }
+        if action == "favorite":
+            record["favorited"] = favorited  # 方向入流水：去重按最近方向判定
+        behaviors.insert_one(record)
+        if dedup_hit:
+            logger.info(
+                "画像 24h 去重跳过（流水已记）user_id=%s product_id=%s action=%s",
+                user_id,
+                product.id,
+                action,
+            )
+            return
+        if not favorited:
+            return  # 取消收藏：仅流水，不更新画像
+        _update_profile(user_id, product, weight, action, database=database)
 
 
 def record_view(user_id: int, product) -> None:
